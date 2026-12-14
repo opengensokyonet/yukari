@@ -1,0 +1,17 @@
+[package]
+name = "yukari_memory_network"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "A network in memory with NAT and firewall gateways, for tests only"
+
+[dependencies]
+bytes.workspace = true
+nitori_clock.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+nitori_clock_tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }

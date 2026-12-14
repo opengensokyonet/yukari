@@ -1,0 +1,54 @@
+//! A network in memory with NAT and firewall gateways, for tests: it is not
+//! for production use.
+//!
+//! The network is a set of [realms](RealmId), each with one [IP
+//! version](IpVersion). A [gateway](GatewayBehavior) joins an inside realm to
+//! an outside one and either translates addresses as an IPv4 NAT does or
+//! only filters, as a stateful firewall; gateways nest, so a host can be
+//! behind a carrier-grade NAT behind a home router. A host has an address
+//! in each realm it is in, and its [sockets](Socket) send datagrams that
+//! cross realms through the gateways between them. A [forwarder](Forwarder)
+//! on a host passes datagrams between two sides.
+//!
+//! The behaviors follow RFC 4787 (UDP through NATs: mapping, port
+//! allocation, refresh, filtering and hairpinning) and, for a firewall that
+//! does not translate, RFC 6092 (an inbound datagram needs a datagram out
+//! first).
+//!
+//! The network runs on the clock it is made with (any
+//! [`MonotonicClock`](nitori_clock::MonotonicClock)): a datagram is received
+//! once the delays of the connections it crossed have passed, and gateways
+//! forget by that clock what has been idle. All randomness follows from the
+//! seed, so that, with tokio's time paused on a current-thread runtime, a run
+//! that does the same things meets the same [fates](Fate).
+//!
+//! Connections between hosts and realms and between gateways and their
+//! outside realm have an [`Impairment`] and can go down; see
+//! [`Network::set_impairment`] and [`Network::set_connected`].
+
+mod fate;
+mod forwarder;
+mod gateway;
+mod host;
+mod impairment;
+mod network;
+mod random;
+mod realm;
+mod socket;
+
+pub use self::{
+    fate::{DropReason, Fate, Outcome},
+    forwarder::{FORWARDER_REGISTRATION_PAYLOAD, Forwarder},
+    gateway::{
+        FilteringBehavior, GatewayBehavior, GatewayBehaviorError, GatewayId, Hairpinning,
+        MappingBehavior, MappingRefresh, OutboundError, PortAllocation, Translation,
+        UnknownGatewayError,
+    },
+    host::{AddHostAddressError, HostId, RemoveHostAddressError, UnknownHostError},
+    impairment::{
+        Attachment, AttachmentError, Impairment, Probability, ProbabilityError, RandomLoss,
+    },
+    network::{AddGatewayError, Network, SetGatewayBehaviorError},
+    realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
+    socket::{BindError, Datagram, ExternalAddressError, RecvError, SendError, Socket},
+};
