@@ -4,30 +4,32 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository currently contains two packages: `yukari_address`, the source of the external addresses of a link's local end, and `yukari_memory_network`, a network in memory with NAT and firewall gateways, for tests only. The current APIs are experimental and are not stable production APIs.
+This repository currently contains two packages: the source of the external addresses of a link's local end, and a network in memory with NAT and firewall gateways, for tests only. The current APIs are experimental and are not stable production APIs.
 
 ## Layout
 
-- [`crates/yukari_address`](crates/yukari_address): the `ExternalAddressSource` trait, which reports the address an observation point sees a link's local end from and when it no longer holds, and the `ExternalAddressChange` it reports; depends on the `sakuya_link` package of [sakuya](https://github.com/opengensokyonet/sakuya).
-- [`crates/yukari_memory_network`](crates/yukari_memory_network): address realms joined by NAT44 and firewall gateways (RFC 4787 mapping, port allocation, refresh, filtering and hairpinning), hosts with sockets, a forwarder node, impairments on connections and a record of every datagram's fate, all driven by a monotonic clock and a seed; a socket becomes a `sakuya_link` link binding with a link for each peer address, and an `ExternalAddressSource` reports the address a socket has toward an observer as the gateways on the way hold it. It depends on `sakuya_link`, `yukari_address`, the `nitori_clock` package of [nitori](https://github.com/opengensokyonet/nitori), `bytes`, `snafu` and `tokio`, and uses `nitori_clock_tokio` in its tests. Its end-to-end tests (`tests/quic`) run a `sakuya_endpoint_v1` server endpoint and client endpoint on the network, each behind a NAT, through the forwarder; they use the sakuya test packages, `kasen_handshake`, more `nitori` packages and `futures-core` as development dependencies. It is for tests only and is not meant for production.
+Each package documents itself in its crate documentation; `cargo doc --workspace --no-deps --open` builds it.
+
+| Package | What it is | `no_std` |
+| --- | --- | --- |
+| [`crates/yukari_address`](crates/yukari_address/src/lib.rs) | The `ExternalAddressSource` trait, which reports the address an observation point sees a link's local end from, and the changes it reports. | no |
+| [`crates/yukari_memory_network`](crates/yukari_memory_network/src/lib.rs) | A network in memory with NAT and firewall gateways, hosts, a forwarder and impairments, driven by a monotonic clock and a seed, for tests only. | no |
 
 ## Development
 
-Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-11-25` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Packages remain unpublished (`publish = false`).
+Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-11-25` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. The checks need Python 3.11 or later. Packages remain unpublished (`publish = false`).
 
 SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The kasen, nitori and sakuya packages are Git dependencies pinned to a commit. Cargo fetches them automatically; no sibling checkout is needed.
 
 From the repository root:
 
 ```sh
-cargo fetch --locked
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace --all-targets
-cargo test --locked --workspace --doc
+scripts/check.sh
 ```
 
-The end-to-end tests of `yukari_memory_network` are a test target of their own, `cargo test --locked -p yukari_memory_network --test quic`; it compiles the sakuya endpoint, so it builds more slowly than the other tests.
+It checks that the Git dependencies are locked at the commits declared in `Cargo.toml`, formatting, Clippy with warnings denied, the tests of every package and the documentation tests. A failing item does not stop the others; the script lists the failed items at the end. The environment variables Cargo reads itself, such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`, apply to it as well.
+
+The end-to-end tests of `yukari_memory_network` are the test target `quic`, which is part of the workspace tests; `cargo test --locked -p yukari_memory_network --test quic` runs it alone. It compiles the sakuya endpoint, so it builds more slowly than the other tests.
 
 ## License
 

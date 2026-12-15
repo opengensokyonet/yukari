@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustc --version --verbose
+          python3 --version
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Run all checks
+        run: scripts/check.sh
