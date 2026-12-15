@@ -32,7 +32,7 @@ use super::{
     route::{MAX_HOPS, Target},
 };
 use crate::{
-    fate::{DropReason, Fate, Outcome},
+    fate::{DatagramFate, DatagramOutcome, DropCause},
     gateway::{InboundRefusal, OutboundError},
     host::HostId,
     realm::RealmId,
@@ -43,7 +43,7 @@ use crate::{
 /// the next one is not sent.
 const MAX_FORWARDS: u8 = 16;
 
-impl From<InboundRefusal> for DropReason {
+impl From<InboundRefusal> for DropCause {
     fn from(refusal: InboundRefusal) -> Self {
         match refusal {
             InboundRefusal::NoMapping => Self::NoMapping,
@@ -52,7 +52,7 @@ impl From<InboundRefusal> for DropReason {
     }
 }
 
-impl From<OutboundError> for DropReason {
+impl From<OutboundError> for DropCause {
     fn from(error: OutboundError) -> Self {
         match error {
             OutboundError::HairpinUnsupported => Self::HairpinUnsupported,
@@ -173,8 +173,8 @@ impl State {
         self.schedule(at, flight, hop);
     }
 
-    fn end(&mut self, flight: &Flight, outcome: Outcome) {
-        self.fates.push(Fate {
+    fn end(&mut self, flight: &Flight, outcome: DatagramOutcome) {
+        self.fates.push(DatagramFate {
             sent_at: flight.sent_at,
             source: flight.sender_source,
             destination: flight.sender_destination,
@@ -182,8 +182,8 @@ impl State {
         });
     }
 
-    fn drop_flight(&mut self, flight: &Flight, reason: DropReason) {
-        self.end(flight, Outcome::Dropped(reason));
+    fn drop_flight(&mut self, flight: &Flight, reason: DropCause) {
+        self.end(flight, DatagramOutcome::Dropped(reason));
     }
 
     /// The delay of the datagram crossing the connection of `host` to
@@ -193,11 +193,11 @@ impl State {
         host: HostId,
         realm: RealmId,
         len: usize,
-    ) -> Result<Duration, DropReason> {
+    ) -> Result<Duration, DropCause> {
         self.hosts
             .get_mut(host.0 as usize)
-            .and_then(|h| h.connections.get_mut(&realm))
-            .ok_or(DropReason::NoRoute)?
+            .and_then(|h| h.attachments.get_mut(&realm))
+            .ok_or(DropCause::NoRoute)?
             .cross(len)
     }
 
@@ -258,7 +258,7 @@ impl State {
         let len = flight.payload.len();
         flight.realms += 1;
         if flight.realms > MAX_HOPS {
-            self.drop_flight(&flight, DropReason::NoRoute);
+            self.drop_flight(&flight, DropCause::NoRoute);
             return;
         }
         let step = match self.resolve(realm, flight.destination.ip()) {
@@ -274,7 +274,7 @@ impl State {
                 // the gateway is the inside end of its connection: the
                 // datagram is at it as soon as it is in the realm
                 Some(gateway) => Ok((Duration::ZERO, Hop::ReachedGatewayFromInside { gateway })),
-                None => Err(DropReason::NoRoute),
+                None => Err(DropCause::NoRoute),
             },
         };
         match step {
@@ -289,7 +289,7 @@ impl State {
         let Some(entry) = self.ports.get_mut(&(realm, flight.destination)) else {
             // nothing listens any more: the socket was dropped or the
             // address removed while the datagram was on its way
-            self.drop_flight(flight, DropReason::NoRoute);
+            self.drop_flight(flight, DropCause::NoRoute);
             return;
         };
         let host = entry.host;
@@ -305,9 +305,9 @@ impl State {
         };
         self.end(
             flight,
-            Outcome::Delivered {
+            DatagramOutcome::Delivered {
                 source_seen: flight.source,
-                arrived_at: flight.destination,
+                destination_seen: flight.destination,
             },
         );
         if let Some(destination) = onward {
@@ -330,7 +330,7 @@ impl State {
                 realms: 0,
                 forwards: flight.forwards,
             };
-            self.drop_flight(&sent, DropReason::ForwardLimitExceeded);
+            self.drop_flight(&sent, DropCause::ForwardLimitExceeded);
             return;
         }
         let payload = flight.payload.clone();

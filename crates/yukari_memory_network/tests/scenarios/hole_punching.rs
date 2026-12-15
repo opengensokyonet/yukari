@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use tokio::time::advance;
 use yukari_memory_network::{
-    Attachment, Datagram, DropReason, FilteringBehavior, GatewayBehavior, GatewayId, HostId,
-    Impairment, MappingBehavior, Outcome, PortAllocation, RealmId,
+    Attachment, Datagram, DatagramOutcome, DropCause, FilteringBehavior, GatewayBehavior,
+    GatewayId, HostId, Impairment, MappingBehavior, PortAssignment, RealmId,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -42,7 +42,7 @@ fn punch(filtering: FilteringBehavior) -> Punch {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         filtering,
-        PortAllocation::Preserving,
+        PortAssignment::Preserving,
     );
     punch_between(behavior, behavior)
 }
@@ -104,7 +104,7 @@ impl Punch {
 
 /// How the datagrams from `source` to `destination` ended, in the order they
 /// ended.
-fn outcomes(lab: &Lab, source: &str, destination: &str) -> Vec<Outcome> {
+fn outcomes(lab: &Lab, source: &str, destination: &str) -> Vec<DatagramOutcome> {
     let (source, destination) = (addr(source), addr(destination));
     lab.net
         .fates()
@@ -114,15 +114,15 @@ fn outcomes(lab: &Lab, source: &str, destination: &str) -> Vec<Outcome> {
         .collect()
 }
 
-fn delivered(source_seen: &str, arrived_at: &str) -> Outcome {
-    Outcome::Delivered {
+fn delivered(source_seen: &str, destination_seen: &str) -> DatagramOutcome {
+    DatagramOutcome::Delivered {
         source_seen: addr(source_seen),
-        arrived_at: addr(arrived_at),
+        destination_seen: addr(destination_seen),
     }
 }
 
-fn dropped(reason: DropReason) -> Outcome {
-    Outcome::Dropped(reason)
+fn dropped(reason: DropCause) -> DatagramOutcome {
+    DatagramOutcome::Dropped(reason)
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,7 +134,7 @@ async fn the_first_datagram_finds_no_mapping_and_the_reply_goes_in_whatever_the_
         assert_silent(b);
         assert_eq!(
             outcomes(lab, "192.168.1.10:40000", B_EXTERNAL),
-            [dropped(DropReason::NoMapping)],
+            [dropped(DropCause::NoMapping)],
             "{filtering:?}"
         );
         b.send_to(b"reply", addr(A_EXTERNAL)).expect("sent");
@@ -163,7 +163,7 @@ async fn a_datagram_alone_gets_nowhere_however_often_it_is_sent() {
         assert_silent(&b);
         assert_eq!(
             outcomes(&lab, "192.168.1.10:40000", B_EXTERNAL),
-            [dropped(DropReason::NoMapping); 3],
+            [dropped(DropCause::NoMapping); 3],
             "{filtering:?}"
         );
     }
@@ -220,7 +220,7 @@ async fn a_reply_sent_after_the_first_datagram_got_to_the_nat_is_no_simultaneous
         assert_eq!(received(a).payload, &b"reply"[..], "{filtering:?}");
         assert_eq!(
             outcomes(lab, "192.168.1.10:40000", B_EXTERNAL),
-            [dropped(DropReason::NoMapping)],
+            [dropped(DropCause::NoMapping)],
             "{filtering:?}"
         );
         assert_eq!(
@@ -238,7 +238,7 @@ async fn a_hole_is_there_only_once_the_datagram_that_makes_it_got_to_the_nat() {
         let behavior = nat(
             MappingBehavior::EndpointIndependent,
             filtering,
-            PortAllocation::Preserving,
+            PortAssignment::Preserving,
         );
         let (_, home) = lab.nat_behind(lab.internet, "203.0.113.1", behavior);
         let host = lab.host(home, "192.168.1.10");
@@ -268,7 +268,7 @@ async fn a_hole_is_there_only_once_the_datagram_that_makes_it_got_to_the_nat() {
         let early = if filtering == FilteringBehavior::EndpointIndependent {
             delivered("192.0.2.5:7000", "192.168.1.10:40000")
         } else {
-            dropped(DropReason::Filtered)
+            dropped(DropCause::Filtered)
         };
         assert_eq!(
             outcomes(&lab, "192.0.2.5:7000", A_EXTERNAL),
@@ -290,12 +290,12 @@ async fn after_the_opening_the_filtering_decides_who_else_gets_in() {
         (
             FilteringBehavior::AddressDependent,
             delivered("198.51.100.1:40001", "192.168.1.10:40000"),
-            dropped(DropReason::Filtered),
+            dropped(DropCause::Filtered),
         ),
         (
             FilteringBehavior::AddressAndPortDependent,
-            dropped(DropReason::Filtered),
-            dropped(DropReason::Filtered),
+            dropped(DropCause::Filtered),
+            dropped(DropCause::Filtered),
         ),
     ];
     for (filtering, from_other_port, from_other_host) in expected {
@@ -351,7 +351,7 @@ struct End {
 
 impl End {
     fn behavior(self) -> GatewayBehavior {
-        nat(self.mapping, self.filtering, PortAllocation::Preserving)
+        nat(self.mapping, self.filtering, PortAssignment::Preserving)
     }
 }
 
@@ -382,8 +382,8 @@ const B_SIDE: Side = Side {
 /// What came of a punch: how the datagram of each end to the predicted
 /// address of the other ended, and what each end received.
 struct Punched {
-    a_to_b: Vec<Outcome>,
-    b_to_a: Vec<Outcome>,
+    a_to_b: Vec<DatagramOutcome>,
+    b_to_a: Vec<DatagramOutcome>,
     at_a: Option<Datagram>,
     at_b: Option<Datagram>,
 }
@@ -489,7 +489,7 @@ async fn each_mapping_against_each_filtering_decides_what_a_punch_to_the_predict
                         "{label}"
                     );
                 } else {
-                    assert_eq!(outcomes, &[dropped(DropReason::Filtered)], "{label}");
+                    assert_eq!(outcomes, &[dropped(DropCause::Filtered)], "{label}");
                     assert_eq!(datagram, &None, "{label}");
                 }
             }
@@ -560,7 +560,7 @@ async fn some_pairs_of_nats_punch_through_and_others_do_not() {
                     );
                 }
                 None => {
-                    assert_eq!(outcomes, &[dropped(DropReason::Filtered)], "{label}");
+                    assert_eq!(outcomes, &[dropped(DropCause::Filtered)], "{label}");
                     assert_eq!(datagram, &None, "{label}");
                 }
             }

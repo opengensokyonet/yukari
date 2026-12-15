@@ -9,7 +9,7 @@ use std::{
 use nitori_clock_tokio::TokioClock;
 use yukari_memory_network::{
     FilteringBehavior, Forwarder, GatewayBehavior, GatewayId, Hairpinning, HostId, IpVersion,
-    MappingBehavior, MappingRefresh, Network, PortAllocation, RealmAddress, RealmId, Socket,
+    MappingBehavior, MappingRefresh, Network, PortAssignment, RealmAddress, RealmId, Socket,
     SocketLinkBinding, Translation,
 };
 
@@ -33,12 +33,12 @@ pub fn addr(text: &str) -> SocketAddr {
 pub fn nat(
     mapping: MappingBehavior,
     filtering: FilteringBehavior,
-    port_allocation: PortAllocation,
+    port_assignment: PortAssignment,
 ) -> GatewayBehavior {
     GatewayBehavior {
         translation: Translation::Nat44 {
             mapping,
-            port_allocation,
+            port_assignment,
             hairpinning: Hairpinning::Supported,
         },
         filtering,
@@ -54,7 +54,7 @@ pub fn home_router() -> GatewayBehavior {
     nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Preserving,
+        PortAssignment::Preserving,
     )
 }
 

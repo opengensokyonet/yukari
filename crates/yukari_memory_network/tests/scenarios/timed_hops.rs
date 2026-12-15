@@ -6,8 +6,8 @@ use std::time::Duration;
 use tokio::time::{Instant, advance};
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    Attachment, DropReason, FORWARDER_REGISTRATION_PAYLOAD, FilteringBehavior, Impairment,
-    MappingBehavior, Outcome, PortAllocation, RealmAddress,
+    Attachment, DatagramOutcome, DropCause, FORWARDER_REGISTRATION_PAYLOAD, FilteringBehavior,
+    Impairment, MappingBehavior, PortAssignment, RealmAddress,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -45,7 +45,10 @@ async fn a_datagram_has_its_fate_when_it_arrives() {
     let fates = lab.net.fates();
     assert_eq!(fates.len(), 1);
     assert_eq!(fates[0].sent_at, Duration::ZERO);
-    assert!(matches!(fates[0].outcome, Outcome::Delivered { .. }));
+    assert!(matches!(
+        fates[0].outcome,
+        DatagramOutcome::Delivered { .. }
+    ));
     assert_eq!(received(&b).payload, &b"x"[..]);
 }
 
@@ -71,7 +74,10 @@ async fn a_datagram_whose_socket_is_gone_when_it_arrives_has_no_route() {
     advance(100 * MILLISECOND).await;
     let fates = lab.net.fates();
     assert_eq!(fates.len(), 1);
-    assert_eq!(fates[0].outcome, Outcome::Dropped(DropReason::NoRoute));
+    assert_eq!(
+        fates[0].outcome,
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -104,7 +110,10 @@ async fn a_datagram_whose_address_is_gone_when_it_arrives_has_no_route() {
     advance(100 * MILLISECOND).await;
     let fates = lab.net.fates();
     assert_eq!(fates.len(), 1);
-    assert_eq!(fates[0].outcome, Outcome::Dropped(DropReason::NoRoute));
+    assert_eq!(
+        fates[0].outcome,
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -133,7 +142,10 @@ async fn a_connection_that_is_down_when_the_datagram_gets_to_it_drops_it() {
     advance(20 * MILLISECOND).await;
     let fates = lab.net.fates();
     assert_eq!(fates.len(), 1);
-    assert_eq!(fates[0].outcome, Outcome::Dropped(DropReason::Disconnected));
+    assert_eq!(
+        fates[0].outcome,
+        DatagramOutcome::Dropped(DropCause::Disconnected)
+    );
     assert_silent(&server);
 }
 
@@ -263,7 +275,7 @@ async fn a_datagram_the_uplink_drops_has_still_made_its_mapping_and_permit_at_th
     client.send_to(b"knock", peer.local_addr()).expect("sent");
     assert_eq!(
         lab.net.fates().last().map(|fate| fate.outcome),
-        Some(Outcome::Dropped(DropReason::Disconnected))
+        Some(DatagramOutcome::Dropped(DropCause::Disconnected))
     );
     assert_silent(&peer);
     lab.net.set_connected(uplink, true).expect("a connection");
@@ -310,7 +322,7 @@ async fn a_loop_through_the_nat_does_not_cross_its_uplink() {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server = lab.socket(lab.internet, "198.51.100.1:1000");
@@ -333,7 +345,7 @@ async fn a_loop_through_the_nat_does_not_cross_its_uplink() {
     assert!(
         outcomes
             .iter()
-            .all(|outcome| matches!(outcome, Outcome::Delivered { .. })),
+            .all(|outcome| matches!(outcome, DatagramOutcome::Delivered { .. })),
         "{outcomes:?}"
     );
 }

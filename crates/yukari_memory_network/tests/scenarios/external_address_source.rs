@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
     AddressRemovedError, AddressVersionMismatchError, ExternalAddressWatchError, FilteringBehavior,
-    GatewayBehavior, IpVersion, MappingBehavior, PortAllocation, RealmAddress,
+    GatewayBehavior, IpVersion, MappingBehavior, PortAssignment, RealmAddress,
     SocketExternalAddressSource,
 };
 
@@ -63,7 +63,7 @@ fn renumbering() -> GatewayBehavior {
     nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     )
 }
 
@@ -281,7 +281,7 @@ async fn the_address_agrees_with_what_real_datagrams_show_through_two_nats() {
     let carrier = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Random,
+        PortAssignment::Random,
     );
     let (_, carrier_realm) = lab.nat_behind(lab.internet, "203.0.113.7", carrier);
     let (_, home) = lab.nat_behind(carrier_realm, "100.64.0.2", home_router());
@@ -374,7 +374,7 @@ async fn a_nat_that_does_not_loop_back_holds_nothing_toward_its_own_address() {
     let behavior = GatewayBehavior {
         translation: yukari_memory_network::Translation::Nat44 {
             mapping: MappingBehavior::EndpointIndependent,
-            port_allocation: PortAllocation::Preserving,
+            port_assignment: PortAssignment::Preserving,
             hairpinning: yukari_memory_network::Hairpinning::Unsupported,
         },
         ..home_router()
@@ -472,7 +472,7 @@ async fn reports(seed: u64) -> Vec<Change> {
     let behavior = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Random,
+        PortAssignment::Random,
     );
     let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");

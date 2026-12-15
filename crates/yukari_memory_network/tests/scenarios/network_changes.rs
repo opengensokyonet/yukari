@@ -1,8 +1,8 @@
 //! A network that changes while it runs.
 
 use yukari_memory_network::{
-    AddressRemovedError, DropReason, FilteringBehavior, GatewayBehavior, MappingBehavior, Outcome,
-    PortAllocation, RealmAddress, RecvError, SendError,
+    AddressRemovedError, DatagramOutcome, DropCause, FilteringBehavior, GatewayBehavior,
+    MappingBehavior, PortAssignment, RealmAddress, RecvError, SendError,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -34,7 +34,7 @@ async fn a_host_that_loses_its_address_stops_and_a_new_address_is_reachable() {
     peer.send_to(b"2", addr("198.51.100.1:1000")).expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoRoute)
+        DatagramOutcome::Dropped(DropCause::NoRoute)
     );
     // the host comes back under another address, in the same realm
     lab.net
@@ -88,7 +88,7 @@ async fn a_restarted_gateway_forgets_its_mappings() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
     client.send_to(b"again", server.local_addr()).expect("sent");
     assert_eq!(
@@ -104,7 +104,7 @@ async fn a_gateway_that_changes_its_behavior_applies_it_to_new_mappings() {
     let eim = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", eim);
     let first = lab.socket(lab.internet, "198.51.100.1:1000");
@@ -116,7 +116,7 @@ async fn a_gateway_that_changes_its_behavior_applies_it_to_new_mappings() {
     let apdm = GatewayBehavior {
         translation: yukari_memory_network::Translation::Nat44 {
             mapping: MappingBehavior::AddressAndPortDependent,
-            port_allocation: PortAllocation::Sequential,
+            port_assignment: PortAssignment::Sequential,
             hairpinning: yukari_memory_network::Hairpinning::Supported,
         },
         ..eim

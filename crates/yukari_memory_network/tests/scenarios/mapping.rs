@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 
-use yukari_memory_network::{FilteringBehavior, MappingBehavior, PortAllocation};
+use yukari_memory_network::{FilteringBehavior, MappingBehavior, PortAssignment};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -14,7 +14,7 @@ async fn sources_seen_by_three_servers(mapping: MappingBehavior) -> [SocketAddr;
     let behavior = nat(
         mapping,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let first = lab.host(lab.internet, "198.51.100.1");
@@ -66,7 +66,7 @@ async fn two_inside_sockets_get_different_mappings_under_every_behavior() {
         let behavior = nat(
             mapping,
             FilteringBehavior::EndpointIndependent,
-            PortAllocation::Sequential,
+            PortAssignment::Sequential,
         );
         let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
         let server = lab.socket(lab.internet, "198.51.100.1:1000");

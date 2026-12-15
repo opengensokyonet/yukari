@@ -1,6 +1,6 @@
 //! The forwarder node on the public network.
 
-use yukari_memory_network::{DropReason, FORWARDER_REGISTRATION_PAYLOAD, Outcome};
+use yukari_memory_network::{DatagramOutcome, DropCause, FORWARDER_REGISTRATION_PAYLOAD};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -72,7 +72,7 @@ async fn datagrams_are_forwarded_both_ways_unread() {
         .net
         .fates()
         .into_iter()
-        .filter(|fate| matches!(fate.outcome, Outcome::Delivered { .. }))
+        .filter(|fate| matches!(fate.outcome, DatagramOutcome::Delivered { .. }))
         .count();
     assert_eq!(delivered, 5, "register, to the forwarder, on, back, on");
 }
@@ -136,6 +136,6 @@ async fn the_path_through_the_forwarder_needs_the_nat_mapping_of_the_entity() {
     assert_silent(&entity);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
 }

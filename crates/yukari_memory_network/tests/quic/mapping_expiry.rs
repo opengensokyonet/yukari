@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 
-use yukari_memory_network::DropReason;
+use yukari_memory_network::DropCause;
 
 use super::{
     scene::{Scene, delivered_to, dropped},
@@ -39,7 +39,7 @@ fn after_the_mapping_timeout_a_request_of_the_client_is_lost_at_the_servers_rout
         assert!(!lost.is_empty());
         for (fate, reason) in &lost {
             assert_eq!(fate.destination, server_external, "{fate:?}");
-            assert_eq!(*reason, DropReason::NoMapping, "{fate:?}");
+            assert_eq!(*reason, DropCause::NoMapping, "{fate:?}");
         }
         assert_eq!(delivered_to(&fates, server_external), 0);
         assert_eq!(delivered_to(&fates, addr(CLIENT_EXTERNAL)), 0);
@@ -63,7 +63,7 @@ fn after_the_mapping_timeout_a_request_of_the_server_is_lost_at_the_clients_rout
         assert!(!lost.is_empty());
         for (fate, reason) in &lost {
             assert_eq!(fate.destination, client_external, "{fate:?}");
-            assert_eq!(*reason, DropReason::NoMapping, "{fate:?}");
+            assert_eq!(*reason, DropCause::NoMapping, "{fate:?}");
         }
         assert_eq!(delivered_to(&fates, client_external), 0);
         assert_eq!(delivered_to(&fates, addr(SERVER_EXTERNAL)), 0);

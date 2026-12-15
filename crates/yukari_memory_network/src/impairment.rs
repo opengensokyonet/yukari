@@ -14,7 +14,7 @@ use core::time::Duration;
 use snafu::{Snafu, ensure};
 
 use crate::{
-    fate::DropReason,
+    fate::DropCause,
     gateway::{GatewayId, UnknownGatewayError},
     host::{HostId, UnknownHostError},
     random::SplitMix64,
@@ -96,27 +96,29 @@ pub struct Impairment {
     pub max_payload: Option<usize>,
 }
 
-/// A connection of the network.
+/// Where a host or a gateway attaches to a realm: a host to a realm it has
+/// an address in, or a gateway to its outside realm. Impairments, and being
+/// connected or not, are set on an attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Attachment {
-    /// The connection of a host to a realm it has an address in.
+    /// A host attached to a realm it has an address in.
     Host {
         /// The host.
         host: HostId,
         /// The realm.
         realm: RealmId,
     },
-    /// The connection of a gateway to its outside realm, at the outside end
-    /// of the gateway.
+    /// A gateway attached to its outside realm, at the outside end of the
+    /// gateway.
     GatewayUplink(GatewayId),
 }
 
-/// A connection that the network does not have.
+/// An attachment that the network does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(module(attachment_error), visibility(pub(crate)))]
 pub enum AttachmentError {
     /// The host is not one of the network.
-    #[snafu(display("no such connection"))]
+    #[snafu(display("no such attachment"))]
     UnknownHost {
         /// Why.
         source: UnknownHostError,
@@ -130,7 +132,7 @@ pub enum AttachmentError {
         realm: RealmId,
     },
     /// The gateway is not one of the network.
-    #[snafu(display("no such connection"))]
+    #[snafu(display("no such attachment"))]
     UnknownGateway {
         /// Why.
         source: UnknownGatewayError,
@@ -139,14 +141,14 @@ pub enum AttachmentError {
 
 /// The state of one connection.
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectionState {
+pub(crate) struct AttachmentState {
     impairment: Impairment,
     connected: bool,
     random: SplitMix64,
     consecutive_losses: u32,
 }
 
-impl ConnectionState {
+impl AttachmentState {
     pub(crate) fn new(random: SplitMix64) -> Self {
         Self {
             impairment: Impairment::default(),
@@ -165,7 +167,7 @@ impl ConnectionState {
     }
 
     /// The delay of a datagram of `len` bytes crossing, or why it does not.
-    pub(crate) fn cross(&mut self, len: usize) -> Result<Duration, DropReason> {
+    pub(crate) fn cross(&mut self, len: usize) -> Result<Duration, DropCause> {
         // one draw for every crossing, so that later fates do not depend on
         // earlier verdicts
         let draw = self
@@ -173,16 +175,16 @@ impl ConnectionState {
             .loss
             .map(|loss| loss.rate.happens(&mut self.random));
         if !self.connected {
-            return Err(DropReason::Disconnected);
+            return Err(DropCause::Disconnected);
         }
         if self.impairment.max_payload.is_some_and(|max| len > max) {
-            return Err(DropReason::MaxPayloadExceeded);
+            return Err(DropCause::MaxPayloadExceeded);
         }
         if let (Some(loss), Some(true)) = (self.impairment.loss, draw)
             && self.consecutive_losses < loss.burst
         {
             self.consecutive_losses += 1;
-            return Err(DropReason::RandomLoss);
+            return Err(DropCause::RandomLoss);
         }
         self.consecutive_losses = 0;
         Ok(self.impairment.delay)

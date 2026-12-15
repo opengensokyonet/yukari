@@ -3,7 +3,7 @@
 use yukari_memory_network::{
     AddGatewayError, AddHostAddressError, BindError, FilteringBehavior, GatewayBehavior,
     GatewayBehaviorError, GatewayId, Hairpinning, HostId, IpVersion, MappingBehavior,
-    PortAllocation, RealmAddress, RealmId, SetGatewayBehaviorError, Translation,
+    PortAssignment, RealmAddress, RealmId, SetGatewayBehaviorError, Translation,
     UnknownGatewayError,
 };
 
@@ -103,7 +103,7 @@ async fn a_gateway_cannot_have_a_behavior_it_cannot_have() {
     let nat44 = GatewayBehavior {
         translation: Translation::Nat44 {
             mapping: MappingBehavior::EndpointIndependent,
-            port_allocation: PortAllocation::Preserving,
+            port_assignment: PortAssignment::Preserving,
             hairpinning: Hairpinning::Supported,
         },
         ..firewall(FilteringBehavior::EndpointIndependent)

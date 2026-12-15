@@ -3,7 +3,9 @@
 
 use core::{net::SocketAddr, time::Duration};
 
-use yukari_memory_network::{DropReason, FORWARDER_REGISTRATION_PAYLOAD, Fate, Outcome};
+use yukari_memory_network::{
+    DatagramFate, DatagramOutcome, DropCause, FORWARDER_REGISTRATION_PAYLOAD,
+};
 
 use super::{
     support::{Connection, Endpoints},
@@ -58,28 +60,29 @@ impl Scene {
     }
 
     /// The fates of the datagrams sent since the scene was ready, in order.
-    pub fn fates(&self) -> Vec<Fate> {
+    pub fn fates(&self) -> Vec<DatagramFate> {
         self.world.lab.net.fates().split_off(self.mark)
     }
 }
 
 /// The datagrams among `fates` that were dropped, with the reason.
-pub fn dropped(fates: &[Fate]) -> Vec<(Fate, DropReason)> {
+pub fn dropped(fates: &[DatagramFate]) -> Vec<(DatagramFate, DropCause)> {
     fates
         .iter()
         .filter_map(|fate| match fate.outcome {
-            Outcome::Dropped(reason) => Some((*fate, reason)),
-            Outcome::Delivered { .. } => None,
+            DatagramOutcome::Dropped(reason) => Some((*fate, reason)),
+            DatagramOutcome::Delivered { .. } => None,
         })
         .collect()
 }
 
 /// How many of `fates` were delivered, of those sent to `destination`.
-pub fn delivered_to(fates: &[Fate], destination: SocketAddr) -> usize {
+pub fn delivered_to(fates: &[DatagramFate], destination: SocketAddr) -> usize {
     fates
         .iter()
         .filter(|fate| {
-            fate.destination == destination && matches!(fate.outcome, Outcome::Delivered { .. })
+            fate.destination == destination
+                && matches!(fate.outcome, DatagramOutcome::Delivered { .. })
         })
         .count()
 }

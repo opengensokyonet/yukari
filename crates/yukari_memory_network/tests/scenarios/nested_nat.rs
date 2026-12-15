@@ -1,7 +1,7 @@
 //! A home router behind a carrier NAT.
 
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, MappingBehavior, Outcome, PortAllocation,
+    DatagramOutcome, DropCause, FilteringBehavior, MappingBehavior, PortAssignment,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -24,13 +24,13 @@ fn nested() -> Nested {
     let carrier = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (_, carrier_realm) = lab.nat_behind(lab.internet, "203.0.113.7", carrier);
     let home = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (_, home_realm) = lab.nat_behind(carrier_realm, "100.64.0.2", home);
     let server = lab.socket(lab.internet, "198.51.100.1:1000");
@@ -72,9 +72,9 @@ async fn a_reply_to_the_external_address_goes_in_through_both_nats() {
     assert_eq!(datagram.source, server.local_addr());
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Delivered {
+        DatagramOutcome::Delivered {
             source_seen: server.local_addr(),
-            arrived_at: client.local_addr(),
+            destination_seen: client.local_addr(),
         }
     );
 }
@@ -94,7 +94,7 @@ async fn the_outer_nat_filters_what_the_inner_one_would_let_in() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Filtered)
+        DatagramOutcome::Dropped(DropCause::Filtered)
     );
 }
 
@@ -124,7 +124,7 @@ async fn private_addresses_are_not_routable_from_outside() {
         server.send_to(b"in", addr(private)).expect("sent");
         assert_eq!(
             last_outcome(&lab.net),
-            Outcome::Dropped(DropReason::NoRoute),
+            DatagramOutcome::Dropped(DropCause::NoRoute),
             "{private}"
         );
     }

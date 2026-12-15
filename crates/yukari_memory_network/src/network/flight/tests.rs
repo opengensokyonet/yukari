@@ -12,8 +12,8 @@ use nitori_clock_tokio::TokioClock;
 
 use super::super::{Origin, PortOwner};
 use crate::{
-    DropReason, FilteringBehavior, GatewayBehavior, Hairpinning, IpVersion, MappingBehavior,
-    MappingRefresh, Network, Outcome, PortAllocation, RealmAddress, Translation,
+    DatagramOutcome, DropCause, FilteringBehavior, GatewayBehavior, Hairpinning, IpVersion,
+    MappingBehavior, MappingRefresh, Network, PortAssignment, RealmAddress, Translation,
     forwarder::ForwarderState,
 };
 
@@ -41,7 +41,7 @@ async fn a_nat_with_no_external_port_left_drops_the_datagram_for_it() {
             GatewayBehavior {
                 translation: Translation::Nat44 {
                     mapping: MappingBehavior::EndpointIndependent,
-                    port_allocation: PortAllocation::Sequential,
+                    port_assignment: PortAssignment::Sequential,
                     hairpinning: Hairpinning::Supported,
                 },
                 filtering: FilteringBehavior::EndpointIndependent,
@@ -89,7 +89,7 @@ async fn a_nat_with_no_external_port_left_drops_the_datagram_for_it() {
     assert_eq!(fates.len(), 1);
     assert_eq!(
         fates[0].outcome,
-        Outcome::Dropped(DropReason::PortsExhausted)
+        DatagramOutcome::Dropped(DropCause::PortsExhausted)
     );
 }
 
@@ -140,12 +140,12 @@ async fn forwarders_that_send_to_each_other_stop_at_the_limit() {
     let fates = net.fates();
     let delivered = fates
         .iter()
-        .filter(|fate| matches!(fate.outcome, Outcome::Delivered { .. }))
+        .filter(|fate| matches!(fate.outcome, DatagramOutcome::Delivered { .. }))
         .count();
     assert_eq!(delivered, 17, "the sent one and the 16 sent on");
     assert_eq!(fates.len(), 18);
     assert_eq!(
         fates.last().expect("a fate").outcome,
-        Outcome::Dropped(DropReason::ForwardLimitExceeded)
+        DatagramOutcome::Dropped(DropCause::ForwardLimitExceeded)
     );
 }

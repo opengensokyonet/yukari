@@ -1,6 +1,6 @@
 //! Two hosts behind one NAT.
 
-use yukari_memory_network::{FilteringBehavior, MappingBehavior, Outcome, PortAllocation};
+use yukari_memory_network::{DatagramOutcome, FilteringBehavior, MappingBehavior, PortAssignment};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -10,7 +10,7 @@ async fn hosts_in_one_realm_reach_each_other_directly_without_a_mapping() {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let first = lab.socket(home, "192.168.1.10:40000");
@@ -20,9 +20,9 @@ async fn hosts_in_one_realm_reach_each_other_directly_without_a_mapping() {
     assert_eq!(datagram.source, addr("192.168.1.10:40000"));
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Delivered {
+        DatagramOutcome::Delivered {
             source_seen: addr("192.168.1.10:40000"),
-            arrived_at: addr("192.168.1.11:40000"),
+            destination_seen: addr("192.168.1.11:40000"),
         }
     );
     // the NAT held nothing for it: the first mapping the first socket gets
@@ -38,7 +38,7 @@ async fn the_same_pair_through_the_external_address_sees_external_sources() {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server = lab.socket(lab.internet, "198.51.100.1:1000");

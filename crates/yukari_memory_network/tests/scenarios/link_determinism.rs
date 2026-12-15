@@ -3,20 +3,20 @@
 use std::{net::SocketAddr, time::Duration};
 
 use yukari_memory_network::{
-    Attachment, Fate, FilteringBehavior, Impairment, MappingBehavior, PortAllocation, Probability,
-    RandomLoss,
+    Attachment, DatagramFate, FilteringBehavior, Impairment, MappingBehavior, PortAssignment,
+    Probability, RandomLoss,
 };
 
 use crate::{common::*, scenarios::steps::*};
 
 /// Four clients behind one NAT with random ports, and a lossy connection;
 /// the server's links with what arrived on each, and every fate.
-async fn run(seed: u64) -> (Vec<(SocketAddr, Vec<u8>)>, Vec<Fate>) {
+async fn run(seed: u64) -> (Vec<(SocketAddr, Vec<u8>)>, Vec<DatagramFate>) {
     let lab = Lab::new(seed);
     let behavior = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Random,
+        PortAssignment::Random,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");

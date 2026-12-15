@@ -22,10 +22,10 @@ use snafu::{Snafu, ensure};
 use self::mapping::{Binding, Table};
 pub use self::{
     filtering::FilteringBehavior,
-    mapping::{MappingBehavior, PortAllocation},
+    mapping::{MappingBehavior, PortAssignment},
 };
 use crate::{
-    impairment::ConnectionState,
+    impairment::AttachmentState,
     random::{Place, SplitMix64},
     realm::{IpVersion, RealmId},
 };
@@ -83,7 +83,7 @@ pub enum Translation {
         /// When a mapping is reused (RFC 4787 section 4.1).
         mapping: MappingBehavior,
         /// How the port of a mapping is chosen (RFC 4787 section 4.2).
-        port_allocation: PortAllocation,
+        port_assignment: PortAssignment,
         /// What happens to a datagram to the gateway's own external address
         /// (RFC 4787 section 6).
         hairpinning: Hairpinning,
@@ -173,7 +173,7 @@ pub(crate) struct GatewayState {
     pub(crate) external_ip: IpAddr,
     behavior: GatewayBehavior,
     table: Table,
-    pub(crate) uplink: ConnectionState,
+    pub(crate) uplink: AttachmentState,
 }
 
 impl GatewayState {
@@ -192,7 +192,7 @@ impl GatewayState {
             external_ip,
             behavior,
             table: Table::new(SplitMix64::for_place(seed, Place::GatewayPorts, index, 0)),
-            uplink: ConnectionState::new(SplitMix64::for_place(
+            uplink: AttachmentState::new(SplitMix64::for_place(
                 seed,
                 Place::GatewayUplink,
                 index,
@@ -262,7 +262,7 @@ impl GatewayState {
             }
             Translation::Nat44 {
                 mapping,
-                port_allocation,
+                port_assignment,
                 hairpinning,
             } => {
                 use outbound_error::*;
@@ -277,7 +277,7 @@ impl GatewayState {
                         binding.external_port
                     }
                     None => {
-                        let port = self.table.allocate(port_allocation, source);
+                        let port = self.table.allocate(port_assignment, source);
                         let port = port.ok_or(OutboundError::PortsExhausted)?;
                         let mut binding = Binding::new(source, scope, port, now);
                         binding.touch(destination, now);

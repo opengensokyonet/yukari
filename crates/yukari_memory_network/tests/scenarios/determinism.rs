@@ -3,20 +3,20 @@
 use std::time::Duration;
 
 use yukari_memory_network::{
-    Attachment, Fate, FilteringBehavior, Impairment, MappingBehavior, PortAllocation, Probability,
-    RandomLoss,
+    Attachment, DatagramFate, FilteringBehavior, Impairment, MappingBehavior, PortAssignment,
+    Probability, RandomLoss,
 };
 
 use crate::common::*;
 
 /// A run with random ports and random loss on the client's connection;
 /// every datagram's fate.
-async fn run(seed: u64) -> Vec<Fate> {
+async fn run(seed: u64) -> Vec<DatagramFate> {
     let lab = Lab::new(seed);
     let behavior = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Random,
+        PortAssignment::Random,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server_host = lab.host(lab.internet, "198.51.100.1");

@@ -1,8 +1,8 @@
 //! IPv6 behind a firewall that does not translate (RFC 6092).
 
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, HostId, IpVersion, MappingBehavior, Outcome, PortAllocation,
-    RealmId,
+    DatagramOutcome, DropCause, FilteringBehavior, HostId, IpVersion, MappingBehavior,
+    PortAssignment, RealmId,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -55,7 +55,7 @@ async fn an_inbound_datagram_needs_an_outbound_one_first() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Filtered)
+        DatagramOutcome::Dropped(DropCause::Filtered)
     );
 }
 
@@ -106,7 +106,7 @@ async fn the_pinhole_closes_after_its_timeout() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Filtered)
+        DatagramOutcome::Dropped(DropCause::Filtered)
     );
 }
 
@@ -125,7 +125,7 @@ async fn a_dual_stack_host_is_translated_in_one_realm_and_not_in_the_other() {
         nat(
             MappingBehavior::EndpointIndependent,
             FilteringBehavior::EndpointIndependent,
-            PortAllocation::Preserving,
+            PortAssignment::Preserving,
         ),
     );
     let host = lab.host(home, "192.168.1.10");

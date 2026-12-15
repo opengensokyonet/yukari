@@ -25,7 +25,7 @@
 //! of its connection to the outside realm, so a datagram going out makes or
 //! refreshes what the gateway holds before that connection can delay or drop
 //! it. Gateways forget by that clock
-//! what has been idle. A datagram has its [fate](Fate) when it ends, not when
+//! what has been idle. A datagram has its [fate](DatagramFate) when it ends, not when
 //! it is sent. All randomness follows from the seed, so that, with tokio's
 //! time paused on a current-thread runtime, a run that does the same things
 //! meets the same fates.
@@ -58,11 +58,11 @@ pub use self::{
     external_address::{
         ExternalAddressWatchError, NextExternalAddressChange, SocketExternalAddressSource,
     },
-    fate::{DropReason, Fate, Outcome},
+    fate::{DatagramFate, DatagramOutcome, DropCause},
     forwarder::{FORWARDER_REGISTRATION_PAYLOAD, Forwarder},
     gateway::{
         FilteringBehavior, GatewayBehavior, GatewayBehaviorError, GatewayId, Hairpinning,
-        MappingBehavior, MappingRefresh, OutboundError, PortAllocation, Translation,
+        MappingBehavior, MappingRefresh, OutboundError, PortAssignment, Translation,
         UnknownGatewayError,
     },
     host::{AddHostAddressError, HostId, RemoveHostAddressError, UnknownHostError},

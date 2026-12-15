@@ -2,7 +2,7 @@
 //! (RFC 4787 section 5).
 
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, MappingBehavior, Outcome, PortAllocation,
+    DatagramOutcome, DropCause, FilteringBehavior, MappingBehavior, PortAssignment,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -15,7 +15,7 @@ async fn admitted_senders(filtering: FilteringBehavior) -> [bool; 3] {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         filtering,
-        PortAllocation::Preserving,
+        PortAssignment::Preserving,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let first_host = lab.host(lab.internet, "198.51.100.1");
@@ -37,7 +37,7 @@ async fn admitted_senders(filtering: FilteringBehavior) -> [bool; 3] {
         if !admitted[index] {
             assert_eq!(
                 last_outcome(&lab.net),
-                Outcome::Dropped(DropReason::Filtered)
+                DatagramOutcome::Dropped(DropCause::Filtered)
             );
         }
     }
@@ -71,7 +71,7 @@ async fn a_datagram_to_a_port_without_a_mapping_is_dropped_for_having_none() {
         nat(
             MappingBehavior::EndpointIndependent,
             FilteringBehavior::EndpointIndependent,
-            PortAllocation::Preserving,
+            PortAssignment::Preserving,
         ),
     );
     let outsider = lab.socket(lab.internet, "198.51.100.1:1000");
@@ -80,7 +80,7 @@ async fn a_datagram_to_a_port_without_a_mapping_is_dropped_for_having_none() {
         .expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
 }
 
@@ -91,7 +91,7 @@ async fn one_mapping_admits_every_endpoint_its_client_sent_to() {
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Preserving,
+        PortAssignment::Preserving,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let first = lab.socket(lab.internet, "198.51.100.1:1000");

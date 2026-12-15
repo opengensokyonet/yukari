@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, advance};
 use yukari_memory_network::{
-    Attachment, DropReason, Impairment, Outcome, Probability, ProbabilityError, RandomLoss,
+    Attachment, DatagramOutcome, DropCause, Impairment, Probability, ProbabilityError, RandomLoss,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -170,7 +170,7 @@ async fn a_loss_of_every_datagram_stops_at_its_burst_limit() {
     assert_eq!(arrived, [false, false, true, false, false, true]);
     assert_eq!(
         lab.net.fates()[0].outcome,
-        Outcome::Dropped(DropReason::RandomLoss)
+        DatagramOutcome::Dropped(DropCause::RandomLoss)
     );
 }
 
@@ -190,7 +190,7 @@ async fn a_datagram_over_the_max_payload_is_dropped() {
     assert_silent(&b);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::MaxPayloadExceeded)
+        DatagramOutcome::Dropped(DropCause::MaxPayloadExceeded)
     );
     a.send_to(&[0; 1200], b.local_addr()).expect("sent");
     assert_eq!(received(&b).payload.len(), 1200);
@@ -204,7 +204,7 @@ async fn a_connection_that_is_down_drops_everything_until_it_is_up_again() {
     assert_silent(&b);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Disconnected)
+        DatagramOutcome::Dropped(DropCause::Disconnected)
     );
     lab.net.set_connected(a_link, true).expect("a connection");
     a.send_to(b"y", b.local_addr()).expect("sent");
@@ -230,7 +230,7 @@ async fn the_receivers_connection_that_is_down_drops_what_comes_to_it() {
     a.send_to(b"x", b.local_addr()).expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Disconnected)
+        DatagramOutcome::Dropped(DropCause::Disconnected)
     );
 }
 
@@ -247,7 +247,7 @@ async fn the_uplink_of_a_gateway_going_down_cuts_the_realm_off() {
     client.send_to(b"x", server.local_addr()).expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Disconnected)
+        DatagramOutcome::Dropped(DropCause::Disconnected)
     );
     client.send_to(b"y", neighbor.local_addr()).expect("sent");
     assert_eq!(received(&neighbor).payload, &b"y"[..], "inside still works");

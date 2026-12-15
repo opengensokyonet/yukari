@@ -18,7 +18,7 @@ pub(crate) use self::route::{Origin, Peek};
 pub use self::topology::AddGatewayError;
 pub use self::topology::SetGatewayBehaviorError;
 use crate::{
-    fate::Fate,
+    fate::DatagramFate,
     forwarder::ForwarderState,
     gateway::{GatewayId, GatewayState, UnknownGatewayError},
     host::{HostId, HostState, UnknownHostError},
@@ -36,7 +36,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// Time is the network's clock; with tokio's time paused on a current-thread
 /// runtime and the same seed, a run that does the same things meets the same
-/// [fates](Fate).
+/// [fates](DatagramFate).
 ///
 /// A datagram goes on hop by hop, and each hop (leaving its host, crossing a
 /// connection, passing a gateway, coming to a socket or a forwarder) happens
@@ -100,7 +100,7 @@ pub(crate) struct State {
     pub(crate) ports: HashMap<(RealmId, SocketAddr), PortEntry>,
     pub(crate) next_port_id: u64,
     /// How each datagram ended, in the order they ended.
-    pub(crate) fates: Vec<Fate>,
+    pub(crate) fates: Vec<DatagramFate>,
     /// Who waits for the network to change: wakers of the futures of links
     /// and of external address sources.
     watchers: Vec<Waker>,
@@ -209,7 +209,7 @@ impl<C: MonotonicClock> Network<C> {
     /// What became of every datagram that has ended so far, in the order
     /// they ended; a datagram still on its way has none yet. A datagram that
     /// a forwarder sends on is one of them.
-    pub fn fates(&self) -> Vec<Fate> {
+    pub fn fates(&self) -> Vec<DatagramFate> {
         self.shared.lock().fates.clone()
     }
 }

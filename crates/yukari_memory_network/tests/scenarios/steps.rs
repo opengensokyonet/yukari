@@ -13,8 +13,8 @@ pub use sakuya_link::{
     AcceptingLinkBinding, ConnectingLinkBinding, EcnMarking, Link, LinkBinding, OutgoingDatagram,
 };
 use yukari_memory_network::{
-    Datagram, FilteringBehavior, GatewayBehavior, MappingRefresh, Outcome, RealmId, SocketLink,
-    Translation,
+    Datagram, DatagramOutcome, FilteringBehavior, GatewayBehavior, MappingRefresh, RealmId,
+    SocketLink, Translation,
 };
 
 use crate::common::{Lab, TIMEOUT, TestLinkBinding, TestNetwork, TestSocket};
@@ -44,7 +44,7 @@ pub fn assert_silent(socket: &TestSocket) {
 }
 
 /// How the datagram sent last ended.
-pub fn last_outcome(net: &TestNetwork) -> Outcome {
+pub fn last_outcome(net: &TestNetwork) -> DatagramOutcome {
     net.fates().last().expect("a fate").outcome
 }
 

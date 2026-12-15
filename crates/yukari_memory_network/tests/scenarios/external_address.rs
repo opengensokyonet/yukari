@@ -2,7 +2,7 @@
 
 use yukari_memory_network::{
     ExternalAddressError, FilteringBehavior, GatewayBehavior, Hairpinning, MappingBehavior,
-    OutboundError, PortAllocation, Translation,
+    OutboundError, PortAssignment, Translation,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -13,7 +13,7 @@ async fn the_query_gives_the_source_a_real_datagram_has() {
     let carrier = nat(
         MappingBehavior::AddressAndPortDependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Random,
+        PortAssignment::Random,
     );
     let (_, carrier_realm) = lab.nat_behind(lab.internet, "203.0.113.7", carrier);
     let (_, home) = lab.nat_behind(carrier_realm, "100.64.0.2", home_router());
@@ -112,7 +112,7 @@ async fn an_observer_at_the_gateways_own_address_depends_on_hairpinning() {
     let behavior = GatewayBehavior {
         translation: Translation::Nat44 {
             mapping: MappingBehavior::EndpointIndependent,
-            port_allocation: PortAllocation::Preserving,
+            port_assignment: PortAssignment::Preserving,
             hairpinning: Hairpinning::Unsupported,
         },
         ..home_router()

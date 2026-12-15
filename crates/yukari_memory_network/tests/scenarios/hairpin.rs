@@ -2,8 +2,8 @@
 //! section 6).
 
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, GatewayBehavior, Hairpinning, MappingBehavior, Outcome,
-    PortAllocation, Translation,
+    DatagramOutcome, DropCause, FilteringBehavior, GatewayBehavior, Hairpinning, MappingBehavior,
+    PortAssignment, Translation,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -12,13 +12,13 @@ fn nat_hairpinning(hairpinning: Hairpinning) -> GatewayBehavior {
     GatewayBehavior {
         translation: Translation::Nat44 {
             mapping: MappingBehavior::EndpointIndependent,
-            port_allocation: PortAllocation::Sequential,
+            port_assignment: PortAssignment::Sequential,
             hairpinning,
         },
         ..nat(
             MappingBehavior::EndpointIndependent,
             FilteringBehavior::EndpointIndependent,
-            PortAllocation::Sequential,
+            PortAssignment::Sequential,
         )
     }
 }
@@ -67,9 +67,9 @@ async fn a_hairpinning_gateway_loops_the_datagram_back_with_the_senders_external
     );
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Delivered {
+        DatagramOutcome::Delivered {
             source_seen: addr("203.0.113.7:1025"),
-            arrived_at: addr("192.168.1.11:40000"),
+            destination_seen: addr("192.168.1.11:40000"),
         }
     );
 }
@@ -86,7 +86,7 @@ async fn a_gateway_without_hairpinning_drops_the_datagram() {
     assert_silent(&second);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::HairpinUnsupported)
+        DatagramOutcome::Dropped(DropCause::HairpinUnsupported)
     );
 }
 

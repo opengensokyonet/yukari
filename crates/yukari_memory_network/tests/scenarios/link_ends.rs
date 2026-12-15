@@ -2,7 +2,7 @@
 
 use sakuya_link::MIN_DATAGRAM_SIZE;
 use yukari_memory_network::{
-    AddressRemovedError, DropReason, Outcome, RealmAddress, RecvError,
+    AddressRemovedError, DatagramOutcome, DropCause, RealmAddress, RecvError,
     SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLinkSendError,
 };
 
@@ -111,7 +111,7 @@ async fn a_datagram_that_the_network_drops_is_not_received() {
     send_on(&link, b"nowhere").await;
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoRoute)
+        DatagramOutcome::Dropped(DropCause::NoRoute)
     );
 }
 

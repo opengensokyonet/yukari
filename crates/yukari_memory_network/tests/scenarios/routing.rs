@@ -1,6 +1,6 @@
 //! Where datagrams go in the public network.
 
-use yukari_memory_network::{DropReason, Outcome};
+use yukari_memory_network::{DatagramOutcome, DropCause};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -24,7 +24,7 @@ async fn an_address_that_no_host_has_has_no_route() {
     a.send_to(b"x", addr("198.51.100.77:1000")).expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoRoute)
+        DatagramOutcome::Dropped(DropCause::NoRoute)
     );
 }
 
@@ -36,7 +36,7 @@ async fn a_port_nothing_listens_at_has_no_route() {
     a.send_to(b"x", addr("198.51.100.2:2000")).expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoRoute)
+        DatagramOutcome::Dropped(DropCause::NoRoute)
     );
 }
 

@@ -4,7 +4,7 @@ use core::{net::SocketAddr, time::Duration};
 
 /// Why a datagram did not arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DropReason {
+pub enum DropCause {
     /// No host answers at the destination, or the datagram came to the end
     /// of the network without finding it. A socket that was dropped, or a
     /// host address that was removed, while the datagram was on its way
@@ -38,20 +38,21 @@ pub enum DropReason {
 
 /// How a datagram ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Outcome {
-    /// The datagram came to the socket, or the forwarder, at `arrived_at`,
+pub enum DatagramOutcome {
+    /// The datagram came to the socket, or the forwarder, at `destination_seen`,
     /// with `source_seen` as its source there. It has this fate at the time
     /// it comes, when the socket that listens at the address then has it in
     /// its queue; a datagram that finds nothing listening has been dropped
-    /// ([`DropReason::NoRoute`]) instead.
+    /// ([`DropCause::NoRoute`]) instead.
     Delivered {
         /// The source address the receiver sees.
         source_seen: SocketAddr,
-        /// The address the datagram arrived at, in the realm of its host.
-        arrived_at: SocketAddr,
+        /// The destination address the receiver sees: the address the
+        /// datagram arrived at, in the realm of its host.
+        destination_seen: SocketAddr,
     },
     /// The datagram was dropped.
-    Dropped(DropReason),
+    Dropped(DropCause),
 }
 
 /// The record of one datagram: when and from where it was sent, to where,
@@ -61,7 +62,7 @@ pub enum Outcome {
 /// The addresses are those the sender used, before any gateway changed
 /// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fate {
+pub struct DatagramFate {
     /// When the datagram was sent, on the network's clock since the network
     /// was made.
     pub sent_at: Duration,
@@ -70,5 +71,5 @@ pub struct Fate {
     /// The destination the sender gave.
     pub destination: SocketAddr,
     /// How the datagram ended.
-    pub outcome: Outcome,
+    pub outcome: DatagramOutcome,
 }

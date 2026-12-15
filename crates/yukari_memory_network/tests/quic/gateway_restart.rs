@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use sakuya_link::{ConnectingLinkBinding as _, EcnMarking, Link as _, OutgoingDatagram};
 use yukari_memory_network::{
-    DropReason, FORWARDER_REGISTRATION_PAYLOAD, GatewayBehavior, PortAllocation,
+    DropCause, FORWARDER_REGISTRATION_PAYLOAD, GatewayBehavior, PortAssignment,
 };
 
 use super::{
@@ -48,7 +48,7 @@ fn after_the_servers_router_restarts_a_request_of_the_client_is_lost_until_the_s
         assert!(!lost.is_empty());
         for (fate, reason) in &lost {
             assert_eq!(fate.destination, addr(SERVER_EXTERNAL), "{fate:?}");
-            assert_eq!(*reason, DropReason::NoMapping, "{fate:?}");
+            assert_eq!(*reason, DropCause::NoMapping, "{fate:?}");
         }
         assert_eq!(delivered_to(&fates, addr(SERVER_EXTERNAL)), 0);
 
@@ -118,7 +118,7 @@ fn sequential_router() -> GatewayBehavior {
     GatewayBehavior {
         translation: yukari_memory_network::Translation::Nat44 {
             mapping,
-            port_allocation: PortAllocation::Sequential,
+            port_assignment: PortAssignment::Sequential,
             hairpinning,
         },
         ..router
@@ -154,7 +154,7 @@ fn a_new_external_port_of_the_server_needs_a_new_registration() {
         assert!(!lost.is_empty());
         for (fate, reason) in &lost {
             assert_eq!(fate.destination, before, "{fate:?}");
-            assert_eq!(*reason, DropReason::NoMapping, "{fate:?}");
+            assert_eq!(*reason, DropCause::NoMapping, "{fate:?}");
         }
 
         // The server registers again from the same socket, which its link to

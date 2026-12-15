@@ -15,7 +15,7 @@ use crate::{
         AddHostAddressError, HostId, HostState, RemoveHostAddressError, add_host_address_error,
         remove_host_address_error,
     },
-    impairment::{Attachment, AttachmentError, ConnectionState, Impairment, attachment_error},
+    impairment::{Attachment, AttachmentError, AttachmentState, Impairment, attachment_error},
     random::{Place, SplitMix64},
     realm::{AddressVersionMismatchError, IpVersion, RealmAddress, RealmId, UnknownRealmError},
 };
@@ -237,12 +237,12 @@ impl<C: MonotonicClock> Network<C> {
         let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
         host_state.addresses.push(address);
         host_state
-            .connections
+            .attachments
             .entry(address.realm)
             .or_insert_with(|| {
-                ConnectionState::new(SplitMix64::for_place(
+                AttachmentState::new(SplitMix64::for_place(
                     seed,
-                    Place::HostConnection,
+                    Place::HostAttachment,
                     u64::from(host.0),
                     u64::from(address.realm.0),
                 ))
@@ -280,7 +280,7 @@ impl<C: MonotonicClock> Network<C> {
         impairment: Impairment,
     ) -> Result<(), AttachmentError> {
         let mut state = self.shared.lock();
-        state.connection_mut(attachment)?.set_impairment(impairment);
+        state.attachment_mut(attachment)?.set_impairment(impairment);
         Ok(())
     }
 
@@ -292,22 +292,22 @@ impl<C: MonotonicClock> Network<C> {
         connected: bool,
     ) -> Result<(), AttachmentError> {
         let mut state = self.shared.lock();
-        state.connection_mut(attachment)?.set_connected(connected);
+        state.attachment_mut(attachment)?.set_connected(connected);
         Ok(())
     }
 }
 
 impl State {
-    fn connection_mut(
+    fn attachment_mut(
         &mut self,
         attachment: Attachment,
-    ) -> Result<&mut ConnectionState, AttachmentError> {
+    ) -> Result<&mut AttachmentState, AttachmentError> {
         use attachment_error::*;
         match attachment {
             Attachment::Host { host, realm } => self
                 .host_mut(host)
                 .context(UnknownHostSnafu)?
-                .connections
+                .attachments
                 .get_mut(&realm)
                 .ok_or(AttachmentError::HostNotInRealm { host, realm }),
             Attachment::GatewayUplink(gateway) => Ok(&mut self

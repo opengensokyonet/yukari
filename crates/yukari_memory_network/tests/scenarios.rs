@@ -23,7 +23,7 @@ mod scenarios {
     mod mapping;
     mod nested_nat;
     mod network_changes;
-    mod port_allocation;
+    mod port_assignment;
     mod routing;
     mod same_nat;
     mod timed_hops;

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use snafu::Snafu;
 
 use crate::{
-    impairment::ConnectionState,
+    impairment::AttachmentState,
     realm::{AddressVersionMismatchError, RealmAddress, UnknownRealmError},
 };
 
@@ -33,7 +33,7 @@ pub(crate) struct HostState {
     pub(crate) addresses: Vec<RealmAddress>,
     /// The connection of the host to each realm it has an address in; it
     /// stays when the last address there goes.
-    pub(crate) connections: HashMap<crate::realm::RealmId, ConnectionState>,
+    pub(crate) attachments: HashMap<crate::realm::RealmId, AttachmentState>,
 }
 
 /// Failures of [`Network::add_host_address`](crate::Network::add_host_address).

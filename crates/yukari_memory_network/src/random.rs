@@ -44,7 +44,7 @@ impl SplitMix64 {
 /// The places that draw random numbers.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Place {
-    HostConnection,
+    HostAttachment,
     GatewayUplink,
     GatewayPorts,
 }
@@ -52,7 +52,7 @@ pub(crate) enum Place {
 impl Place {
     fn tag(self) -> u64 {
         match self {
-            Self::HostConnection => 0x686f_7374_6c69_6e6b,
+            Self::HostAttachment => 0x686f_7374_6c69_6e6b,
             Self::GatewayUplink => 0x6777_7570_6c69_6e6b,
             Self::GatewayPorts => 0x6777_706f_7274_7300,
         }

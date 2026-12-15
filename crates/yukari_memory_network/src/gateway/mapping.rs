@@ -28,7 +28,7 @@ pub enum MappingBehavior {
 /// requirement 3 asks: for an inside port below 1024 the external port is
 /// from 1 to 1023, and for one from 1024 on it is from 1024 to 65535.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PortAllocation {
+pub enum PortAssignment {
     /// The inside endpoint's own port when it is free. When it is not, a
     /// port from the same range: for an inside port from 1024 on, as
     /// [`Sequential`] gives; for a lower one, the next free port after it
@@ -272,19 +272,19 @@ impl Table {
     /// there is none.
     pub(super) fn allocate(
         &mut self,
-        allocation: PortAllocation,
+        allocation: PortAssignment,
         internal: SocketAddr,
     ) -> Option<u16> {
         let range = PortRange::of(internal.port());
         match allocation {
-            PortAllocation::Preserving if !self.in_use(internal.port()) => Some(internal.port()),
-            PortAllocation::Preserving if range == PortRange::System => {
+            PortAssignment::Preserving if !self.in_use(internal.port()) => Some(internal.port()),
+            PortAssignment::Preserving if range == PortRange::System => {
                 self.free_system_port_after(internal.port())
             }
-            PortAllocation::Preserving | PortAllocation::Sequential => {
+            PortAssignment::Preserving | PortAssignment::Sequential => {
                 self.allocate_sequential(range)
             }
-            PortAllocation::Random => {
+            PortAssignment::Random => {
                 let drawn = u64::from(range.first()) + self.random.below(u64::from(range.len()));
                 self.first_free_from(
                     range,

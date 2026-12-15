@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use yukari_memory_network::{
-    Attachment, DropReason, FilteringBehavior, Impairment, MappingBehavior, Outcome, PortAllocation,
+    Attachment, DatagramOutcome, DropCause, FilteringBehavior, Impairment, MappingBehavior,
+    PortAssignment,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -47,7 +48,7 @@ async fn a_nat_that_filters_keeps_out_a_peer_the_client_did_not_send_to() {
         .expect("sent");
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Filtered)
+        DatagramOutcome::Dropped(DropCause::Filtered)
     );
     assert!(stays_pending(client.accept()).await, "no new link");
     assert!(stays_pending(to_server.recv()).await, "nothing to receive");
@@ -59,7 +60,7 @@ async fn a_nat_that_does_not_filter_lets_a_new_peer_in_as_a_new_link() {
     let open = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Preserving,
+        PortAssignment::Preserving,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", open);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
@@ -91,7 +92,7 @@ async fn the_link_of_a_peer_follows_its_address_across_an_expired_mapping() {
     send_on(&at_server, b"late").await;
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
     // the preserved port gives the same external address again
     send_on(&to_server, b"two").await;
@@ -105,7 +106,7 @@ async fn a_new_external_port_is_a_new_peer_and_so_a_new_link() {
     let renumbering = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::AddressAndPortDependent,
-        PortAllocation::Sequential,
+        PortAssignment::Sequential,
     );
     let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", renumbering);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use tokio::time::advance;
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, GatewayBehavior, MappingBehavior, MappingRefresh, Outcome,
-    PortAllocation,
+    DatagramOutcome, DropCause, FilteringBehavior, GatewayBehavior, MappingBehavior,
+    MappingRefresh, PortAssignment,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -36,7 +36,7 @@ fn nat_with(refresh: MappingRefresh) -> GatewayBehavior {
         ..nat(
             MappingBehavior::EndpointIndependent,
             FilteringBehavior::AddressAndPortDependent,
-            PortAllocation::Sequential,
+            PortAssignment::Sequential,
         )
     }
 }
@@ -70,7 +70,7 @@ async fn a_mapping_is_gone_after_its_timeout() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
 }
 
@@ -128,7 +128,7 @@ async fn a_datagram_in_does_not_refresh_when_only_outbound_refreshes() {
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::NoMapping)
+        DatagramOutcome::Dropped(DropCause::NoMapping)
     );
 }
 
@@ -168,7 +168,7 @@ async fn a_note_of_a_destination_expires_before_the_mapping_when_its_timeout_is_
     assert_silent(&client);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::Filtered),
+        DatagramOutcome::Dropped(DropCause::Filtered),
         "the mapping is there; the note of the server is not"
     );
     client.send_to(b"again", server.local_addr()).expect("sent");
