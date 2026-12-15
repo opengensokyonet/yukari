@@ -3,7 +3,6 @@
 use core::{
     future::poll_fn,
     net::SocketAddr,
-    pin::pin,
     task::{Poll, Waker},
     time::Duration,
 };
@@ -12,15 +11,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use nitori_clock::MonotonicClock;
 use snafu::{ResultExt, Snafu, ensure};
-use tokio::sync::Notify;
 
 use crate::{
     external_address::ExternalAddressWatchError,
     forwarder::{Forwarder, ForwarderState},
     gateway::OutboundError,
     host::{HostId, UnknownHostError},
-    network::{Mapped, Network, Origin, PortEntry, PortOwner, Shared, SocketQueue, State},
+    network::{Network, Origin, Peek, PortEntry, PortOwner, Shared, SocketQueue, State},
     realm::{IpVersion, RealmAddress, RealmId},
+    wait::DueSleep,
 };
 
 /// A datagram a socket received.
@@ -176,8 +175,7 @@ impl<C: MonotonicClock> Network<C> {
         realm: RealmId,
         local: SocketAddr,
     ) -> Result<Socket<C>, BindError> {
-        let notify = Arc::new(Notify::new());
-        let owner = PortOwner::Socket(SocketQueue::new(Arc::clone(&notify)));
+        let owner = PortOwner::Socket(SocketQueue::default());
         let (local, id) = self.shared.lock().claim(host, realm, local, owner)?;
         Ok(Socket {
             shared: Arc::clone(&self.shared),
@@ -185,7 +183,6 @@ impl<C: MonotonicClock> Network<C> {
             realm,
             local,
             id,
-            notify,
         })
     }
 
@@ -218,14 +215,13 @@ pub struct Socket<C: MonotonicClock> {
     realm: RealmId,
     local: SocketAddr,
     id: u64,
-    notify: Arc<Notify>,
 }
 
 /// What a look at the queue of a socket finds.
 pub(crate) enum Step {
     Ready(Datagram),
-    /// Nothing is due; the first datagram will be at the time given, if
-    /// there is one.
+    /// No datagram has come; the next hop of a datagram on its way in the
+    /// network is at the time given, if there is one, and may bring one.
     Wait(Option<Duration>),
 }
 
@@ -263,7 +259,6 @@ impl<C: MonotonicClock> Socket<C> {
     /// network](Network::fates) does.
     pub fn send_to(&self, payload: &[u8], destination: SocketAddr) -> Result<(), SendError> {
         use send_error::*;
-        let now = self.shared.now();
         let mut state = self.shared.lock();
         ensure!(
             state.owns(self.realm, self.local, self.id),
@@ -279,7 +274,6 @@ impl<C: MonotonicClock> Socket<C> {
         );
         state.send(
             self.origin(),
-            now,
             self.local,
             destination,
             Bytes::copy_from_slice(payload),
@@ -287,21 +281,15 @@ impl<C: MonotonicClock> Socket<C> {
         Ok(())
     }
 
-    fn step(&self) -> Result<Step, RecvError> {
-        let now = self.shared.now();
-        let mut state = self.shared.lock();
-        self.step_in(&mut state, now)
-    }
-
-    /// What `step` finds, and makes `waker` wake when the network next
-    /// changes, so that a datagram sent after the look wakes it.
+    /// What the queue of the socket has now, with every hop due made, and
+    /// makes `waker`, if given, wake when the network next changes, so that
+    /// a datagram sent after the look wakes it.
     pub(crate) fn poll_step(&self, waker: Option<&Waker>) -> Result<Step, RecvError> {
-        let now = self.shared.now();
         let mut state = self.shared.lock();
         if let Some(waker) = waker {
             state.watch(waker);
         }
-        self.step_in(&mut state, now)
+        self.step_in(&mut state)
     }
 
     /// Whether the socket still listens, and makes `waker` wake when the
@@ -317,16 +305,16 @@ impl<C: MonotonicClock> Socket<C> {
     }
 
     /// What the gateways on the way to `observer` hold for this socket's
-    /// datagrams, without making or refreshing anything: the address the
-    /// observer would see and until when. `waker`, if given, wakes when
-    /// the network next changes.
+    /// datagrams as the network is now, without making or refreshing
+    /// anything: the address the observer would see and until when, and
+    /// when the next hop of a datagram on its way is. `waker`, if given,
+    /// wakes when the network next changes.
     pub(crate) fn peek_external_address(
         &self,
         observer: SocketAddr,
         waker: Option<&Waker>,
-    ) -> Result<Option<Mapped>, ExternalAddressWatchError> {
+    ) -> Result<Peek, ExternalAddressWatchError> {
         use crate::external_address::external_address_watch_error::*;
-        let now = self.shared.now();
         let mut state = self.shared.lock();
         if let Some(waker) = waker {
             state.watch(waker);
@@ -343,7 +331,11 @@ impl<C: MonotonicClock> Socket<C> {
                 realm_version
             }
         );
-        Ok(state.peek(self.origin(), now, self.local, observer))
+        let now = state.now;
+        Ok(Peek {
+            mapped: state.peek(self.origin(), now, self.local, observer),
+            next_event: state.next_event_time(),
+        })
     }
 
     /// The network this socket is on.
@@ -351,7 +343,8 @@ impl<C: MonotonicClock> Socket<C> {
         &self.shared
     }
 
-    fn step_in(&self, state: &mut State, now: Duration) -> Result<Step, RecvError> {
+    fn step_in(&self, state: &mut State) -> Result<Step, RecvError> {
+        let next_event = state.next_event_time();
         let entry = state
             .ports
             .get_mut(&(self.realm, self.local))
@@ -365,56 +358,54 @@ impl<C: MonotonicClock> Socket<C> {
         else {
             return Err(RecvError::AddressRemoved);
         };
-        Ok(match queue.pop_due(now) {
+        Ok(match queue.pop() {
             Some(datagram) => Step::Ready(datagram),
-            None => Step::Wait(queue.next_due()),
+            None => Step::Wait(next_event),
         })
     }
 
-    /// The first datagram that is due, if there is one.
+    /// The first datagram that came and was not taken, if there is one.
     pub fn try_recv_from(&self) -> Result<Option<Datagram>, RecvError> {
-        Ok(match self.step()? {
+        Ok(match self.poll_step(None)? {
             Step::Ready(datagram) => Some(datagram),
             Step::Wait(_) => None,
         })
     }
 
-    /// Waits for the first datagram, until it is due on the network's
-    /// clock.
+    /// Waits for the first datagram to come, on the network's clock.
     pub async fn recv_from(&self) -> Result<Datagram, RecvError> {
-        loop {
-            let mut notified = pin!(self.notify.notified());
-            let due = match self.step()? {
-                Step::Ready(datagram) => return Ok(datagram),
-                Step::Wait(due) => due,
-            };
-            // a due time the clock cannot reach is waited for in vain
-            let at = due.and_then(|due| self.shared.clock.checked_add(self.shared.start, due));
-            let mut sleep = at.map(|at| Box::pin(self.shared.clock.sleep_until(at)));
-            // a datagram that comes while waiting may be due sooner
-            poll_fn(|cx| {
-                if notified.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
+        let mut sleep = DueSleep::new();
+        poll_fn(|cx| {
+            loop {
+                match self.poll_step(Some(cx.waker())) {
+                    Ok(Step::Ready(datagram)) => return Poll::Ready(Ok(datagram)),
+                    Err(error) => return Poll::Ready(Err(error)),
+                    // a hop that is not made yet may bring a datagram
+                    Ok(Step::Wait(due)) => {
+                        if sleep.poll_until(&self.shared, due, cx).is_pending() {
+                            return Poll::Pending;
+                        }
+                    }
                 }
-                match sleep.as_mut() {
-                    Some(sleep) => sleep.as_mut().poll(cx),
-                    None => Poll::Pending,
-                }
-            })
-            .await;
-        }
+            }
+        })
+        .await
     }
 
     /// The address that a datagram from this socket to `observer` has as its
     /// source where `observer` is: sending one would make or refresh the
     /// mappings and notes of the gateways on the way, and this does that
     /// without sending anything.
+    ///
+    /// The datagram this stands for takes no time: the gateways make or
+    /// refresh what they hold at once, as of now, however long the
+    /// connections on the way would delay a datagram, and no connection
+    /// drops it or limits it.
     pub fn external_address(
         &self,
         observer: SocketAddr,
     ) -> Result<SocketAddr, ExternalAddressError> {
         use external_address_error::*;
-        let now = self.shared.now();
         let mut state = self.shared.lock();
         ensure!(
             state.owns(self.realm, self.local, self.id),
@@ -428,6 +419,7 @@ impl<C: MonotonicClock> Socket<C> {
                 realm_version
             }
         );
+        let now = state.now;
         let result = state.probe(self.origin(), now, self.local, observer);
         state.wake_watchers();
         result

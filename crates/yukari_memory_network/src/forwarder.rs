@@ -30,6 +30,15 @@ pub(crate) struct ForwarderState {
 }
 
 impl ForwarderState {
+    /// A forwarder that knows its two sides already.
+    #[cfg(test)]
+    pub(crate) fn with_sides(entity: SocketAddr, client: SocketAddr) -> Self {
+        Self {
+            entity: Some(entity),
+            client: Some(client),
+        }
+    }
+
     /// What to do with `payload` that came from `source`: the address to
     /// send it on to.
     pub(crate) fn receive(&mut self, source: SocketAddr, payload: &[u8]) -> Option<SocketAddr> {

@@ -6,11 +6,16 @@ use core::{net::SocketAddr, time::Duration};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropReason {
     /// No host answers at the destination, or the datagram came to the end
-    /// of the network without finding it.
+    /// of the network without finding it. A socket that was dropped, or a
+    /// host address that was removed, while the datagram was on its way
+    /// counts as no host answering.
     NoRoute,
     /// A gateway that translates addresses holds no mapping for the
-    /// destination port, or could not make one.
+    /// destination port.
     NoMapping,
+    /// A gateway that translates addresses has no external port left to
+    /// make a mapping with.
+    PortsExhausted,
     /// A gateway's filtering does not let the datagram in.
     Filtered,
     /// The destination is the external address of the gateway that the
@@ -23,13 +28,21 @@ pub enum DropReason {
     Disconnected,
     /// A connection on the way lost the datagram at random.
     RandomLoss,
+    /// A forwarder would send on a datagram that forwarders had sent on 16
+    /// times in a row already, as forwarders that send to each other would
+    /// forever; it does not, and the datagram it would have sent has this
+    /// fate.
+    ForwardLimitExceeded,
 }
 
 /// How a datagram ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
-    /// The datagram reached the socket at `arrived_at`, with `source_seen`
-    /// as its source there.
+    /// The datagram came to the socket, or the forwarder, at `arrived_at`,
+    /// with `source_seen` as its source there. It has this fate at the time
+    /// it comes, when the socket that listens at the address then has it in
+    /// its queue; a datagram that finds nothing listening has been dropped
+    /// ([`DropReason::NoRoute`]) instead.
     Delivered {
         /// The source address the receiver sees.
         source_seen: SocketAddr,
@@ -41,7 +54,8 @@ pub enum Outcome {
 }
 
 /// The record of one datagram: when and from where it was sent, to where,
-/// and how it ended.
+/// and how it ended. A datagram has one once it ended, which is later than
+/// it was sent when connections on its way delay it.
 ///
 /// The addresses are those the sender used, before any gateway changed
 /// them.

@@ -111,7 +111,8 @@ impl<C: MonotonicClock + 'static> ExternalAddressSource<SocketLink<C>>
 
 /// The future of [`SocketExternalAddressSource::next_change`]: ready when
 /// what the gateways hold differs from what was reported, waiting for the
-/// network to change and for the first mapping on the way to expire.
+/// network to change, for the next hop of a datagram on its way and for the
+/// first mapping on the way to expire.
 pub struct NextExternalAddressChange<'a, C: MonotonicClock + 'static> {
     source: &'a mut SocketExternalAddressSource<C>,
     sleep: DueSleep<C>,
@@ -124,7 +125,8 @@ impl<C: MonotonicClock + 'static> Future for NextExternalAddressChange<'_, C> {
         let this = self.get_mut();
         loop {
             let socket = this.source.binding.socket();
-            let held = socket.peek_external_address(this.source.observer, Some(cx.waker()))?;
+            let peeked = socket.peek_external_address(this.source.observer, Some(cx.waker()))?;
+            let held = peeked.mapped;
             let current = held.map(|held| held.address);
             if current != this.source.reported {
                 this.source.reported = current;
@@ -134,7 +136,12 @@ impl<C: MonotonicClock + 'static> Future for NextExternalAddressChange<'_, C> {
                     None => ExternalAddressChange::Lost { local },
                 }));
             }
-            let until = held.and_then(|held| held.valid_until);
+            // a hop of a datagram on its way may make or refresh a mapping
+            // before the first one on the way expires
+            let until = [held.and_then(|held| held.valid_until), peeked.next_event]
+                .into_iter()
+                .flatten()
+                .min();
             if this
                 .sleep
                 .poll_until(socket.network(), until, cx)

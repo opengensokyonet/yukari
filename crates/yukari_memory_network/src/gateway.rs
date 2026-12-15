@@ -208,6 +208,17 @@ impl GatewayState {
         self.table.clear();
     }
 
+    /// Holds a mapping on every external port that a NAT hands out, as one
+    /// that was busy for long would.
+    #[cfg(test)]
+    pub(crate) fn hold_every_external_port(&mut self, now: Duration) {
+        let internal = SocketAddr::from(([10, 255, 255, 255], 1));
+        for port in 1024..=u16::MAX {
+            let binding = Binding::new(internal, mapping::RemoteScope::Any, port, now);
+            self.table.insert(binding);
+        }
+    }
+
     fn purge(&mut self, now: Duration) {
         self.table.purge(
             now,

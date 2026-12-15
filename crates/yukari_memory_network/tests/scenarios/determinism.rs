@@ -54,6 +54,8 @@ async fn run(seed: u64) -> Vec<Fate> {
             .expect("sent");
         tokio::time::advance(Duration::from_millis(5)).await;
     }
+    // the last datagrams are on their way for the connection's delay yet
+    tokio::time::advance(Duration::from_millis(100)).await;
     lab.net.fates()
 }
 

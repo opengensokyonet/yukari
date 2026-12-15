@@ -16,11 +16,16 @@
 //! first).
 //!
 //! The network runs on the clock it is made with (any
-//! [`MonotonicClock`](nitori_clock::MonotonicClock)): a datagram is received
-//! once the delays of the connections it crossed have passed, and gateways
-//! forget by that clock what has been idle. All randomness follows from the
-//! seed, so that, with tokio's time paused on a current-thread runtime, a run
-//! that does the same things meets the same [fates](Fate).
+//! [`MonotonicClock`](nitori_clock::MonotonicClock)), and a datagram goes on
+//! hop by hop in time with it: it is received once the delays of the
+//! connections it crossed have passed, and what a gateway or a
+//! [forwarder](Forwarder) holds, and what a connection does to it, changes
+//! when the datagram gets there, so that a hole that a datagram makes in a
+//! NAT is not there before that datagram is. Gateways forget by that clock
+//! what has been idle. A datagram has its [fate](Fate) when it ends, not when
+//! it is sent. All randomness follows from the seed, so that, with tokio's
+//! time paused on a current-thread runtime, a run that does the same things
+//! meets the same fates.
 //!
 //! A socket becomes a [link binding](SocketLinkBinding) of `sakuya_link`
 //! with [`Socket::into_link_binding`]: a [link](SocketLink) for each peer
