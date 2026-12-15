@@ -14,7 +14,8 @@ use snafu::Snafu;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 
 use crate::{
-    socket::{AddressRemovedError, AddressVersionMismatchError},
+    realm::AddressVersionMismatchError,
+    socket::AddressRemovedError,
     socket_link::{BindingShared, SocketLink, SocketLinkBinding},
     wait::DueSleep,
 };
@@ -25,13 +26,13 @@ use crate::{
 #[snafu(module(external_address_watch_error), visibility(pub(crate)))]
 pub enum ExternalAddressWatchError {
     /// The host's address of the socket was removed.
-    #[snafu(display("cannot look from a socket whose address was removed"))]
+    #[snafu(display("cannot watch the external address"))]
     AddressRemoved {
         /// Why.
         source: AddressRemovedError,
     },
     /// The observer is of another IP version than the socket's realm.
-    #[snafu(display("cannot look at an observer of another IP version"))]
+    #[snafu(display("cannot watch the external address"))]
     ObserverVersionMismatch {
         /// Why.
         source: AddressVersionMismatchError,

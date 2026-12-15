@@ -21,7 +21,10 @@
 //! connections it crossed have passed, and what a gateway or a
 //! [forwarder](Forwarder) holds, and what a connection does to it, changes
 //! when the datagram gets there, so that a hole that a datagram makes in a
-//! NAT is not there before that datagram is. Gateways forget by that clock
+//! NAT is not there before that datagram is. A gateway is at the inside end
+//! of its connection to the outside realm, so a datagram going out makes or
+//! refreshes what the gateway holds before that connection can delay or drop
+//! it. Gateways forget by that clock
 //! what has been idle. A datagram has its [fate](Fate) when it ends, not when
 //! it is sent. All randomness follows from the seed, so that, with tokio's
 //! time paused on a current-thread runtime, a run that does the same things
@@ -67,10 +70,10 @@ pub use self::{
         Attachment, AttachmentError, Impairment, Probability, ProbabilityError, RandomLoss,
     },
     network::{AddGatewayError, Network, SetGatewayBehaviorError},
-    realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
+    realm::{AddressVersionMismatchError, IpVersion, RealmAddress, RealmId, UnknownRealmError},
     socket::{
-        AddressRemovedError, AddressVersionMismatchError, BindError, Datagram,
-        ExternalAddressError, RecvError, SendError, Socket,
+        AddressRemovedError, BindError, Datagram, ExternalAddressError, RecvError, SendError,
+        Socket,
     },
     socket_link::{
         SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLink, SocketLinkAccept,

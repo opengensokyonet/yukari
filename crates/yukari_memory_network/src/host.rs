@@ -6,7 +6,7 @@ use snafu::Snafu;
 
 use crate::{
     impairment::ConnectionState,
-    realm::{IpVersion, RealmAddress, UnknownRealmError},
+    realm::{AddressVersionMismatchError, RealmAddress, UnknownRealmError},
 };
 
 /// A host of a network: the owner of addresses, in one realm or in several
@@ -41,24 +41,22 @@ pub(crate) struct HostState {
 #[snafu(module(add_host_address_error), visibility(pub(crate)))]
 pub enum AddHostAddressError {
     /// The host is not one of the network.
-    #[snafu(display("cannot add an address to an unknown host"))]
+    #[snafu(display("cannot add the address"))]
     UnknownHost {
         /// Why.
         source: UnknownHostError,
     },
     /// The realm is not one of the network.
-    #[snafu(display("cannot add an address in an unknown realm"))]
+    #[snafu(display("cannot add the address"))]
     UnknownRealm {
         /// Why.
         source: UnknownRealmError,
     },
     /// The address is of another IP version than its realm.
-    #[snafu(display("address {address:?} is not {realm_version:?}"))]
-    IpVersionMismatch {
-        /// The address given.
-        address: RealmAddress,
-        /// The version of its realm.
-        realm_version: IpVersion,
+    #[snafu(display("cannot add the address"))]
+    AddressVersionMismatch {
+        /// Why.
+        source: AddressVersionMismatchError,
     },
     /// A host or a gateway has the address in the realm already.
     #[snafu(display("address {address:?} is in use"))]
@@ -73,7 +71,7 @@ pub enum AddHostAddressError {
 #[snafu(module(remove_host_address_error), visibility(pub(crate)))]
 pub enum RemoveHostAddressError {
     /// The host is not one of the network.
-    #[snafu(display("cannot remove an address of an unknown host"))]
+    #[snafu(display("cannot remove the address"))]
     UnknownHost {
         /// Why.
         source: UnknownHostError,

@@ -180,7 +180,7 @@ async fn an_address_of_a_host_belongs_to_one_version_and_one_owner() {
     assert!(matches!(
         lab.net
             .add_host_address(host, in_realm(lab.internet, "2001:db8::1")),
-        Err(AddHostAddressError::IpVersionMismatch { .. })
+        Err(AddHostAddressError::AddressVersionMismatch { .. })
     ));
     assert!(
         matches!(

@@ -7,6 +7,13 @@
 //! that has the realm as its inside, and the search goes on in the realm
 //! outside; none of that realm, none gets it.
 //!
+//! A gateway is the inside end of its connection to the realm outside: a
+//! datagram that comes in crosses the connection, and then the gateway lets
+//! it in; a datagram that goes out passes the gateway first, which makes or
+//! refreshes what it holds for it, and then crosses the connection. A
+//! datagram to the gateway's own external address that the gateway loops back
+//! does not cross the connection at all.
+//!
 //! The way is a chain of events. Leaving the host, crossing a connection,
 //! passing a gateway (out or in) and coming to a socket or a forwarder are
 //! each one, with the time it happens and a number that orders the events of
@@ -77,11 +84,12 @@ pub(super) enum Hop {
     Sent { host: HostId, realm: RealmId },
     /// It is in the realm, out of the connection it came through.
     EnteredRealm { realm: RealmId },
-    /// It came from the inside to the gateway, by its index, across the
-    /// gateway's connection, and goes out.
+    /// It is at the gateway, by its index, from the inside, before the
+    /// gateway's connection to the realm outside, and goes out.
     ReachedGatewayFromInside { gateway: usize },
-    /// It came from the outside to the gateway, by its index, across the
-    /// gateway's connection, and goes in.
+    /// It is at the gateway, by its index, from the outside, across the
+    /// gateway's connection (or, for a loop through the gateway, with no
+    /// connection to cross), and goes in.
     ReachedGatewayFromOutside { gateway: usize },
     /// It is at the host that has its destination address in the realm,
     /// out of the host's connection.
@@ -210,8 +218,21 @@ impl State {
                 match state.outbound(flight.source, flight.destination, at) {
                     Ok(source) => {
                         flight.source = source;
-                        let hop = Hop::EnteredRealm { realm: state.outer };
-                        self.schedule(at, flight, hop);
+                        if state.translates() && flight.destination.ip() == state.external_ip {
+                            // a loop through the gateway: it stays inside
+                            // and does not cross the connection outside
+                            let hop = Hop::ReachedGatewayFromOutside { gateway };
+                            self.schedule(at, flight, hop);
+                        } else {
+                            let outer = state.outer;
+                            match state.uplink.cross(len) {
+                                Ok(delay) => {
+                                    let hop = Hop::EnteredRealm { realm: outer };
+                                    self.schedule(at.saturating_add(delay), flight, hop);
+                                }
+                                Err(reason) => self.drop_flight(&flight, reason),
+                            }
+                        }
                     }
                     Err(error) => self.drop_flight(&flight, error.into()),
                 }
@@ -250,10 +271,9 @@ impl State {
                 .cross(len)
                 .map(|delay| (delay, Hop::ReachedGatewayFromOutside { gateway })),
             None => match self.uplink_of(realm) {
-                Some(gateway) => self.gateways[gateway]
-                    .uplink
-                    .cross(len)
-                    .map(|delay| (delay, Hop::ReachedGatewayFromInside { gateway })),
+                // the gateway is the inside end of its connection: the
+                // datagram is at it as soon as it is in the realm
+                Some(gateway) => Ok((Duration::ZERO, Hop::ReachedGatewayFromInside { gateway })),
                 None => Err(DropReason::NoRoute),
             },
         };

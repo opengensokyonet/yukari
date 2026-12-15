@@ -14,10 +14,10 @@
 //! received, until the binding is dropped. A peer is its address as the socket
 //! receives it, so behind gateways it is the address the gateways give.
 //!
-//! Nothing runs in the background: a link takes the datagrams due on the
-//! socket when a call of the binding or of a link looks at it, and gives
-//! each to the link of its peer. The datagrams of a binding are those due
-//! on the network's clock, in the order of their due times.
+//! Nothing runs in the background: a link takes the datagrams that came to
+//! the socket when a call of the binding or of a link looks at it, and gives
+//! each to the link of its peer. The datagrams of a binding are those that
+//! came by the network's clock, in the order they came.
 
 mod binding;
 mod link;
@@ -80,10 +80,11 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         &self.socket
     }
 
-    /// Takes every datagram due from the socket and gives each to the link
-    /// of its peer, making a link where a peer has none alive; when
-    /// `waker` is given, it wakes when the network next changes. The time
-    /// the first datagram not due will be, if there is one.
+    /// Takes every datagram that came to the socket and gives each to the
+    /// link of its peer, making a link where a peer has none alive; when
+    /// `waker` is given, it wakes when the network next changes. The time of
+    /// the next hop of any datagram in the network, if there is one: a
+    /// datagram for the socket may come then.
     fn pump(&self, waker: Option<&Waker>) -> Result<Option<Duration>, RecvError> {
         let mut state = lock(&self.state);
         loop {

@@ -2,7 +2,7 @@
 
 use core::net::IpAddr;
 
-use snafu::Snafu;
+use snafu::{Snafu, ensure};
 
 /// The IP version of a realm, and of every address in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +21,31 @@ impl IpVersion {
             IpAddr::V6(_) => Self::V6,
         }
     }
+
+    /// Whether `ip` is of this version, the version of a realm.
+    pub(crate) fn check(self, ip: IpAddr) -> Result<(), AddressVersionMismatchError> {
+        ensure!(
+            Self::of(ip) == self,
+            AddressVersionMismatchSnafu {
+                address: ip,
+                realm_version: self
+            }
+        );
+        Ok(())
+    }
+}
+
+/// An IP address is of another IP version than the realm it is used in: the
+/// addresses of a realm, and the ones its sockets send to, look at or take
+/// as peers, are all of its version. The one rule is checked wherever an
+/// address meets a realm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("{address} is not {realm_version:?}"))]
+pub struct AddressVersionMismatchError {
+    /// The address given.
+    pub address: IpAddr,
+    /// The version of the realm.
+    pub realm_version: IpVersion,
 }
 
 /// A realm of a network: one IP version, and addresses that reach one

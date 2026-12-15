@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio::time::{Instant, advance};
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    Attachment, DropReason, FORWARDER_REGISTRATION_PAYLOAD, Impairment, Outcome, RealmAddress,
+    Attachment, DropReason, FORWARDER_REGISTRATION_PAYLOAD, FilteringBehavior, Impairment,
+    MappingBehavior, Outcome, PortAllocation, RealmAddress,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -247,5 +248,92 @@ async fn the_source_of_an_external_address_sees_a_mapping_when_the_datagram_gets
             local: addr("192.168.1.10:40000"),
             external: addr("203.0.113.7:40000"),
         }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_datagram_the_uplink_drops_has_still_made_its_mapping_and_permit_at_the_nat() {
+    let lab = Lab::new(1);
+    let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
+    let client = lab.socket(home, "192.168.1.10:40000");
+    let peer = lab.socket(lab.internet, "198.51.100.1:1000");
+    let uplink = Attachment::GatewayUplink(gateway);
+    // out through the NAT, and lost on the connection beyond it
+    lab.net.set_connected(uplink, false).expect("a connection");
+    client.send_to(b"knock", peer.local_addr()).expect("sent");
+    assert_eq!(
+        lab.net.fates().last().map(|fate| fate.outcome),
+        Some(Outcome::Dropped(DropReason::Disconnected))
+    );
+    assert_silent(&peer);
+    lab.net.set_connected(uplink, true).expect("a connection");
+    // the NAT has the mapping, and the permit for the peer, that the knock
+    // made on its way out
+    peer.send_to(b"reply", addr("203.0.113.7:40000"))
+        .expect("sent");
+    let reply = received(&client);
+    assert_eq!(reply.payload, &b"reply"[..]);
+    assert_eq!(reply.source, peer.local_addr());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_permit_is_made_when_the_datagram_leaves_the_nat_not_when_the_uplink_has_carried_it() {
+    let lab = Lab::new(1);
+    let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
+    let client = lab.socket(home, "192.168.1.10:40000");
+    let earlier = lab.socket(lab.internet, "198.51.100.2:1000");
+    let peer = lab.socket(lab.internet, "198.51.100.1:1000");
+    // a mapping, which a datagram to another peer made
+    client
+        .send_to(b"hello", earlier.local_addr())
+        .expect("sent");
+    received(&earlier);
+    lab.net
+        .set_impairment(Attachment::GatewayUplink(gateway), delay(50 * MILLISECOND))
+        .expect("a connection");
+    // the peer's datagram is at the NAT at 50 ms; the client's, which leaves
+    // the NAT at 10 ms, makes the permit then, and gets to the peer at 60 ms
+    peer.send_to(b"reply", addr("203.0.113.7:40000"))
+        .expect("sent");
+    advance(10 * MILLISECOND).await;
+    client.send_to(b"to peer", peer.local_addr()).expect("sent");
+    advance(40 * MILLISECOND).await;
+    assert_eq!(received(&client).payload, &b"reply"[..]);
+    assert_silent(&peer);
+    advance(10 * MILLISECOND).await;
+    assert_eq!(received(&peer).payload, &b"to peer"[..]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_through_the_nat_does_not_cross_its_uplink() {
+    let lab = Lab::new(1);
+    let behavior = nat(
+        MappingBehavior::EndpointIndependent,
+        FilteringBehavior::EndpointIndependent,
+        PortAllocation::Sequential,
+    );
+    let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
+    let server = lab.socket(lab.internet, "198.51.100.1:1000");
+    let first = lab.socket(home, "192.168.1.10:40000");
+    let second = lab.socket(home, "192.168.1.11:40000");
+    second.send_to(b"out", server.local_addr()).expect("sent");
+    let second_external = received(&server).source;
+    let uplink = Attachment::GatewayUplink(gateway);
+    // a connection that is slow, and then one that is down, carries nothing
+    // of what stays inside the NAT
+    lab.net
+        .set_impairment(uplink, delay(50 * MILLISECOND))
+        .expect("a connection");
+    first.send_to(b"slow", second_external).expect("sent");
+    assert_eq!(received(&second).payload, &b"slow"[..]);
+    lab.net.set_connected(uplink, false).expect("a connection");
+    first.send_to(b"down", second_external).expect("sent");
+    assert_eq!(received(&second).payload, &b"down"[..]);
+    let outcomes: Vec<_> = lab.net.fates().iter().map(|fate| fate.outcome).collect();
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, Outcome::Delivered { .. })),
+        "{outcomes:?}"
     );
 }

@@ -1,6 +1,8 @@
-//! Fates that a network cannot be made to give through its public
-//! interface: a gateway with every port taken, and forwarders that send to
-//! each other.
+//! Fates that are impractical to reach through the public interface of a
+//! network: a gateway with every port taken (one socket for each of the
+//! 64512 ports of a NAT, each sending once), and forwarders that send to each
+//! other (which takes mappings that expire and ports that are reused in a
+//! contrived order).
 
 use core::net::SocketAddr;
 use std::time::Duration;
@@ -117,7 +119,8 @@ async fn forwarders_that_send_to_each_other_stop_at_the_limit() {
         .expect("a forwarder");
     {
         // each has the other as its entity and as its client, which the
-        // datagrams that can be sent do not bring about
+        // datagrams that can be sent bring about only by a contrived
+        // reuse of expired mappings
         let mut state = net.shared.lock();
         for (at, other) in [(first_at, second_at), (second_at, first_at)] {
             let entry = state.ports.get_mut(&(internet, at)).expect("a forwarder");

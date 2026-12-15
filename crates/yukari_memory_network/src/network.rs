@@ -43,7 +43,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// at its own time: what a gateway or a forwarder holds changes when a
 /// datagram gets to it, not when the datagram was sent, and a connection
 /// drops, delays or lets a datagram through as it is when the datagram gets
-/// to it. Whatever looks at or changes the network first lets everything
+/// to it. A gateway is at the inside end of its connection to the outside
+/// realm, so a datagram going out makes or refreshes what the gateway holds
+/// before that connection can delay or drop it. Whatever looks at or changes the network first lets everything
 /// that happens up to the clock's time happen, in the order of the times,
 /// and of the order the hops were made for the same time.
 pub struct Network<C: MonotonicClock> {

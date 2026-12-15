@@ -107,7 +107,7 @@ async fn a_peer_of_another_ip_version_is_refused() {
     assert_eq!(
         refused,
         AddressVersionMismatchError {
-            address: peer,
+            address: peer.ip(),
             realm_version: IpVersion::V4
         }
     );

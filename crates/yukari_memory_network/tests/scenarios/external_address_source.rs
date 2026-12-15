@@ -420,7 +420,7 @@ async fn an_observer_of_another_ip_version_is_refused() {
         refused,
         ExternalAddressWatchError::ObserverVersionMismatch {
             source: AddressVersionMismatchError {
-                address: observer,
+                address: observer.ip(),
                 realm_version: IpVersion::V4
             }
         }

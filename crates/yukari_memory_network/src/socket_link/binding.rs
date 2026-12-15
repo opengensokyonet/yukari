@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use super::{BindingShared, BindingState, SocketLink, lock};
 use crate::{
-    realm::IpVersion,
-    socket::{AddressVersionMismatchError, RecvError, Socket},
+    realm::AddressVersionMismatchError,
+    socket::{RecvError, Socket},
     wait::DueSleep,
 };
 use nitori_clock::MonotonicClock;
@@ -89,8 +89,9 @@ impl<C: MonotonicClock + 'static> AcceptingLinkBinding for SocketLinkBinding<C> 
 }
 
 /// The future of [`SocketLinkBinding::accept`](AcceptingLinkBinding::accept):
-/// ready with the first new link, once a datagram due has come from a peer
-/// with no live link.
+/// ready with the first new link, once a datagram has come from a peer with
+/// no live link, sleeping on the network's clock until the next hop of a
+/// datagram in the network, when one may come.
 pub struct SocketLinkAccept<'a, C: MonotonicClock + 'static> {
     binding: &'a SocketLinkBinding<C>,
     sleep: DueSleep<C>,
@@ -134,17 +135,14 @@ impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C>
         Self: 'a;
 
     /// The link to `remote`, ready at once; the live one when there is one.
-    /// The datagrams of `remote` that are due when it is asked for have
-    /// come first, so they belong to the link a peer without one got. A
+    /// The datagrams of `remote` that came before it is asked for are taken
+    /// first, so they belong to the link a peer without one got. A
     /// link that was waiting to be accepted is taken by this and not given
     /// by [`accept`](AcceptingLinkBinding::accept) any more.
     fn connect(&self, remote: SocketAddr) -> Self::Connect<'_> {
         let realm_version = self.shared.socket.realm_version();
-        if IpVersion::of(remote.ip()) != realm_version {
-            return core::future::ready(Err(AddressVersionMismatchError {
-                address: remote,
-                realm_version,
-            }));
+        if let Err(error) = realm_version.check(remote.ip()) {
+            return core::future::ready(Err(error));
         }
         // a socket whose address was removed gives links that end at once
         let _ = self.shared.pump(None);

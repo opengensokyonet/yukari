@@ -67,7 +67,7 @@ impl<C: MonotonicClock + 'static> core::fmt::Debug for SocketLink<C> {
 #[snafu(visibility(pub(crate)))]
 pub enum SocketLinkSendError {
     /// The host's address of the socket was removed.
-    #[snafu(display("cannot send on a link whose socket's address was removed"))]
+    #[snafu(display("cannot send on the link"))]
     AddressRemoved {
         /// Why.
         source: AddressRemovedError,
@@ -184,8 +184,8 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
 }
 
 /// The future of [`SocketLink::recv`](Link::recv): ready with the first
-/// datagram of the link that is due, sleeping on the network's clock until
-/// the first datagram of the socket is.
+/// datagram that came to the link, sleeping on the network's clock until the
+/// next hop of a datagram in the network, when one may come.
 pub struct SocketLinkRecv<'a, C: MonotonicClock + 'static> {
     link: &'a SocketLink<C>,
     sleep: DueSleep<C>,

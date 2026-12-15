@@ -2,7 +2,12 @@
 //!
 //! A connection joins a host to a realm, or a gateway to its outside realm.
 //! A datagram crosses every connection on its way, in both directions, so
-//! delays add up and any one connection can drop it.
+//! delays add up and any one connection can drop it. A gateway is at the
+//! inside end of its connection: a datagram that goes out has passed the
+//! gateway, and what the gateway holds for it, before the connection can
+//! delay or drop it; one that comes in has crossed the connection before the
+//! gateway lets it in. A datagram that a gateway loops back to the inside
+//! does not cross the connection.
 
 use core::time::Duration;
 
@@ -101,7 +106,8 @@ pub enum Attachment {
         /// The realm.
         realm: RealmId,
     },
-    /// The connection of a gateway to its outside realm.
+    /// The connection of a gateway to its outside realm, at the outside end
+    /// of the gateway.
     GatewayUplink(GatewayId),
 }
 
@@ -110,7 +116,7 @@ pub enum Attachment {
 #[snafu(module(attachment_error), visibility(pub(crate)))]
 pub enum AttachmentError {
     /// The host is not one of the network.
-    #[snafu(display("no such host"))]
+    #[snafu(display("no such connection"))]
     UnknownHost {
         /// Why.
         source: UnknownHostError,
@@ -124,7 +130,7 @@ pub enum AttachmentError {
         realm: RealmId,
     },
     /// The gateway is not one of the network.
-    #[snafu(display("no such gateway"))]
+    #[snafu(display("no such connection"))]
     UnknownGateway {
         /// Why.
         source: UnknownGatewayError,

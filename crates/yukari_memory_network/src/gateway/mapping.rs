@@ -23,21 +23,27 @@ pub enum MappingBehavior {
 
 /// How a gateway picks the external port of a new mapping (RFC 4787
 /// section 4.2).
+///
+/// Every kind keeps the range of the inside port, as RFC 4787 section 4.2.1
+/// requirement 3 asks: for an inside port below 1024 the external port is
+/// from 1 to 1023, and for one from 1024 on it is from 1024 to 65535.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortAllocation {
     /// The inside endpoint's own port when it is free. When it is not, a
-    /// port from the same range, as RFC 4787 section 4.2.1 requirement 3
-    /// asks: for an inside port from 1024 on, as [`Sequential`] gives; for a
-    /// lower one, the next free port after it from 1 to 1023, wrapping
-    /// round.
+    /// port from the same range: for an inside port from 1024 on, as
+    /// [`Sequential`] gives; for a lower one, the next free port after it
+    /// from 1 to 1023, wrapping round.
     ///
     /// [`Sequential`]: Self::Sequential
     Preserving,
-    /// The next free port from 1024 on, after the last one given, wrapping
-    /// round.
+    /// The next free port of the range of the inside port after the last
+    /// one given from that range, wrapping round: from 1024 on, counting up
+    /// from 1024, for an inside port from 1024 on, and from 1 to 1023,
+    /// counting up from 1, for a lower one. Each range has its own count.
     Sequential,
-    /// A port drawn at random from 1024 to 65535, the next free one after it
-    /// when it is taken.
+    /// A port drawn at random from the range of the inside port, 1 to 1023
+    /// or 1024 to 65535, the next free one after it when it is taken,
+    /// wrapping round in the range.
     Random,
 }
 
@@ -117,17 +123,52 @@ impl Binding {
     }
 }
 
-const FIRST_ALLOCATED_PORT: u16 = 1024;
-const ALLOCATED_PORTS: u32 = 65_536 - FIRST_ALLOCATED_PORT as u32;
-/// The system ports, a range of their own for a port that keeps its range
-/// when it is taken.
-const SYSTEM_PORTS: core::ops::RangeInclusive<u16> = 1..=1023;
+/// A range of external ports, the one an external port is kept to when it
+/// is allocated for an inside port of the range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortRange {
+    /// The system ports, 1 to 1023.
+    System,
+    /// The other ports, 1024 to 65535.
+    Other,
+}
+
+impl PortRange {
+    fn of(port: u16) -> Self {
+        if port < 1024 {
+            Self::System
+        } else {
+            Self::Other
+        }
+    }
+
+    fn first(self) -> u16 {
+        match self {
+            Self::System => 1,
+            Self::Other => 1024,
+        }
+    }
+
+    fn last(self) -> u16 {
+        match self {
+            Self::System => 1023,
+            Self::Other => u16::MAX,
+        }
+    }
+
+    fn len(self) -> u32 {
+        u32::from(self.last()) - u32::from(self.first()) + 1
+    }
+}
 
 /// What a gateway holds, and where its port allocation stands.
 #[derive(Debug, Clone)]
 pub(super) struct Table {
     bindings: Vec<Binding>,
-    next_sequential: u16,
+    /// The next port that sequential allocation tries, in the system ports.
+    next_system: u16,
+    /// The same, in the other ports.
+    next_other: u16,
     random: SplitMix64,
 }
 
@@ -139,7 +180,8 @@ impl Table {
     pub(super) fn new(random: SplitMix64) -> Self {
         Self {
             bindings: Vec::new(),
-            next_sequential: FIRST_ALLOCATED_PORT,
+            next_system: PortRange::System.first(),
+            next_other: PortRange::Other.first(),
             random,
         }
     }
@@ -184,13 +226,15 @@ impl Table {
         self.bindings.iter().any(|b| b.external_port == port)
     }
 
-    /// The first free allocated port at or after `start`, wrapping round.
-    fn first_free_from(&self, start: u16) -> Option<u16> {
-        let offset = u32::from(start.max(FIRST_ALLOCATED_PORT)) - u32::from(FIRST_ALLOCATED_PORT);
-        (0..ALLOCATED_PORTS)
+    /// The first free port of `range` at or after `start`, wrapping round
+    /// in the range.
+    fn first_free_from(&self, range: PortRange, start: u16) -> Option<u16> {
+        let first = u32::from(range.first());
+        let offset = u32::from(start.clamp(range.first(), range.last())) - first;
+        (0..range.len())
             .map(|step| {
-                let port = u32::from(FIRST_ALLOCATED_PORT) + (offset + step) % ALLOCATED_PORTS;
-                u16::try_from(port).expect("an allocated port is below 65536")
+                let port = first + (offset + step) % range.len();
+                u16::try_from(port).expect("a port of a range is below 65536")
             })
             .find(|&port| !self.in_use(port))
     }
@@ -198,16 +242,29 @@ impl Table {
     /// The first free system port after `after`, wrapping round; `after` is
     /// below 1024.
     fn free_system_port_after(&self, after: u16) -> Option<u16> {
-        let (first, last) = (*SYSTEM_PORTS.start(), *SYSTEM_PORTS.end());
-        (after + 1..=last)
-            .chain(first..=after)
+        let range = PortRange::System;
+        (after + 1..=range.last())
+            .chain(range.first()..=after)
             .find(|&port| !self.in_use(port))
     }
 
-    /// The next free port after the last one given by sequence.
-    fn allocate_sequential(&mut self) -> Option<u16> {
-        let port = self.first_free_from(self.next_sequential)?;
-        self.next_sequential = port.checked_add(1).unwrap_or(FIRST_ALLOCATED_PORT);
+    /// The next free port of `range` after the last one given by sequence
+    /// from it.
+    fn allocate_sequential(&mut self, range: PortRange) -> Option<u16> {
+        let next = match range {
+            PortRange::System => self.next_system,
+            PortRange::Other => self.next_other,
+        };
+        let port = self.first_free_from(range, next)?;
+        let after = if port == range.last() {
+            range.first()
+        } else {
+            port + 1
+        };
+        match range {
+            PortRange::System => self.next_system = after,
+            PortRange::Other => self.next_other = after,
+        }
         Some(port)
     }
 
@@ -218,16 +275,21 @@ impl Table {
         allocation: PortAllocation,
         internal: SocketAddr,
     ) -> Option<u16> {
+        let range = PortRange::of(internal.port());
         match allocation {
             PortAllocation::Preserving if !self.in_use(internal.port()) => Some(internal.port()),
-            PortAllocation::Preserving if internal.port() < FIRST_ALLOCATED_PORT => {
+            PortAllocation::Preserving if range == PortRange::System => {
                 self.free_system_port_after(internal.port())
             }
-            PortAllocation::Preserving | PortAllocation::Sequential => self.allocate_sequential(),
+            PortAllocation::Preserving | PortAllocation::Sequential => {
+                self.allocate_sequential(range)
+            }
             PortAllocation::Random => {
-                let drawn =
-                    u64::from(FIRST_ALLOCATED_PORT) + self.random.below(u64::from(ALLOCATED_PORTS));
-                self.first_free_from(u16::try_from(drawn).expect("a drawn port is below 65536"))
+                let drawn = u64::from(range.first()) + self.random.below(u64::from(range.len()));
+                self.first_free_from(
+                    range,
+                    u16::try_from(drawn).expect("a drawn port is below 65536"),
+                )
             }
         }
     }

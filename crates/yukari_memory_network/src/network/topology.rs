@@ -17,7 +17,7 @@ use crate::{
     },
     impairment::{Attachment, AttachmentError, ConnectionState, Impairment, attachment_error},
     random::{Place, SplitMix64},
-    realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
+    realm::{AddressVersionMismatchError, IpVersion, RealmAddress, RealmId, UnknownRealmError},
 };
 
 /// Failures of [`Network::add_gateway`].
@@ -25,13 +25,13 @@ use crate::{
 #[snafu(module(add_gateway_error), visibility(pub(crate)))]
 pub enum AddGatewayError {
     /// The inside realm is not one of the network.
-    #[snafu(display("the inside realm is unknown"))]
+    #[snafu(display("cannot use the inside realm"))]
     UnknownInnerRealm {
         /// Why.
         source: UnknownRealmError,
     },
     /// The outside realm is not one of the network.
-    #[snafu(display("the outside realm is unknown"))]
+    #[snafu(display("cannot use the outside realm"))]
     UnknownOuterRealm {
         /// Why.
         source: UnknownRealmError,
@@ -51,12 +51,10 @@ pub enum AddGatewayError {
         outer: IpVersion,
     },
     /// The external address is of another IP version than the outside realm.
-    #[snafu(display("external address {external_ip} is not {outer:?}"))]
+    #[snafu(display("cannot use the external address"))]
     ExternalAddressVersionMismatch {
-        /// The address given.
-        external_ip: IpAddr,
-        /// The version of the outside realm.
-        outer: IpVersion,
+        /// Why.
+        source: AddressVersionMismatchError,
     },
     /// A host or a gateway has the external address in the outside realm
     /// already.
@@ -93,7 +91,7 @@ pub enum AddGatewayError {
 #[snafu(module(set_gateway_behavior_error), visibility(pub(crate)))]
 pub enum SetGatewayBehaviorError {
     /// The gateway is not one of the network.
-    #[snafu(display("cannot change the behavior of an unknown gateway"))]
+    #[snafu(display("cannot change the behavior"))]
     UnknownGateway {
         /// Why.
         source: UnknownGatewayError,
@@ -149,13 +147,9 @@ impl<C: MonotonicClock> Network<C> {
                 outer: outer_version
             }
         );
-        ensure!(
-            IpVersion::of(external_ip) == outer_version,
-            ExternalAddressVersionMismatchSnafu {
-                external_ip,
-                outer: outer_version
-            }
-        );
+        outer_version
+            .check(external_ip)
+            .context(ExternalAddressVersionMismatchSnafu)?;
         behavior
             .check(outer_version)
             .context(InvalidBehaviorSnafu)?;
@@ -235,13 +229,9 @@ impl<C: MonotonicClock> Network<C> {
         let realm_version = state
             .realm_version(address.realm)
             .context(UnknownRealmSnafu)?;
-        ensure!(
-            IpVersion::of(address.ip) == realm_version,
-            IpVersionMismatchSnafu {
-                address,
-                realm_version
-            }
-        );
+        realm_version
+            .check(address.ip)
+            .context(AddressVersionMismatchSnafu)?;
         ensure!(!state.address_taken(address), AddressInUseSnafu { address });
         let seed = state.seed;
         let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
@@ -290,7 +280,7 @@ impl<C: MonotonicClock> Network<C> {
         impairment: Impairment,
     ) -> Result<(), AttachmentError> {
         let mut state = self.shared.lock();
-        state.link_mut(attachment)?.set_impairment(impairment);
+        state.connection_mut(attachment)?.set_impairment(impairment);
         Ok(())
     }
 
@@ -302,13 +292,13 @@ impl<C: MonotonicClock> Network<C> {
         connected: bool,
     ) -> Result<(), AttachmentError> {
         let mut state = self.shared.lock();
-        state.link_mut(attachment)?.set_connected(connected);
+        state.connection_mut(attachment)?.set_connected(connected);
         Ok(())
     }
 }
 
 impl State {
-    fn link_mut(
+    fn connection_mut(
         &mut self,
         attachment: Attachment,
     ) -> Result<&mut ConnectionState, AttachmentError> {

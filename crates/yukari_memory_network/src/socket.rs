@@ -18,7 +18,7 @@ use crate::{
     gateway::OutboundError,
     host::{HostId, UnknownHostError},
     network::{Network, Origin, Peek, PortEntry, PortOwner, Shared, SocketQueue, State},
-    realm::{IpVersion, RealmAddress, RealmId},
+    realm::{AddressVersionMismatchError, IpVersion, RealmAddress, RealmId},
     wait::DueSleep,
 };
 
@@ -37,7 +37,7 @@ pub struct Datagram {
 #[snafu(module(bind_error), visibility(pub(crate)))]
 pub enum BindError {
     /// The host is not one of the network.
-    #[snafu(display("cannot bind on an unknown host"))]
+    #[snafu(display("cannot bind"))]
     UnknownHost {
         /// Why.
         source: UnknownHostError,
@@ -68,30 +68,18 @@ pub enum BindError {
 #[snafu(display("the address of the socket was removed"))]
 pub struct AddressRemovedError;
 
-/// A socket address is of another IP version than the realm it is used in:
-/// the realm of a socket and every address it sends to, or looks at, or
-/// takes as a peer, are of one version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
-#[snafu(display("{address} is not {realm_version:?}"))]
-pub struct AddressVersionMismatchError {
-    /// The address given.
-    pub address: SocketAddr,
-    /// The version of the realm.
-    pub realm_version: IpVersion,
-}
-
 /// Failures of [`Socket::send_to`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(module(send_error), visibility(pub(crate)))]
 pub enum SendError {
     /// The host's address of the socket was removed.
-    #[snafu(display("cannot send from a socket whose address was removed"))]
+    #[snafu(display("cannot send"))]
     AddressRemoved {
         /// Why.
         source: AddressRemovedError,
     },
     /// The destination is of another IP version than the socket's realm.
-    #[snafu(display("cannot send to a destination of another IP version"))]
+    #[snafu(display("cannot send"))]
     DestinationVersionMismatch {
         /// Why.
         source: AddressVersionMismatchError,
@@ -103,7 +91,7 @@ pub enum SendError {
 #[snafu(module(recv_error), visibility(pub(crate)))]
 pub enum RecvError {
     /// The host's address of the socket was removed.
-    #[snafu(display("cannot receive on a socket whose address was removed"))]
+    #[snafu(display("cannot receive"))]
     AddressRemoved {
         /// Why.
         source: AddressRemovedError,
@@ -115,13 +103,13 @@ pub enum RecvError {
 #[snafu(module(external_address_error), visibility(pub(crate)))]
 pub enum ExternalAddressError {
     /// The host's address of the socket was removed.
-    #[snafu(display("cannot look from a socket whose address was removed"))]
+    #[snafu(display("cannot look up the external address"))]
     AddressRemoved {
         /// Why.
         source: AddressRemovedError,
     },
     /// The observer is of another IP version than the socket's realm.
-    #[snafu(display("cannot look at an observer of another IP version"))]
+    #[snafu(display("cannot look up the external address"))]
     ObserverVersionMismatch {
         /// Why.
         source: AddressVersionMismatchError,
@@ -134,7 +122,7 @@ pub enum ExternalAddressError {
         observer: SocketAddr,
     },
     /// A gateway on the way would not send a datagram out.
-    #[snafu(display("a gateway on the way sends nothing out"))]
+    #[snafu(display("cannot look up the external address"))]
     Outbound {
         /// Why.
         source: OutboundError,
@@ -205,15 +193,7 @@ impl State {
         realm: RealmId,
         address: SocketAddr,
     ) -> Result<(), AddressVersionMismatchError> {
-        let realm_version = self.realms[realm.0 as usize];
-        ensure!(
-            IpVersion::of(address.ip()) == realm_version,
-            AddressVersionMismatchSnafu {
-                address,
-                realm_version
-            }
-        );
-        Ok(())
+        self.realms[realm.0 as usize].check(address.ip())
     }
 }
 

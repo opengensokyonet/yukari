@@ -56,13 +56,13 @@ async fn preserving_allocation_falls_back_to_the_sequence_from_1024_when_a_port_
 }
 
 /// The external ports of sockets of several inside hosts at `port` each,
-/// behind one NAT with preserving allocation.
-async fn preserved_ports(port: u16, count: u8) -> Vec<u16> {
-    let lab = Lab::new(1);
+/// behind one NAT that allocates as `allocation`.
+async fn ports_at(seed: u64, allocation: PortAllocation, port: u16, count: u8) -> Vec<u16> {
+    let lab = Lab::new(seed);
     let behavior = nat(
         MappingBehavior::EndpointIndependent,
         FilteringBehavior::EndpointIndependent,
-        PortAllocation::Preserving,
+        allocation,
     );
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
     let server = lab.socket(lab.internet, "198.51.100.1:1000");
@@ -75,6 +75,10 @@ async fn preserved_ports(port: u16, count: u8) -> Vec<u16> {
     (0..count)
         .map(|_| received(&server).source.port())
         .collect()
+}
+
+async fn preserved_ports(port: u16, count: u8) -> Vec<u16> {
+    ports_at(1, PortAllocation::Preserving, port, count).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -106,4 +110,52 @@ async fn random_allocation_draws_distinct_ports_from_the_seed() {
     assert_ne!(ports, [1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031]);
     assert_eq!(ports, external_ports(7, PortAllocation::Random, 8).await);
     assert_ne!(ports, external_ports(8, PortAllocation::Random, 8).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequential_allocation_keeps_a_system_port_in_the_system_ports() {
+    // RFC 4787 section 4.2.1 requirement 3: the ports below 1024 have a
+    // count of their own, from 1
+    let ports = ports_at(1, PortAllocation::Sequential, 80, 3).await;
+    assert_eq!(ports, [1, 2, 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequential_allocation_counts_the_two_ranges_apart() {
+    let lab = Lab::new(1);
+    let behavior = nat(
+        MappingBehavior::EndpointIndependent,
+        FilteringBehavior::EndpointIndependent,
+        PortAllocation::Sequential,
+    );
+    let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", behavior);
+    let server = lab.socket(lab.internet, "198.51.100.1:1000");
+    let sockets = [
+        lab.socket(home, "192.168.1.1:80"),
+        lab.socket(home, "192.168.1.2:40000"),
+        lab.socket(home, "192.168.1.3:443"),
+        lab.socket(home, "192.168.1.4:40000"),
+    ];
+    for socket in &sockets {
+        socket.send_to(b"out", server.local_addr()).expect("sent");
+    }
+    let ports: Vec<u16> = (0..sockets.len())
+        .map(|_| received(&server).source.port())
+        .collect();
+    assert_eq!(ports, [1, 1024, 2, 1025]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_allocation_keeps_a_system_port_in_the_system_ports() {
+    let ports = ports_at(7, PortAllocation::Random, 80, 8).await;
+    assert!(
+        ports.iter().all(|port| (1..=1023).contains(port)),
+        "{ports:?}"
+    );
+    let mut distinct = ports.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), ports.len(), "no port twice: {ports:?}");
+    assert_eq!(ports, ports_at(7, PortAllocation::Random, 80, 8).await);
+    assert_ne!(ports, ports_at(8, PortAllocation::Random, 80, 8).await);
 }
