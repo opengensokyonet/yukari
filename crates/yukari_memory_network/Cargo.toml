@@ -9,8 +9,10 @@ description = "A network in memory with NAT and firewall gateways, for tests onl
 [dependencies]
 bytes.workspace = true
 nitori_clock.workspace = true
+sakuya_link.workspace = true
 snafu.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+yukari_address.workspace = true
 
 [dev-dependencies]
 nitori_clock_tokio.workspace = true

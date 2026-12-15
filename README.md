@@ -4,17 +4,18 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository currently contains one package, `yukari_memory_network`: a network in memory with NAT and firewall gateways, for tests only. The current APIs are experimental and are not stable production APIs.
+This repository currently contains two packages: `yukari_address`, the source of the external addresses of a link's local end, and `yukari_memory_network`, a network in memory with NAT and firewall gateways, for tests only. The current APIs are experimental and are not stable production APIs.
 
 ## Layout
 
-- [`crates/yukari_memory_network`](crates/yukari_memory_network): address realms joined by NAT44 and firewall gateways (RFC 4787 mapping, port allocation, refresh, filtering and hairpinning), hosts with sockets, a forwarder node, impairments on connections and a record of every datagram's fate, all driven by a monotonic clock and a seed; depends on the `nitori_clock` package of [nitori](https://github.com/opengensokyonet/nitori), `bytes`, `snafu` and `tokio`, and uses `nitori_clock_tokio` in its tests. It is for tests only and is not meant for production.
+- [`crates/yukari_address`](crates/yukari_address): the `ExternalAddressSource` trait, which reports the address an observation point sees a link's local end from and when it no longer holds, and the `ExternalAddressChange` it reports; depends on the `sakuya_link` package of [sakuya](https://github.com/opengensokyonet/sakuya).
+- [`crates/yukari_memory_network`](crates/yukari_memory_network): address realms joined by NAT44 and firewall gateways (RFC 4787 mapping, port allocation, refresh, filtering and hairpinning), hosts with sockets, a forwarder node, impairments on connections and a record of every datagram's fate, all driven by a monotonic clock and a seed; a socket becomes a `sakuya_link` link binding with a link for each peer address, and an `ExternalAddressSource` reports the address a socket has toward an observer as the gateways on the way hold it. It depends on `sakuya_link`, `yukari_address`, the `nitori_clock` package of [nitori](https://github.com/opengensokyonet/nitori), `bytes`, `snafu` and `tokio`, and uses `nitori_clock_tokio` in its tests. It is for tests only and is not meant for production.
 
 ## Development
 
 Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-11-25` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. Packages remain unpublished (`publish = false`).
 
-SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori packages are Git dependencies pinned to a commit. Cargo fetches both automatically; no sibling checkout is needed.
+SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The nitori and sakuya packages are Git dependencies pinned to a commit. Cargo fetches them automatically; no sibling checkout is needed.
 
 From the repository root:
 

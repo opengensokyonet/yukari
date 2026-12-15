@@ -151,6 +151,15 @@ pub(crate) enum InboundRefusal {
     Filtered,
 }
 
+/// What a gateway holds for a datagram it would send out.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldOutbound {
+    /// The source the datagram has outside.
+    pub(crate) source: SocketAddr,
+    /// When the mapping expires if nothing refreshes it.
+    pub(crate) valid_until: Duration,
+}
+
 /// The state of one gateway.
 #[derive(Debug, Clone)]
 pub(crate) struct GatewayState {
@@ -258,6 +267,45 @@ impl GatewayState {
                 Ok(SocketAddr::new(self.external_ip, port))
             }
         }
+    }
+
+    /// What `outbound` would give if it made nothing new: the source a
+    /// datagram from the inside endpoint `source` to `destination` has
+    /// outside, when the gateway holds the mapping, or for a firewall the
+    /// pinhole, that it would use, and when that expires if nothing
+    /// refreshes it. `None` when it holds none, or would not send the
+    /// datagram out.
+    pub(crate) fn held_outbound(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        now: Duration,
+    ) -> Option<HeldOutbound> {
+        self.purge(now);
+        let timeout = self.behavior.mapping_timeout;
+        let (address, last_active) = match self.behavior.translation {
+            Translation::None => (source, self.table.find_by_internal(source)?.last_active),
+            Translation::Nat44 {
+                mapping,
+                hairpinning,
+                ..
+            } => {
+                if hairpinning == Hairpinning::Unsupported && destination.ip() == self.external_ip {
+                    return None;
+                }
+                let binding = self
+                    .table
+                    .find_outbound(source, mapping.scope(destination))?;
+                (
+                    SocketAddr::new(self.external_ip, binding.external_port),
+                    binding.last_active,
+                )
+            }
+        };
+        Some(HeldOutbound {
+            source: address,
+            valid_until: last_active.saturating_add(timeout),
+        })
     }
 
     /// Lets a datagram from the outside endpoint `source` to `destination`

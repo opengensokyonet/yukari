@@ -3,7 +3,7 @@
 mod route;
 mod topology;
 
-use core::{net::SocketAddr, time::Duration};
+use core::{net::SocketAddr, task::Waker, time::Duration};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -13,7 +13,7 @@ use nitori_clock::MonotonicClock;
 use snafu::OptionExt;
 use tokio::sync::Notify;
 
-pub(crate) use self::route::Origin;
+pub(crate) use self::route::{Mapped, Origin};
 pub use self::topology::AddGatewayError;
 pub use self::topology::SetGatewayBehaviorError;
 use crate::{
@@ -75,6 +75,9 @@ pub(crate) struct State {
     pub(crate) ports: HashMap<(RealmId, SocketAddr), PortEntry>,
     pub(crate) next_port_id: u64,
     pub(crate) fates: Vec<Fate>,
+    /// Who waits for the network to change: wakers of the futures of links
+    /// and of external address sources.
+    watchers: Vec<Waker>,
 }
 
 /// Who listens at a socket address, and what it does with a datagram.
@@ -128,6 +131,20 @@ impl SocketQueue {
 }
 
 impl State {
+    /// Has `waker` woken the next time anything that a waiting future may
+    /// look at changes: a datagram is sent, a gateway forgets or changes,
+    /// a host's address comes or goes.
+    pub(crate) fn watch(&mut self, waker: &Waker) {
+        if !self.watchers.iter().any(|known| known.will_wake(waker)) {
+            self.watchers.push(waker.clone());
+        }
+    }
+
+    /// Wakes every waker given to [`watch`](Self::watch).
+    pub(crate) fn wake_watchers(&mut self) {
+        self.watchers.drain(..).for_each(Waker::wake);
+    }
+
     pub(crate) fn realm_version(&self, realm: RealmId) -> Result<IpVersion, UnknownRealmError> {
         self.realms
             .get(realm.0 as usize)
@@ -174,6 +191,7 @@ impl<C: MonotonicClock> Network<C> {
                     ports: HashMap::new(),
                     next_port_id: 0,
                     fates: Vec::new(),
+                    watchers: Vec::new(),
                 }),
             }),
         }

@@ -1,0 +1,10 @@
+[package]
+name = "yukari_address"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Where a link's local end is seen from outside: the source of external address changes"
+
+[dependencies]
+sakuya_link.workspace = true

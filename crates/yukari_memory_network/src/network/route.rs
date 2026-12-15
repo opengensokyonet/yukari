@@ -167,6 +167,7 @@ impl State {
             });
             pending.extend(forwarded);
         }
+        self.wake_watchers();
     }
 
     /// Where the datagram comes to, with gateways having done what they do.
@@ -275,4 +276,49 @@ impl State {
             realm = gateway.outer;
         }
     }
+
+    /// What `probe` would give, without making or refreshing anything: the
+    /// source address of a datagram from `source` to `destination` if every
+    /// gateway on the way holds what it needs to send it out as it is, and
+    /// until when. `None` when one does not, or when `destination` is
+    /// nowhere, or when a gateway would not send it out.
+    pub(crate) fn peek(
+        &mut self,
+        origin: Origin,
+        now: Duration,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Option<Mapped> {
+        let mut realm = origin.realm;
+        let mut source = source;
+        let mut valid_until: Option<Duration> = None;
+        for _ in 0..MAX_HOPS {
+            if self.resolve(realm, destination.ip()).is_some() {
+                return Some(Mapped {
+                    address: source,
+                    valid_until,
+                });
+            }
+            let index = self.uplink_of(realm)?;
+            let gateway = &mut self.gateways[index];
+            let held = gateway.held_outbound(source, destination, now)?;
+            source = held.source;
+            valid_until =
+                Some(valid_until.map_or(held.valid_until, |until| until.min(held.valid_until)));
+            realm = gateway.outer;
+        }
+        None
+    }
+}
+
+/// What a socket's datagrams to an observer are held to have as their
+/// source, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mapped {
+    /// The source address at the observer.
+    pub(crate) address: SocketAddr,
+    /// When, on the network's clock since it was made, the first mapping
+    /// on the way expires if nothing refreshes it; `None` when no gateway is
+    /// on the way.
+    pub(crate) valid_until: Option<Duration>,
 }

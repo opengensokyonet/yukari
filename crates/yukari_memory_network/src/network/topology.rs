@@ -202,13 +202,16 @@ impl<C: MonotonicClock> Network<C> {
             .gateway_mut(gateway)
             .context(UnknownGatewaySnafu)?
             .set_behavior(behavior);
+        state.wake_watchers();
         Ok(())
     }
 
     /// The gateway forgets every mapping and every note of what its inside
     /// sent out, as when it restarts.
     pub fn restart_gateway(&self, gateway: GatewayId) -> Result<(), UnknownGatewayError> {
-        self.shared.lock().gateway_mut(gateway)?.clear();
+        let mut state = self.shared.lock();
+        state.gateway_mut(gateway)?.clear();
+        state.wake_watchers();
         Ok(())
     }
 
@@ -251,6 +254,7 @@ impl<C: MonotonicClock> Network<C> {
                 u64::from(address.realm.0),
             ))
         });
+        state.wake_watchers();
         Ok(())
     }
 
@@ -271,6 +275,7 @@ impl<C: MonotonicClock> Network<C> {
         state
             .ports
             .retain(|(realm, local), _| !(*realm == address.realm && local.ip() == address.ip));
+        state.wake_watchers();
         Ok(())
     }
 

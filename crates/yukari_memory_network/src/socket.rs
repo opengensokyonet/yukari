@@ -1,6 +1,12 @@
 //! Sockets: where hosts send and receive datagrams.
 
-use core::{future::poll_fn, net::SocketAddr, pin::pin, task::Poll};
+use core::{
+    future::poll_fn,
+    net::SocketAddr,
+    pin::pin,
+    task::{Poll, Waker},
+    time::Duration,
+};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,10 +15,11 @@ use snafu::{ResultExt, Snafu, ensure};
 use tokio::sync::Notify;
 
 use crate::{
+    external_address::ExternalAddressWatchError,
     forwarder::{Forwarder, ForwarderState},
     gateway::OutboundError,
     host::{HostId, UnknownHostError},
-    network::{Network, Origin, PortEntry, PortOwner, Shared, SocketQueue, State},
+    network::{Mapped, Network, Origin, PortEntry, PortOwner, Shared, SocketQueue, State},
     realm::{IpVersion, RealmAddress, RealmId},
 };
 
@@ -215,11 +222,11 @@ pub struct Socket<C: MonotonicClock> {
 }
 
 /// What a look at the queue of a socket finds.
-enum Step {
+pub(crate) enum Step {
     Ready(Datagram),
     /// Nothing is due; the first datagram will be at the time given, if
     /// there is one.
-    Wait(Option<core::time::Duration>),
+    Wait(Option<Duration>),
 }
 
 impl<C: MonotonicClock> Socket<C> {
@@ -231,6 +238,11 @@ impl<C: MonotonicClock> Socket<C> {
     /// The realm of the socket.
     pub fn realm(&self) -> RealmId {
         self.realm
+    }
+
+    /// The IP version of the socket's realm.
+    pub(crate) fn realm_version(&self) -> IpVersion {
+        self.shared.lock().realms[self.realm.0 as usize]
     }
 
     /// The host of the socket.
@@ -278,6 +290,68 @@ impl<C: MonotonicClock> Socket<C> {
     fn step(&self) -> Result<Step, RecvError> {
         let now = self.shared.now();
         let mut state = self.shared.lock();
+        self.step_in(&mut state, now)
+    }
+
+    /// What `step` finds, and makes `waker` wake when the network next
+    /// changes, so that a datagram sent after the look wakes it.
+    pub(crate) fn poll_step(&self, waker: Option<&Waker>) -> Result<Step, RecvError> {
+        let now = self.shared.now();
+        let mut state = self.shared.lock();
+        if let Some(waker) = waker {
+            state.watch(waker);
+        }
+        self.step_in(&mut state, now)
+    }
+
+    /// Whether the socket still listens, and makes `waker` wake when the
+    /// network next changes.
+    pub(crate) fn poll_listening(&self, waker: &Waker) -> Result<(), RecvError> {
+        let mut state = self.shared.lock();
+        state.watch(waker);
+        if state.owns(self.realm, self.local, self.id) {
+            Ok(())
+        } else {
+            Err(RecvError::AddressRemoved)
+        }
+    }
+
+    /// What the gateways on the way to `observer` hold for this socket's
+    /// datagrams, without making or refreshing anything: the address the
+    /// observer would see and until when. `waker`, if given, wakes when
+    /// the network next changes.
+    pub(crate) fn peek_external_address(
+        &self,
+        observer: SocketAddr,
+        waker: Option<&Waker>,
+    ) -> Result<Option<Mapped>, ExternalAddressWatchError> {
+        use crate::external_address::external_address_watch_error::*;
+        let now = self.shared.now();
+        let mut state = self.shared.lock();
+        if let Some(waker) = waker {
+            state.watch(waker);
+        }
+        ensure!(
+            state.owns(self.realm, self.local, self.id),
+            AddressRemovedSnafu
+        );
+        let realm_version = state.realms[self.realm.0 as usize];
+        ensure!(
+            IpVersion::of(observer.ip()) == realm_version,
+            ObserverVersionMismatchSnafu {
+                observer,
+                realm_version
+            }
+        );
+        Ok(state.peek(self.origin(), now, self.local, observer))
+    }
+
+    /// The network this socket is on.
+    pub(crate) fn network(&self) -> &Arc<Shared<C>> {
+        &self.shared
+    }
+
+    fn step_in(&self, state: &mut State, now: Duration) -> Result<Step, RecvError> {
         let entry = state
             .ports
             .get_mut(&(self.realm, self.local))
@@ -354,7 +428,9 @@ impl<C: MonotonicClock> Socket<C> {
                 realm_version
             }
         );
-        state.probe(self.origin(), now, self.local, observer)
+        let result = state.probe(self.origin(), now, self.local, observer);
+        state.wake_watchers();
+        result
     }
 }
 

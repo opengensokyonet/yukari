@@ -22,10 +22,18 @@
 //! seed, so that, with tokio's time paused on a current-thread runtime, a run
 //! that does the same things meets the same [fates](Fate).
 //!
+//! A socket becomes a [link binding](SocketLinkBinding) of `sakuya_link`
+//! with [`Socket::into_link_binding`]: a [link](SocketLink) for each peer
+//! address, taken as peers appear or set up on request. A
+//! [`SocketExternalAddressSource`] reports the external address of such a
+//! socket toward an observer, and when it no longer holds, as the gateways
+//! on the way hold it.
+//!
 //! Connections between hosts and realms and between gateways and their
 //! outside realm have an [`Impairment`] and can go down; see
 //! [`Network::set_impairment`] and [`Network::set_connected`].
 
+mod external_address;
 mod fate;
 mod forwarder;
 mod gateway;
@@ -35,8 +43,13 @@ mod network;
 mod random;
 mod realm;
 mod socket;
+mod socket_link;
+mod wait;
 
 pub use self::{
+    external_address::{
+        ExternalAddressWatchError, NextExternalAddressChange, SocketExternalAddressSource,
+    },
     fate::{DropReason, Fate, Outcome},
     forwarder::{FORWARDER_REGISTRATION_PAYLOAD, Forwarder},
     gateway::{
@@ -51,4 +64,9 @@ pub use self::{
     network::{AddGatewayError, Network, SetGatewayBehaviorError},
     realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
     socket::{BindError, Datagram, ExternalAddressError, RecvError, SendError, Socket},
+    socket_link::{
+        PeerVersionMismatchError, SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE,
+        SocketLink, SocketLinkAccept, SocketLinkBinding, SocketLinkEnded, SocketLinkRecv,
+        SocketLinkSendError,
+    },
 };
