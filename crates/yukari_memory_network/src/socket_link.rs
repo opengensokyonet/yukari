@@ -1,23 +1,5 @@
 //! A socket as a link binding of `sakuya_link`: one link for each peer
-//! address.
-//!
-//! [`Socket::into_link_binding`] turns a socket into a [`SocketLinkBinding`].
-//! A datagram the socket receives from a peer with no live link makes a new
-//! link, which [`accept`](AcceptingLinkBinding::accept) takes, and every
-//! later datagram from that peer is received on that link
-//! ([`SocketLink`]); [`connect`](ConnectingLinkBinding::connect) gives the
-//! link to a peer, made when there is none alive. Both give the same link,
-//! as clones, as long as one is alive, except that a link that is waiting
-//! to be accepted when `connect` gives it counts as accepted: `accept` does
-//! not give it after that, and, as for any link, dropping every clone ends
-//! it. A link that nobody accepts or connects to stays, with what it
-//! received, until the binding is dropped. A peer is its address as the socket
-//! receives it, so behind gateways it is the address the gateways give.
-//!
-//! Nothing runs in the background: a link takes the datagrams that came to
-//! the socket when a call of the binding or of a link looks at it, and gives
-//! each to the link of its peer. The datagrams of a binding are those that
-//! came by the network's clock, in the order they came.
+//! address ([`SocketLinkBinding`]).
 
 mod binding;
 mod link;

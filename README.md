@@ -27,7 +27,7 @@ From the repository root:
 scripts/check.sh
 ```
 
-It checks that the Git dependencies are locked at the commits declared in `Cargo.toml`, formatting, Clippy with warnings denied, the tests of every package and the documentation tests. A failing item does not stop the others; the script lists the failed items at the end. The environment variables Cargo reads itself, such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`, apply to it as well.
+It checks that the Git dependencies are locked at the commits declared in `Cargo.toml`, formatting, Clippy with warnings denied, the tests of every package, the documentation tests and the documentation with warnings denied. A failing item does not stop the others; the script lists the failed items at the end. The environment variables Cargo reads itself, such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`, apply to it as well.
 
 The end-to-end tests of `yukari_memory_network` are the test target `quic`, which is part of the workspace tests; `cargo test --locked -p yukari_memory_network --test quic` runs it alone. It compiles the sakuya endpoint, so it builds more slowly than the other tests.
 

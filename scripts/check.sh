@@ -8,6 +8,7 @@
 #   clippy          workspace, all targets, -D warnings
 #   test            workspace --all-targets (includes the end-to-end target `quic`)
 #   doctest         workspace --doc
+#   documentation   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 #
 # No package declares no_std or a Cargo feature, so there are no no_std or --all-features items.
 #
@@ -42,11 +43,16 @@ git_sources() {
   return $status
 }
 
+documentation() {
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+}
+
 run "git sources" git_sources
 run "fmt" cargo fmt --all --check
 run "clippy" cargo clippy --locked --workspace --all-targets -- -D warnings
 run "test" cargo test --locked --workspace --all-targets
 run "doctest" cargo test --locked --workspace --doc
+run "documentation" documentation
 
 echo
 if [ "${#failed[@]}" -ne 0 ]; then
