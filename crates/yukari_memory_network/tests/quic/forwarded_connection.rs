@@ -1,12 +1,11 @@
 //! A client and a server, each behind a NAT, meet through the forwarder.
 
-use crate::support::run;
-use crate::{
-    common::addr,
+use super::{
     scene::{Scene, delivered_to, dropped},
-    support::DEADLINE,
+    support::{Closed, DEADLINE, run},
     world::{CLIENT_EXTERNAL, SERVER_EXTERNAL},
 };
+use crate::common::addr;
 
 #[test]
 fn a_client_and_a_server_behind_nats_exchange_requests_through_the_forwarder() {
@@ -58,19 +57,13 @@ fn the_client_closes_the_connection_and_the_server_is_told() {
             .closed_within(DEADLINE)
             .await
             .expect("the server is told");
-        assert!(
-            server.contains("ApplicationErrorCode(VarInt(7))"),
-            "the server's reason: {server}"
-        );
+        assert_eq!(server, Closed::PeerApplication(7));
         let client = connection
             .client
             .closed_within(DEADLINE)
             .await
             .expect("the client's connection ended");
-        assert!(
-            client.contains("AppClose(7)"),
-            "the client's reason: {client}"
-        );
+        assert_eq!(client, Closed::LocalApplication(7));
         scene.endpoints.shut_down().await;
     });
 }

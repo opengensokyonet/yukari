@@ -14,7 +14,7 @@ use snafu::Snafu;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 
 use crate::{
-    realm::IpVersion,
+    socket::{AddressRemovedError, AddressVersionMismatchError},
     socket_link::{BindingShared, SocketLink, SocketLinkBinding},
     wait::DueSleep,
 };
@@ -25,15 +25,16 @@ use crate::{
 #[snafu(module(external_address_watch_error), visibility(pub(crate)))]
 pub enum ExternalAddressWatchError {
     /// The host's address of the socket was removed.
-    #[snafu(display("the address of the socket was removed"))]
-    AddressRemoved,
+    #[snafu(display("cannot look from a socket whose address was removed"))]
+    AddressRemoved {
+        /// Why.
+        source: AddressRemovedError,
+    },
     /// The observer is of another IP version than the socket's realm.
-    #[snafu(display("observer {observer} is not {realm_version:?}"))]
+    #[snafu(display("cannot look at an observer of another IP version"))]
     ObserverVersionMismatch {
-        /// The observer given.
-        observer: SocketAddr,
-        /// The version of the realm.
-        realm_version: IpVersion,
+        /// Why.
+        source: AddressVersionMismatchError,
     },
 }
 
@@ -53,6 +54,11 @@ pub enum ExternalAddressWatchError {
 /// translates nothing holds a pinhole instead of a mapping, which counts
 /// the same way; an observer in the socket's own realm sees the socket's
 /// own address for as long as the socket listens.
+///
+/// When the host's address of the socket is removed, the source gives the
+/// [`AddressRemoved`](ExternalAddressWatchError::AddressRemoved) error and
+/// reports nothing more, not a [`Lost`](ExternalAddressChange::Lost) first:
+/// every address it reported before no longer holds.
 ///
 /// What it sees is what the gateways hold at the moment it looks, so when
 /// a mapping expires and a datagram of the socket makes a new one at the

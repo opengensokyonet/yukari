@@ -43,7 +43,7 @@ async fn run(seed: u64) -> Vec<Fate> {
                     rate: Probability::percent(40).expect("a probability"),
                     burst: 3,
                 }),
-                path_mtu: None,
+                max_payload: None,
             },
         )
         .expect("a connection");

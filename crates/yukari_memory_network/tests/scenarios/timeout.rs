@@ -8,7 +8,7 @@ use yukari_memory_network::{
     PortAllocation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 const SECOND: Duration = Duration::from_secs(1);
 

@@ -188,7 +188,7 @@ impl State {
     ) -> Result<Duration, DropReason> {
         self.hosts
             .get_mut(host.0 as usize)
-            .and_then(|h| h.links.get_mut(&realm))
+            .and_then(|h| h.connections.get_mut(&realm))
             .ok_or(DropReason::NoRoute)?
             .cross(len)
     }

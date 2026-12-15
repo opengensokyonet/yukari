@@ -6,7 +6,7 @@ use yukari_memory_network::{
     PortAllocation, Translation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 fn nat_hairpinning(hairpinning: Hairpinning) -> GatewayBehavior {
     GatewayBehavior {

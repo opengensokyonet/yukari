@@ -15,7 +15,7 @@ use crate::{
         AddHostAddressError, HostId, HostState, RemoveHostAddressError, add_host_address_error,
         remove_host_address_error,
     },
-    impairment::{Attachment, AttachmentError, Impairment, Link, attachment_error},
+    impairment::{Attachment, AttachmentError, ConnectionState, Impairment, attachment_error},
     random::{Place, SplitMix64},
     realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
 };
@@ -246,14 +246,17 @@ impl<C: MonotonicClock> Network<C> {
         let seed = state.seed;
         let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
         host_state.addresses.push(address);
-        host_state.links.entry(address.realm).or_insert_with(|| {
-            Link::new(SplitMix64::for_place(
-                seed,
-                Place::HostLink,
-                u64::from(host.0),
-                u64::from(address.realm.0),
-            ))
-        });
+        host_state
+            .connections
+            .entry(address.realm)
+            .or_insert_with(|| {
+                ConnectionState::new(SplitMix64::for_place(
+                    seed,
+                    Place::HostConnection,
+                    u64::from(host.0),
+                    u64::from(address.realm.0),
+                ))
+            });
         state.wake_watchers();
         Ok(())
     }
@@ -305,13 +308,16 @@ impl<C: MonotonicClock> Network<C> {
 }
 
 impl State {
-    fn link_mut(&mut self, attachment: Attachment) -> Result<&mut Link, AttachmentError> {
+    fn link_mut(
+        &mut self,
+        attachment: Attachment,
+    ) -> Result<&mut ConnectionState, AttachmentError> {
         use attachment_error::*;
         match attachment {
             Attachment::Host { host, realm } => self
                 .host_mut(host)
                 .context(UnknownHostSnafu)?
-                .links
+                .connections
                 .get_mut(&realm)
                 .ok_or(AttachmentError::HostNotInRealm { host, realm }),
             Attachment::GatewayUplink(gateway) => Ok(&mut self

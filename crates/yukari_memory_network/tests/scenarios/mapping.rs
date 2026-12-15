@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use yukari_memory_network::{FilteringBehavior, MappingBehavior, PortAllocation};
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 /// The sources that three servers see from one inside socket: two ports of
 /// one address, and another address.

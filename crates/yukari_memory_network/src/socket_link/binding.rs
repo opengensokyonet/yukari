@@ -8,16 +8,14 @@ use core::{
 };
 use std::sync::Arc;
 
-use nitori_clock::MonotonicClock;
-use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBinding};
-use snafu::Snafu;
-
 use super::{BindingShared, BindingState, SocketLink, lock};
 use crate::{
     realm::IpVersion,
-    socket::{RecvError, Socket},
+    socket::{AddressVersionMismatchError, RecvError, Socket},
     wait::DueSleep,
 };
+use nitori_clock::MonotonicClock;
+use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBinding};
 
 /// A socket as a link binding of `sakuya_link`, with a link for each peer
 /// address; see the [module](crate::socket_link). Its clones are handles to
@@ -127,33 +125,24 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
     }
 }
 
-/// A [`SocketLinkBinding`] does not reach the peer: it is of another IP
-/// version than the socket's realm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
-#[snafu(display("peer {peer} is not {realm_version:?}"))]
-pub struct PeerVersionMismatchError {
-    /// The peer given.
-    pub peer: SocketAddr,
-    /// The version of the socket's realm.
-    pub realm_version: IpVersion,
-}
-
 impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C> {
     type Remote = SocketAddr;
-    type ConnectError = PeerVersionMismatchError;
+    type ConnectError = AddressVersionMismatchError;
     type Connect<'a>
-        = Ready<Result<SocketLink<C>, PeerVersionMismatchError>>
+        = Ready<Result<SocketLink<C>, AddressVersionMismatchError>>
     where
         Self: 'a;
 
     /// The link to `remote`, ready at once; the live one when there is one.
     /// The datagrams of `remote` that are due when it is asked for have
-    /// come first, so they belong to the link a peer without one got.
+    /// come first, so they belong to the link a peer without one got. A
+    /// link that was waiting to be accepted is taken by this and not given
+    /// by [`accept`](AcceptingLinkBinding::accept) any more.
     fn connect(&self, remote: SocketAddr) -> Self::Connect<'_> {
         let realm_version = self.shared.socket.realm_version();
         if IpVersion::of(remote.ip()) != realm_version {
-            return core::future::ready(Err(PeerVersionMismatchError {
-                peer: remote,
+            return core::future::ready(Err(AddressVersionMismatchError {
+                address: remote,
                 realm_version,
             }));
         }
@@ -164,6 +153,11 @@ impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C>
             Some(link) => link,
             None => self.shared.new_link(&mut state, remote),
         };
+        // a link that is given here is taken: nobody accepts it later, so
+        // that it ends when every clone is dropped
+        state
+            .unaccepted
+            .retain(|waiting| !Arc::ptr_eq(waiting, &link));
         core::future::ready(Ok(SocketLink::new(Arc::clone(&self.shared), link)))
     }
 }

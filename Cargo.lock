@@ -1153,6 +1153,7 @@ dependencies = [
  "sakuya_endpoint_v1",
  "sakuya_link",
  "sakuya_recovery_v1",
+ "sakuya_stream_v1",
  "sakuya_test_support",
  "sakuya_v1_test_client",
  "sakuya_v1_test_server",

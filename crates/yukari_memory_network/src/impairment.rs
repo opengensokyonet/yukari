@@ -85,9 +85,10 @@ pub struct Impairment {
     pub delay: Duration,
     /// Dropping at random.
     pub loss: Option<RandomLoss>,
-    /// The largest UDP payload the connection carries, silently dropping
-    /// larger ones; `None` carries any.
-    pub path_mtu: Option<usize>,
+    /// The largest UDP payload, in bytes and without the IP and UDP
+    /// headers, that the connection carries, silently dropping larger ones;
+    /// `None` carries any.
+    pub max_payload: Option<usize>,
 }
 
 /// A connection of the network.
@@ -132,14 +133,14 @@ pub enum AttachmentError {
 
 /// The state of one connection.
 #[derive(Debug, Clone)]
-pub(crate) struct Link {
+pub(crate) struct ConnectionState {
     impairment: Impairment,
     connected: bool,
     random: SplitMix64,
     consecutive_losses: u32,
 }
 
-impl Link {
+impl ConnectionState {
     pub(crate) fn new(random: SplitMix64) -> Self {
         Self {
             impairment: Impairment::default(),
@@ -168,8 +169,8 @@ impl Link {
         if !self.connected {
             return Err(DropReason::Disconnected);
         }
-        if self.impairment.path_mtu.is_some_and(|mtu| len > mtu) {
-            return Err(DropReason::PathMtuExceeded);
+        if self.impairment.max_payload.is_some_and(|max| len > max) {
+            return Err(DropReason::MaxPayloadExceeded);
         }
         if let (Some(loss), Some(true)) = (self.impairment.loss, draw)
             && self.consecutive_losses < loss.burst

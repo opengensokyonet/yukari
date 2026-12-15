@@ -9,7 +9,7 @@ use yukari_memory_network::{
     Attachment, DropReason, FORWARDER_REGISTRATION_PAYLOAD, Impairment, Outcome, RealmAddress,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 const MILLISECOND: Duration = Duration::from_millis(1);
 
@@ -165,10 +165,7 @@ async fn a_connection_that_is_up_again_when_the_datagram_gets_to_it_carries_it()
 async fn a_forwarder_learns_a_side_when_the_datagram_gets_to_it() {
     let lab = Lab::new(1);
     let host = lab.host(lab.internet, "192.0.2.1");
-    let forwarder = lab
-        .net
-        .bind_forwarder(host, lab.internet, addr("192.0.2.1:443"))
-        .expect("a forwarder");
+    let forwarder = lab.bind_forwarder(host, lab.internet, "192.0.2.1:443");
     lab.net
         .set_impairment(
             Attachment::Host {

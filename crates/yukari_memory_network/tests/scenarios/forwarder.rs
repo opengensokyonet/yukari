@@ -2,7 +2,7 @@
 
 use yukari_memory_network::{DropReason, FORWARDER_REGISTRATION_PAYLOAD, Outcome};
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 struct Relay {
     lab: Lab,
@@ -16,10 +16,7 @@ struct Relay {
 fn relay() -> Relay {
     let lab = Lab::new(1);
     let host = lab.host(lab.internet, "192.0.2.1");
-    let forwarder = lab
-        .net
-        .bind_forwarder(host, lab.internet, addr("192.0.2.1:443"))
-        .expect("a forwarder");
+    let forwarder = lab.bind_forwarder(host, lab.internet, "192.0.2.1:443");
     let (_, left) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
     let (_, right) = lab.nat_behind(lab.internet, "203.0.113.8", home_router());
     let entity = lab.socket(left, "192.168.1.10:40000");
@@ -130,8 +127,8 @@ async fn the_path_through_the_forwarder_needs_the_nat_mapping_of_the_entity() {
     entity
         .send_to(FORWARDER_REGISTRATION_PAYLOAD, forwarder.local_addr())
         .expect("sent");
-    // the entity's mapping and note are gone after the timeout, so what
-    // the forwarder sends to it is filtered
+    // the entity's mapping is gone after the timeout, so what the
+    // forwarder sends to it finds no mapping
     tokio::time::advance(TIMEOUT + std::time::Duration::from_secs(1)).await;
     client
         .send_to(b"late", forwarder.local_addr())

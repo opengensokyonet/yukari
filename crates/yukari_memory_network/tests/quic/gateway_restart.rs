@@ -7,16 +7,17 @@
 
 use core::time::Duration;
 
+use sakuya_link::{ConnectingLinkBinding as _, EcnMarking, Link as _, OutgoingDatagram};
 use yukari_memory_network::{
     DropReason, FORWARDER_REGISTRATION_PAYLOAD, GatewayBehavior, PortAllocation,
 };
 
-use crate::{
-    common::{ConnectingLinkBinding as _, EcnMarking, Link as _, OutgoingDatagram, addr},
+use super::{
     scene::{Scene, delivered_to, dropped},
     support::{DEADLINE, run},
     world::{CLIENT_EXTERNAL, SERVER_EXTERNAL, router},
 };
+use crate::common::addr;
 
 /// How long a request that cannot arrive is given.
 const GIVE_UP: Duration = Duration::from_secs(5);

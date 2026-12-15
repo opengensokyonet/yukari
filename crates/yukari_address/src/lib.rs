@@ -97,7 +97,9 @@ where
 ///
 /// The source keeps what it reported last for each local end. A change is
 /// reported once, and only when it is a change of that: an address seen
-/// again unchanged is not reported again.
+/// again unchanged is not reported again. When the source ends, with an
+/// `Err` of [`next_change`](Self::next_change), what it reported last no
+/// longer counts for any local end.
 pub trait ExternalAddressSource<L: Link> {
     /// Why the source reports no more changes.
     type Error: core::error::Error;
@@ -111,7 +113,10 @@ pub trait ExternalAddressSource<L: Link> {
     /// Wait for the next change of an external address.
     ///
     /// - `Ok` gives the change; the source takes it as reported.
-    /// - `Err` means the source can report nothing more.
+    /// - `Err` means the source can report nothing more. It does not
+    ///   report a [`Lost`](ExternalAddressChange::Lost) first: once it
+    ///   returns `Err`, every external address it reported before counts as
+    ///   no longer valid, and whoever used them stops using them.
     ///
     /// # Cancellation
     ///

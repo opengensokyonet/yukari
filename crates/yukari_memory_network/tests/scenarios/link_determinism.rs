@@ -7,7 +7,7 @@ use yukari_memory_network::{
     RandomLoss,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 /// Four clients behind one NAT with random ports, and a lossy connection;
 /// the server's links with what arrived on each, and every fate.
@@ -44,7 +44,7 @@ async fn run(seed: u64) -> (Vec<(SocketAddr, Vec<u8>)>, Vec<Fate>) {
                     rate: Probability::percent(40).expect("a probability"),
                     burst: 3,
                 }),
-                path_mtu: None,
+                max_payload: None,
             },
         )
         .expect("a connection");

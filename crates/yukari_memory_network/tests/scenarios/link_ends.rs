@@ -2,11 +2,11 @@
 
 use sakuya_link::MIN_DATAGRAM_SIZE;
 use yukari_memory_network::{
-    DropReason, Outcome, RealmAddress, RecvError, SOCKET_LINK_MAX_DATAGRAM_SIZE,
-    SocketLinkSendError,
+    AddressRemovedError, DropReason, Outcome, RealmAddress, RecvError,
+    SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLinkSendError,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 fn batch<'a>(payloads: &'a [Vec<u8>]) -> Vec<OutgoingDatagram<'a>> {
     payloads
@@ -140,21 +140,67 @@ async fn removing_the_sockets_address_ends_its_links_and_binding() {
             },
         )
         .expect("removed");
-    assert_eq!(ended.await, RecvError::AddressRemoved);
-    assert_eq!(link.ended().await, RecvError::AddressRemoved);
+    assert_eq!(
+        ended.await,
+        RecvError::AddressRemoved {
+            source: AddressRemovedError
+        }
+    );
+    assert_eq!(
+        link.ended().await,
+        RecvError::AddressRemoved {
+            source: AddressRemovedError
+        }
+    );
     assert_eq!(
         other.recv().await.map(|_| ()),
-        Err(RecvError::AddressRemoved)
+        Err(RecvError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
     assert_eq!(
         server.accept().await.map(|_| ()),
-        Err(RecvError::AddressRemoved)
+        Err(RecvError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
     let payloads = [vec![1]];
     assert_eq!(
         link.send(&batch(&payloads)).await.map(|_| ()),
-        Err(SocketLinkSendError::AddressRemoved)
+        Err(SocketLinkSendError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_datagram_that_came_before_the_removal_is_not_received_after_it() {
+    let lab = Lab::new(1);
+    let host = lab.host(lab.internet, "198.51.100.1");
+    let server = lab
+        .bind(host, lab.internet, "198.51.100.1:1000")
+        .into_link_binding();
+    let peer = lab.socket(lab.internet, "198.51.100.2:1000");
+    peer.send_to(b"1", *server.local()).expect("sent");
+    peer.send_to(b"2", *server.local()).expect("sent");
+    let link = accepted(&server);
+    let clone = link.clone();
+    // the first is received, and the second is on the link by then
+    assert_eq!(received_on(&link).await, b"1");
+    lab.net
+        .remove_host_address(
+            host,
+            RealmAddress {
+                realm: lab.internet,
+                ip: ip("198.51.100.1"),
+            },
+        )
+        .expect("removed");
+    let removed = Err(RecvError::AddressRemoved {
+        source: AddressRemovedError,
+    });
+    assert_eq!(link.recv().await.map(|_| ()), removed);
+    assert_eq!(clone.recv().await.map(|_| ()), removed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -187,7 +233,17 @@ async fn a_pending_recv_and_a_pending_ended_wake_when_the_address_is_removed() {
             remove();
         }
     );
-    assert_eq!(received, Err(RecvError::AddressRemoved));
-    assert_eq!(ended, RecvError::AddressRemoved);
+    assert_eq!(
+        received,
+        Err(RecvError::AddressRemoved {
+            source: AddressRemovedError
+        })
+    );
+    assert_eq!(
+        ended,
+        RecvError::AddressRemoved {
+            source: AddressRemovedError
+        }
+    );
     let () = removal;
 }

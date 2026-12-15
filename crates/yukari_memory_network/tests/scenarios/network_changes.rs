@@ -1,11 +1,11 @@
 //! A network that changes while it runs.
 
 use yukari_memory_network::{
-    DropReason, FilteringBehavior, GatewayBehavior, MappingBehavior, Outcome, PortAllocation,
-    RealmAddress, RecvError, SendError,
+    AddressRemovedError, DropReason, FilteringBehavior, GatewayBehavior, MappingBehavior, Outcome,
+    PortAllocation, RealmAddress, RecvError, SendError,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn a_host_that_loses_its_address_stops_and_a_new_address_is_reachable() {
@@ -19,10 +19,17 @@ async fn a_host_that_loses_its_address_stops_and_a_new_address_is_reachable() {
     };
     peer.send_to(b"1", socket.local_addr()).expect("sent");
     lab.net.remove_host_address(host, old).expect("removed");
-    assert_eq!(socket.try_recv_from(), Err(RecvError::AddressRemoved));
+    assert_eq!(
+        socket.try_recv_from(),
+        Err(RecvError::AddressRemoved {
+            source: AddressRemovedError
+        })
+    );
     assert_eq!(
         socket.send_to(b"x", peer.local_addr()),
-        Err(SendError::AddressRemoved)
+        Err(SendError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
     peer.send_to(b"2", addr("198.51.100.1:1000")).expect("sent");
     assert_eq!(
@@ -42,6 +49,30 @@ async fn a_host_that_loses_its_address_stops_and_a_new_address_is_reachable() {
     let moved = lab.bind(host, lab.internet, "198.51.100.9:1000");
     peer.send_to(b"3", moved.local_addr()).expect("sent");
     assert_eq!(received(&moved).payload, &b"3"[..]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recv_from_that_waits_returns_when_the_address_is_removed() {
+    let lab = Lab::new(1);
+    let host = lab.host(lab.internet, "198.51.100.1");
+    let socket = lab.bind(host, lab.internet, "198.51.100.1:1000");
+    let address = RealmAddress {
+        realm: lab.internet,
+        ip: ip("198.51.100.1"),
+    };
+    let (received, ()) = tokio::join!(
+        async { tokio::time::timeout(TIMEOUT, socket.recv_from()).await },
+        async {
+            tokio::task::yield_now().await;
+            lab.net.remove_host_address(host, address).expect("removed");
+        }
+    );
+    assert_eq!(
+        received,
+        Ok(Err(RecvError::AddressRemoved {
+            source: AddressRemovedError
+        }))
+    );
 }
 
 #[tokio::test(start_paused = true)]

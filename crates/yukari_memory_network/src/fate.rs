@@ -22,8 +22,9 @@ pub enum DropReason {
     /// datagram came out through, and that gateway does not loop such
     /// datagrams back (RFC 4787 section 6).
     HairpinUnsupported,
-    /// The datagram is larger than the path carries.
-    PathMtuExceeded,
+    /// The datagram's payload is larger than a connection on its way
+    /// carries ([`Impairment::max_payload`](crate::Impairment::max_payload)).
+    MaxPayloadExceeded,
     /// A connection on the way is down.
     Disconnected,
     /// A connection on the way lost the datagram at random.

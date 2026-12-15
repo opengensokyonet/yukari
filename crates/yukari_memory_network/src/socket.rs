@@ -62,29 +62,52 @@ pub enum BindError {
     },
 }
 
+/// The host's address of a socket was removed, so that the socket listens
+/// no more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("the address of the socket was removed"))]
+pub struct AddressRemovedError;
+
+/// A socket address is of another IP version than the realm it is used in:
+/// the realm of a socket and every address it sends to, or looks at, or
+/// takes as a peer, are of one version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(display("{address} is not {realm_version:?}"))]
+pub struct AddressVersionMismatchError {
+    /// The address given.
+    pub address: SocketAddr,
+    /// The version of the realm.
+    pub realm_version: IpVersion,
+}
+
 /// Failures of [`Socket::send_to`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(module(send_error), visibility(pub(crate)))]
 pub enum SendError {
     /// The host's address of the socket was removed.
-    #[snafu(display("the address of the socket was removed"))]
-    AddressRemoved,
+    #[snafu(display("cannot send from a socket whose address was removed"))]
+    AddressRemoved {
+        /// Why.
+        source: AddressRemovedError,
+    },
     /// The destination is of another IP version than the socket's realm.
-    #[snafu(display("destination {destination} is not {realm_version:?}"))]
+    #[snafu(display("cannot send to a destination of another IP version"))]
     DestinationVersionMismatch {
-        /// The destination given.
-        destination: SocketAddr,
-        /// The version of the realm.
-        realm_version: IpVersion,
+        /// Why.
+        source: AddressVersionMismatchError,
     },
 }
 
 /// Failures of [`Socket::recv_from`] and [`Socket::try_recv_from`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(module(recv_error), visibility(pub(crate)))]
 pub enum RecvError {
     /// The host's address of the socket was removed.
-    #[snafu(display("the address of the socket was removed"))]
-    AddressRemoved,
+    #[snafu(display("cannot receive on a socket whose address was removed"))]
+    AddressRemoved {
+        /// Why.
+        source: AddressRemovedError,
+    },
 }
 
 /// Failures of [`Socket::external_address`].
@@ -92,15 +115,16 @@ pub enum RecvError {
 #[snafu(module(external_address_error), visibility(pub(crate)))]
 pub enum ExternalAddressError {
     /// The host's address of the socket was removed.
-    #[snafu(display("the address of the socket was removed"))]
-    AddressRemoved,
+    #[snafu(display("cannot look from a socket whose address was removed"))]
+    AddressRemoved {
+        /// Why.
+        source: AddressRemovedError,
+    },
     /// The observer is of another IP version than the socket's realm.
-    #[snafu(display("observer {observer} is not {realm_version:?}"))]
+    #[snafu(display("cannot look at an observer of another IP version"))]
     ObserverVersionMismatch {
-        /// The observer given.
-        observer: SocketAddr,
-        /// The version of the realm.
-        realm_version: IpVersion,
+        /// Why.
+        source: AddressVersionMismatchError,
     },
     /// No realm that the socket's datagrams can get to has the observer's
     /// address.
@@ -120,32 +144,30 @@ pub enum ExternalAddressError {
 const FIRST_EPHEMERAL_PORT: u16 = 49_152;
 
 impl State {
-    /// Makes `owner` listen at `local`, a socket address of `host` in
-    /// `realm`; port 0 is any free port from 49152 on. The address it
-    /// listens at, and the identity of the listener.
+    /// Makes `owner` listen at `port` of `address`, an address of `host`;
+    /// port 0 is any free port from 49152 on. The address it listens at, and
+    /// the identity of the listener.
     pub(crate) fn claim(
         &mut self,
         host: HostId,
-        realm: RealmId,
-        local: SocketAddr,
+        address: RealmAddress,
+        port: u16,
         owner: PortOwner,
     ) -> Result<(SocketAddr, u64), BindError> {
         use bind_error::*;
-        let address = RealmAddress {
-            realm,
-            ip: local.ip(),
-        };
+        let realm = address.realm;
         let host_state = self.host(host).context(UnknownHostSnafu)?;
         ensure!(
             host_state.addresses.contains(&address),
             AddressNotOfHostSnafu { address }
         );
-        let local = if local.port() == 0 {
+        let local = if port == 0 {
             (FIRST_EPHEMERAL_PORT..=u16::MAX)
-                .map(|port| SocketAddr::new(local.ip(), port))
+                .map(|port| SocketAddr::new(address.ip, port))
                 .find(|candidate| !self.ports.contains_key(&(realm, *candidate)))
                 .ok_or(BindError::NoFreePort { address })?
         } else {
+            let local = SocketAddr::new(address.ip, port);
             ensure!(
                 !self.ports.contains_key(&(realm, local)),
                 PortInUseSnafu { local }
@@ -164,41 +186,70 @@ impl State {
             .get(&(realm, local))
             .is_some_and(|entry| entry.id == id)
     }
+
+    /// Whether the listener `id` is still the one at `local` in `realm`.
+    fn check_listening(
+        &self,
+        realm: RealmId,
+        local: SocketAddr,
+        id: u64,
+    ) -> Result<(), AddressRemovedError> {
+        ensure!(self.owns(realm, local, id), AddressRemovedSnafu);
+        Ok(())
+    }
+
+    /// Whether `address` is of the IP version of `realm`, a realm of the
+    /// network.
+    fn check_version(
+        &self,
+        realm: RealmId,
+        address: SocketAddr,
+    ) -> Result<(), AddressVersionMismatchError> {
+        let realm_version = self.realms[realm.0 as usize];
+        ensure!(
+            IpVersion::of(address.ip()) == realm_version,
+            AddressVersionMismatchSnafu {
+                address,
+                realm_version
+            }
+        );
+        Ok(())
+    }
 }
 
 impl<C: MonotonicClock> Network<C> {
-    /// A socket of `host` at `local`, an address the host has in `realm`;
+    /// A socket of `host` at `port` of `address`, an address the host has;
     /// port 0 asks for a free port.
     pub fn bind(
         &self,
         host: HostId,
-        realm: RealmId,
-        local: SocketAddr,
+        address: RealmAddress,
+        port: u16,
     ) -> Result<Socket<C>, BindError> {
         let owner = PortOwner::Socket(SocketQueue::default());
-        let (local, id) = self.shared.lock().claim(host, realm, local, owner)?;
+        let (local, id) = self.shared.lock().claim(host, address, port, owner)?;
         Ok(Socket {
             shared: Arc::clone(&self.shared),
             host,
-            realm,
+            realm: address.realm,
             local,
             id,
         })
     }
 
-    /// A forwarder of `host` at `local`, an address the host has in
-    /// `realm`; port 0 asks for a free port.
+    /// A forwarder of `host` at `port` of `address`, an address the host has;
+    /// port 0 asks for a free port.
     pub fn bind_forwarder(
         &self,
         host: HostId,
-        realm: RealmId,
-        local: SocketAddr,
+        address: RealmAddress,
+        port: u16,
     ) -> Result<Forwarder<C>, BindError> {
         let owner = PortOwner::Forwarder(ForwarderState::default());
-        let (local, id) = self.shared.lock().claim(host, realm, local, owner)?;
+        let (local, id) = self.shared.lock().claim(host, address, port, owner)?;
         Ok(Forwarder {
             shared: Arc::clone(&self.shared),
-            realm,
+            realm: address.realm,
             host,
             local,
             id,
@@ -260,18 +311,12 @@ impl<C: MonotonicClock> Socket<C> {
     pub fn send_to(&self, payload: &[u8], destination: SocketAddr) -> Result<(), SendError> {
         use send_error::*;
         let mut state = self.shared.lock();
-        ensure!(
-            state.owns(self.realm, self.local, self.id),
-            AddressRemovedSnafu
-        );
-        let realm_version = state.realms[self.realm.0 as usize];
-        ensure!(
-            IpVersion::of(destination.ip()) == realm_version,
-            DestinationVersionMismatchSnafu {
-                destination,
-                realm_version
-            }
-        );
+        state
+            .check_listening(self.realm, self.local, self.id)
+            .context(AddressRemovedSnafu)?;
+        state
+            .check_version(self.realm, destination)
+            .context(DestinationVersionMismatchSnafu)?;
         state.send(
             self.origin(),
             self.local,
@@ -297,11 +342,9 @@ impl<C: MonotonicClock> Socket<C> {
     pub(crate) fn poll_listening(&self, waker: &Waker) -> Result<(), RecvError> {
         let mut state = self.shared.lock();
         state.watch(waker);
-        if state.owns(self.realm, self.local, self.id) {
-            Ok(())
-        } else {
-            Err(RecvError::AddressRemoved)
-        }
+        state
+            .check_listening(self.realm, self.local, self.id)
+            .context(recv_error::AddressRemovedSnafu)
     }
 
     /// What the gateways on the way to `observer` hold for this socket's
@@ -319,18 +362,12 @@ impl<C: MonotonicClock> Socket<C> {
         if let Some(waker) = waker {
             state.watch(waker);
         }
-        ensure!(
-            state.owns(self.realm, self.local, self.id),
-            AddressRemovedSnafu
-        );
-        let realm_version = state.realms[self.realm.0 as usize];
-        ensure!(
-            IpVersion::of(observer.ip()) == realm_version,
-            ObserverVersionMismatchSnafu {
-                observer,
-                realm_version
-            }
-        );
+        state
+            .check_listening(self.realm, self.local, self.id)
+            .context(AddressRemovedSnafu)?;
+        state
+            .check_version(self.realm, observer)
+            .context(ObserverVersionMismatchSnafu)?;
         let now = state.now;
         Ok(Peek {
             mapped: state.peek(self.origin(), now, self.local, observer),
@@ -356,7 +393,9 @@ impl<C: MonotonicClock> Socket<C> {
             ..
         }) = entry
         else {
-            return Err(RecvError::AddressRemoved);
+            return Err(RecvError::AddressRemoved {
+                source: AddressRemovedError,
+            });
         };
         Ok(match queue.pop() {
             Some(datagram) => Step::Ready(datagram),
@@ -407,18 +446,12 @@ impl<C: MonotonicClock> Socket<C> {
     ) -> Result<SocketAddr, ExternalAddressError> {
         use external_address_error::*;
         let mut state = self.shared.lock();
-        ensure!(
-            state.owns(self.realm, self.local, self.id),
-            AddressRemovedSnafu
-        );
-        let realm_version = state.realms[self.realm.0 as usize];
-        ensure!(
-            IpVersion::of(observer.ip()) == realm_version,
-            ObserverVersionMismatchSnafu {
-                observer,
-                realm_version
-            }
-        );
+        state
+            .check_listening(self.realm, self.local, self.id)
+            .context(AddressRemovedSnafu)?;
+        state
+            .check_version(self.realm, observer)
+            .context(ObserverVersionMismatchSnafu)?;
         let now = state.now;
         let result = state.probe(self.origin(), now, self.local, observer);
         state.wake_watchers();

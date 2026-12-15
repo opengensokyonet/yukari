@@ -26,6 +26,7 @@ sakuya_connection.workspace = true
 sakuya_datagram_routing_v1.workspace = true
 sakuya_endpoint_v1.workspace = true
 sakuya_recovery_v1.workspace = true
+sakuya_stream_v1.workspace = true
 sakuya_test_support.workspace = true
 sakuya_v1_test_client = { workspace = true, features = ["active"] }
 sakuya_v1_test_server = { workspace = true, features = ["active"] }

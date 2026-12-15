@@ -2,7 +2,7 @@
 
 use yukari_memory_network::{DropReason, Outcome};
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn hosts_in_the_public_network_reach_each_other_directly() {

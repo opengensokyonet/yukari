@@ -4,7 +4,7 @@ use yukari_memory_network::{
     DropReason, FilteringBehavior, MappingBehavior, Outcome, PortAllocation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 struct Nested {
     lab: Lab,

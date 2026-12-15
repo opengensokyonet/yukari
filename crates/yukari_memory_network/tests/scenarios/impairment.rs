@@ -1,4 +1,4 @@
-//! Delay, loss, path MTU and breaking connections.
+//! Delay, loss, the largest payload and breaking connections.
 
 use std::time::Duration;
 
@@ -7,7 +7,7 @@ use yukari_memory_network::{
     Attachment, DropReason, Impairment, Outcome, Probability, ProbabilityError, RandomLoss,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 const MILLISECOND: Duration = Duration::from_millis(1);
 
@@ -175,13 +175,13 @@ async fn a_loss_of_every_datagram_stops_at_its_burst_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_datagram_over_the_path_mtu_is_dropped() {
+async fn a_datagram_over_the_max_payload_is_dropped() {
     let Pair { lab, a, b, a_link } = pair();
     lab.net
         .set_impairment(
             a_link,
             Impairment {
-                path_mtu: Some(1200),
+                max_payload: Some(1200),
                 ..Impairment::default()
             },
         )
@@ -190,7 +190,7 @@ async fn a_datagram_over_the_path_mtu_is_dropped() {
     assert_silent(&b);
     assert_eq!(
         last_outcome(&lab.net),
-        Outcome::Dropped(DropReason::PathMtuExceeded)
+        Outcome::Dropped(DropReason::MaxPayloadExceeded)
     );
     a.send_to(&[0; 1200], b.local_addr()).expect("sent");
     assert_eq!(received(&b).payload.len(), 1200);

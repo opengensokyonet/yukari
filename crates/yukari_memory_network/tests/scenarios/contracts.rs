@@ -7,12 +7,20 @@ use yukari_memory_network::{
     UnknownGatewayError,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 fn is<T>(result: Result<T, AddGatewayError>, matches: impl FnOnce(&AddGatewayError) -> bool) {
     match result {
         Ok(_) => panic!("the gateway was made"),
         Err(error) => assert!(matches(&error), "{error:?}"),
+    }
+}
+
+/// The address `ip` in the public realm.
+fn at(lab: &Lab, ip_text: &str) -> RealmAddress {
+    RealmAddress {
+        realm: lab.internet,
+        ip: ip(ip_text),
     }
 }
 
@@ -219,8 +227,7 @@ async fn things_the_network_does_not_have_are_refused() {
         Err(AddHostAddressError::UnknownRealm { .. })
     ));
     assert!(matches!(
-        lab.net
-            .bind(unknown_host(), lab.internet, addr("198.51.100.1:1")),
+        lab.net.bind(unknown_host(), at(&lab, "198.51.100.1"), 1),
         Err(BindError::UnknownHost { .. })
     ));
     let gateway = unknown_gateway();
@@ -241,13 +248,15 @@ async fn a_socket_binds_to_an_address_of_its_host_and_a_free_port() {
     let local = addr("198.51.100.1:1000");
     let first = lab.bind(host, lab.internet, "198.51.100.1:1000");
     assert!(matches!(
-        lab.net.bind(host, lab.internet, local),
+        lab.net.bind(host, at(&lab, "198.51.100.1"), 1000),
         Err(BindError::PortInUse { local: in_use }) if in_use == local
     ));
     assert!(matches!(
-        lab.net.bind(host, lab.internet, addr("198.51.100.2:1000")),
+        lab.net.bind(host, at(&lab, "198.51.100.2"), 1000),
         Err(BindError::AddressNotOfHost { .. })
     ));
     drop(first);
-    lab.net.bind(host, lab.internet, local).expect("free again");
+    lab.net
+        .bind(host, at(&lab, "198.51.100.1"), 1000)
+        .expect("free again");
 }

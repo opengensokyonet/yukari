@@ -5,7 +5,7 @@ use yukari_memory_network::{
     OutboundError, PortAllocation, Translation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn the_query_gives_the_source_a_real_datagram_has() {

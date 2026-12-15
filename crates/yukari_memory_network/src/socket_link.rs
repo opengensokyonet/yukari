@@ -7,7 +7,11 @@
 //! later datagram from that peer is received on that link
 //! ([`SocketLink`]); [`connect`](ConnectingLinkBinding::connect) gives the
 //! link to a peer, made when there is none alive. Both give the same link,
-//! as clones, as long as one is alive. A peer is its address as the socket
+//! as clones, as long as one is alive, except that a link that is waiting
+//! to be accepted when `connect` gives it counts as accepted: `accept` does
+//! not give it after that, and, as for any link, dropping every clone ends
+//! it. A link that nobody accepts or connects to stays, with what it
+//! received, until the binding is dropped. A peer is its address as the socket
 //! receives it, so behind gateways it is the address the gateways give.
 //!
 //! Nothing runs in the background: a link takes the datagrams due on the
@@ -30,7 +34,7 @@ use nitori_clock::MonotonicClock;
 use sakuya_link::{BindingId, LinkId};
 
 pub use self::{
-    binding::{PeerVersionMismatchError, SocketLinkAccept, SocketLinkBinding},
+    binding::{SocketLinkAccept, SocketLinkBinding},
     link::{SocketLink, SocketLinkEnded, SocketLinkRecv, SocketLinkSendError},
 };
 use crate::socket::{RecvError, Socket, Step};

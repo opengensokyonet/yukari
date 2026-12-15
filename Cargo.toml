@@ -24,6 +24,7 @@ sakuya_datagram_routing_v1 = { git = "https://github.com/opengensokyonet/sakuya"
 sakuya_endpoint_v1 = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
 sakuya_link = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
 sakuya_recovery_v1 = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
+sakuya_stream_v1 = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
 sakuya_test_support = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
 sakuya_v1_test_client = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }
 sakuya_v1_test_server = { git = "https://github.com/opengensokyonet/sakuya", rev = "dedb17e6cd040d35710857a733ef7a44c8b3f406" }

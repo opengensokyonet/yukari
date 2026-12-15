@@ -25,8 +25,13 @@ pub enum MappingBehavior {
 /// section 4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortAllocation {
-    /// The inside endpoint's own port when it is free, the next free port
-    /// from 1024 on when it is not.
+    /// The inside endpoint's own port when it is free. When it is not, a
+    /// port from the same range, as RFC 4787 section 4.2.1 requirement 3
+    /// asks: for an inside port from 1024 on, as [`Sequential`] gives; for a
+    /// lower one, the next free port after it from 1 to 1023, wrapping
+    /// round.
+    ///
+    /// [`Sequential`]: Self::Sequential
     Preserving,
     /// The next free port from 1024 on, after the last one given, wrapping
     /// round.
@@ -114,6 +119,9 @@ impl Binding {
 
 const FIRST_ALLOCATED_PORT: u16 = 1024;
 const ALLOCATED_PORTS: u32 = 65_536 - FIRST_ALLOCATED_PORT as u32;
+/// The system ports, a range of their own for a port that keeps its range
+/// when it is taken.
+const SYSTEM_PORTS: core::ops::RangeInclusive<u16> = 1..=1023;
 
 /// What a gateway holds, and where its port allocation stands.
 #[derive(Debug, Clone)]
@@ -187,6 +195,15 @@ impl Table {
             .find(|&port| !self.in_use(port))
     }
 
+    /// The first free system port after `after`, wrapping round; `after` is
+    /// below 1024.
+    fn free_system_port_after(&self, after: u16) -> Option<u16> {
+        let (first, last) = (*SYSTEM_PORTS.start(), *SYSTEM_PORTS.end());
+        (after + 1..=last)
+            .chain(first..=after)
+            .find(|&port| !self.in_use(port))
+    }
+
     /// The next free port after the last one given by sequence.
     fn allocate_sequential(&mut self) -> Option<u16> {
         let port = self.first_free_from(self.next_sequential)?;
@@ -203,6 +220,9 @@ impl Table {
     ) -> Option<u16> {
         match allocation {
             PortAllocation::Preserving if !self.in_use(internal.port()) => Some(internal.port()),
+            PortAllocation::Preserving if internal.port() < FIRST_ALLOCATED_PORT => {
+                self.free_system_port_after(internal.port())
+            }
             PortAllocation::Preserving | PortAllocation::Sequential => self.allocate_sequential(),
             PortAllocation::Random => {
                 let drawn =

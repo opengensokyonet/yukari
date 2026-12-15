@@ -11,18 +11,18 @@ use core::time::Duration;
 
 use yukari_memory_network::DropReason;
 
-use crate::{
-    common::addr,
+use super::{
     scene::{Scene, delivered_to, dropped},
-    support::{DEADLINE, IDLE_TIMEOUT, run},
+    support::{Closed, DEADLINE, IDLE_TIMEOUT, run},
     world::{CLIENT_EXTERNAL, MAPPING_TIMEOUT, SERVER_EXTERNAL},
 };
+use crate::common::addr;
 
 /// How long a request that cannot arrive is given.
 const GIVE_UP: Duration = Duration::from_secs(5);
 
 #[test]
-fn after_the_idle_timeout_a_request_of_the_client_is_lost_at_the_servers_router() {
+fn after_the_mapping_timeout_a_request_of_the_client_is_lost_at_the_servers_router() {
     run(async {
         let scene = Scene::with_routers().await;
         tokio::time::sleep(MAPPING_TIMEOUT).await;
@@ -49,7 +49,7 @@ fn after_the_idle_timeout_a_request_of_the_client_is_lost_at_the_servers_router(
 }
 
 #[test]
-fn after_the_idle_timeout_a_request_of_the_server_is_lost_at_the_clients_router() {
+fn after_the_mapping_timeout_a_request_of_the_server_is_lost_at_the_clients_router() {
     run(async {
         let scene = Scene::with_routers().await;
         tokio::time::sleep(MAPPING_TIMEOUT).await;
@@ -83,8 +83,8 @@ fn a_connection_that_stays_without_a_path_ends_by_its_idle_timeout() {
         let deadline = IDLE_TIMEOUT * 2;
         let client = scene.connection.client.closed_within(deadline).await;
         let server = scene.connection.server.closed_within(deadline).await;
-        assert_eq!(client.as_deref(), Some("IdleTimeout"));
-        assert_eq!(server.as_deref(), Some("IdleTimeout"));
+        assert_eq!(client, Some(Closed::IdleTimeout));
+        assert_eq!(server, Some(Closed::IdleTimeout));
         let answer = request.await.expect("the application answers");
         assert!(answer.is_err(), "{answer:?}");
     });

@@ -2,7 +2,7 @@
 
 use yukari_memory_network::{FilteringBehavior, MappingBehavior, Outcome, PortAllocation};
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn hosts_in_one_realm_reach_each_other_directly_without_a_mapping() {

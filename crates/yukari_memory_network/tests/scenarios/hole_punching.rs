@@ -10,7 +10,7 @@ use yukari_memory_network::{
     Outcome, PortAllocation, RealmId,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 const MILLISECOND: Duration = Duration::from_millis(1);
 

@@ -6,7 +6,7 @@ use yukari_memory_network::{
     Attachment, DropReason, FilteringBehavior, Impairment, MappingBehavior, Outcome, PortAllocation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn a_client_behind_a_nat_and_a_server_talk_over_links() {
@@ -144,7 +144,7 @@ async fn a_datagram_is_received_once_the_delay_of_the_connections_has_passed() {
             Impairment {
                 delay: Duration::from_millis(30),
                 loss: None,
-                path_mtu: None,
+                max_payload: None,
             },
         )
         .expect("a connection");

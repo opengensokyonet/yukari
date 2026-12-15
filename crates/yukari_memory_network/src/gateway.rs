@@ -25,12 +25,17 @@ pub use self::{
     mapping::{MappingBehavior, PortAllocation},
 };
 use crate::{
-    impairment::Link,
+    impairment::ConnectionState,
     random::{Place, SplitMix64},
     realm::{IpVersion, RealmId},
 };
 
 /// A gateway of a network.
+///
+/// It is the index of the gateway in the network that made it, and nothing
+/// binds it to that network: an id of one network given to another points at
+/// whatever has that index there, and what a call does with it is not
+/// defined. The network does not check which network made an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GatewayId(pub(crate) u32);
 
@@ -168,7 +173,7 @@ pub(crate) struct GatewayState {
     pub(crate) external_ip: IpAddr,
     behavior: GatewayBehavior,
     table: Table,
-    pub(crate) uplink: Link,
+    pub(crate) uplink: ConnectionState,
 }
 
 impl GatewayState {
@@ -187,7 +192,12 @@ impl GatewayState {
             external_ip,
             behavior,
             table: Table::new(SplitMix64::for_place(seed, Place::GatewayPorts, index, 0)),
-            uplink: Link::new(SplitMix64::for_place(seed, Place::GatewayUplink, index, 0)),
+            uplink: ConnectionState::new(SplitMix64::for_place(
+                seed,
+                Place::GatewayUplink,
+                index,
+                0,
+            )),
         }
     }
 

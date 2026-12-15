@@ -5,7 +5,7 @@ use yukari_memory_network::{
     DropReason, FilteringBehavior, MappingBehavior, Outcome, PortAllocation,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 /// Which of three outside senders get a datagram to a client that has sent
 /// to the first only: the first itself, another port of its address, and

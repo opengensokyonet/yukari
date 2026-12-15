@@ -1,17 +1,23 @@
 //! What a socket's external address is toward an observer, and when it
 //! changes.
 
-use std::time::Duration;
+use std::{
+    future::Future,
+    pin::pin,
+    task::{Context, Waker},
+    time::Duration,
+};
 
 use nitori_clock_tokio::TokioClock;
 use tokio::time::Instant;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    ExternalAddressWatchError, FilteringBehavior, GatewayBehavior, IpVersion, MappingBehavior,
-    PortAllocation, RealmAddress, SocketExternalAddressSource,
+    AddressRemovedError, AddressVersionMismatchError, ExternalAddressWatchError, FilteringBehavior,
+    GatewayBehavior, IpVersion, MappingBehavior, PortAllocation, RealmAddress,
+    SocketExternalAddressSource,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 type Change = ExternalAddressChange<TestLink>;
 
@@ -233,16 +239,22 @@ async fn a_new_mapping_with_the_same_port_is_not_a_change() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dropping_the_future_before_it_is_ready_loses_no_change() {
+async fn dropping_a_pending_future_after_the_change_loses_no_change() {
     let setup = setup(home_router());
     let mut source = setup
         .client
         .external_address_source(*setup.server.local())
         .expect("a source");
-    assert!(now_or_never(source.next_change()).is_none());
-    client_sends(&setup).await;
-    // polled and dropped without being ready first
-    drop(source.next_change());
+    {
+        let mut pending = pin!(source.next_change());
+        let polled = pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending(), "nothing is held yet");
+        // the change comes while the future waits, and the future is
+        // dropped without being polled again
+        client_sends(&setup).await;
+    }
     assert_eq!(
         next(&mut source).await,
         observed("192.168.1.10:40000", "203.0.113.7:40000")
@@ -407,8 +419,10 @@ async fn an_observer_of_another_ip_version_is_refused() {
     assert_eq!(
         refused,
         ExternalAddressWatchError::ObserverVersionMismatch {
-            observer,
-            realm_version: IpVersion::V4
+            source: AddressVersionMismatchError {
+                address: observer,
+                realm_version: IpVersion::V4
+            }
         }
     );
 }
@@ -439,11 +453,15 @@ async fn a_source_of_a_socket_whose_address_was_removed_fails() {
         .expect("removed");
     assert_eq!(
         source.next_change().await,
-        Err(ExternalAddressWatchError::AddressRemoved)
+        Err(ExternalAddressWatchError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
     assert_eq!(
         client.external_address_source(*neighbor.local()).err(),
-        Some(ExternalAddressWatchError::AddressRemoved)
+        Some(ExternalAddressWatchError::AddressRemoved {
+            source: AddressRemovedError
+        })
     );
 }
 

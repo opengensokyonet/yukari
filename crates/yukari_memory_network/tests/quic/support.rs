@@ -62,7 +62,10 @@ use nitori_sync::MutexSynchronization;
 use sakuya_connection::{
     prelude::*,
     shared::SharedConnectionDriver,
-    v1::{self, application_handles::connection::ConnectionHandle, retry::ContinueOnRetry},
+    v1::{
+        self, application_handles::connection::ConnectionHandle, close::LocalCloseCause,
+        retry::ContinueOnRetry,
+    },
 };
 use sakuya_datagram_routing_v1::route::recognizer::{ConnectionIdGenerator, ConnectionIdLengths};
 use sakuya_endpoint_v1::{
@@ -83,6 +86,7 @@ use sakuya_endpoint_v1::{
     role::{AcceptingServer, ClientConnectionChoices, ConnectingClient, NoClient, NoServer},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
+use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 use sakuya_test_support::{
     pki,
     verify::{TestRootsVerifier, test_roots_verifier},
@@ -458,6 +462,45 @@ enum Command {
     Close(u32),
 }
 
+/// How a connection ended on one side, as far as the tests tell the endings
+/// apart: the variants that `sakuya`'s reason for closing has, by what each
+/// is, not by how it prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    /// The side's idle timer ran out.
+    IdleTimeout,
+    /// The other side closed the connection, its application with this
+    /// error code.
+    PeerApplication(u64),
+    /// This side's application closed the connection with this error code.
+    LocalApplication(u64),
+    /// Any other ending, as the library prints it: for the message of a
+    /// failed assertion, not for comparing.
+    Other(String),
+}
+
+/// What a connection's reason for closing is, in the terms of [`Closed`].
+fn closed_as<E, H, R>(reason: &CloseReason<LocalCloseCause<E, H, AppClose, R>>) -> Closed
+where
+    E: fmt::Debug,
+    H: fmt::Debug,
+    R: fmt::Debug,
+{
+    match reason {
+        CloseReason::IdleTimeout => Closed::IdleTimeout,
+        CloseReason::Peer(ImmediateClose::Application(close)) => {
+            Closed::PeerApplication(close.code.get().get())
+        }
+        CloseReason::Local(cause) => match &**cause {
+            LocalCloseCause::Application(AppClose(code)) => {
+                Closed::LocalApplication(u64::from(*code))
+            }
+            other => Closed::Other(format!("{other:?}")),
+        },
+        other => Closed::Other(format!("{other:?}")),
+    }
+}
+
 /// One side of a connection, as the tests use it: an application that
 /// answers every stream the other side opens with the request prefixed by
 /// [`ANSWER_PREFIX`], and asks on streams of its own when told.
@@ -467,7 +510,7 @@ enum Command {
 /// dropped.
 pub struct Side {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
-    closed: tokio::sync::watch::Receiver<Option<String>>,
+    closed: tokio::sync::watch::Receiver<Option<Closed>>,
 }
 
 /// What an application puts before the request it answers.
@@ -518,13 +561,13 @@ impl Side {
     }
 
     /// How the connection ended on this side, once it has.
-    pub fn closed(&self) -> Option<String> {
+    pub fn closed(&self) -> Option<Closed> {
         self.closed.borrow().clone()
     }
 
     /// How the connection ends on this side, waiting up to `deadline` of the
     /// paused clock.
-    pub async fn closed_within(&self, deadline: Duration) -> Option<String> {
+    pub async fn closed_within(&self, deadline: Duration) -> Option<Closed> {
         let mut closed = self.closed.clone();
         tokio::time::timeout(deadline, closed.wait_for(Option::is_some))
             .await
@@ -569,12 +612,12 @@ macro_rules! spawn_side {
         let handle = Rc::new($handle);
         let layer = Rc::new($layer);
         let (commands, mut inbox) = tokio::sync::mpsc::unbounded_channel::<Command>();
-        let (closed_sender, closed) = tokio::sync::watch::channel(None::<String>);
+        let (closed_sender, closed) = tokio::sync::watch::channel(None::<Closed>);
         {
             let handle = Rc::clone(&handle);
             tokio::task::spawn_local(async move {
                 let reason = handle.closed().await;
-                closed_sender.send_replace(Some(format!("{reason:?}")));
+                closed_sender.send_replace(Some(closed_as(&reason)));
             });
         }
         {

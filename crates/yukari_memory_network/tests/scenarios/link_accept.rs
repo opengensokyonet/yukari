@@ -2,7 +2,7 @@
 
 use yukari_memory_network::SOCKET_LINK_ACCEPT_BACKLOG;
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 #[tokio::test(start_paused = true)]
 async fn a_datagram_from_a_new_peer_makes_a_link_that_receives_it_once() {

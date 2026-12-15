@@ -26,6 +26,11 @@ impl IpVersion {
 /// A realm of a network: one IP version, and addresses that reach one
 /// another directly. A realm that no gateway has as its inside is a root,
 /// as the public network is.
+///
+/// It is the index of the realm in the network that made it, and nothing
+/// binds it to that network: an id of one network given to another points at
+/// whatever has that index there, and what a call does with it is not
+/// defined. The network does not check which network made an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RealmId(pub(crate) u32);
 

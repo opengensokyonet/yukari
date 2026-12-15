@@ -7,7 +7,7 @@ use core::time::Duration;
 use nitori_clock_tokio::TokioClock;
 use yukari_memory_network::{Forwarder, GatewayBehavior, GatewayId};
 
-use crate::common::{Lab, TestSocket, addr, home_router};
+use crate::common::{Lab, TestSocket, home_router};
 
 /// How long the routers hold a mapping or a filter after an outbound
 /// datagram: shorter than the idle timeout of the connections, so that a
@@ -50,10 +50,7 @@ pub fn router() -> GatewayBehavior {
 pub fn world(seed: u64, server_router: GatewayBehavior) -> (World, TestSocket, TestSocket) {
     let lab = Lab::new(seed);
     let host = lab.host(lab.internet, "192.0.2.1");
-    let forwarder = lab
-        .net
-        .bind_forwarder(host, lab.internet, addr(FORWARDER))
-        .expect("a forwarder");
+    let forwarder = lab.bind_forwarder(host, lab.internet, FORWARDER);
     let (server_gateway, server_side) = lab.nat_behind(lab.internet, "203.0.113.7", server_router);
     let (client_gateway, client_side) = lab.nat_behind(lab.internet, "203.0.113.8", router());
     let server = lab.socket(server_side, "192.168.1.10:40000");

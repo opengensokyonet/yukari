@@ -19,6 +19,13 @@ fn addr(text: &str) -> SocketAddr {
     text.parse().expect("a socket address")
 }
 
+fn address(realm: crate::RealmId, ip: &str) -> RealmAddress {
+    RealmAddress {
+        realm,
+        ip: ip.parse().expect("an address"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_nat_with_no_external_port_left_drops_the_datagram_for_it() {
     let net = Network::new(TokioClock, 1);
@@ -61,10 +68,10 @@ async fn a_nat_with_no_external_port_left_drops_the_datagram_for_it() {
     )
     .expect("an address");
     let server = net
-        .bind(server_host, internet, addr("198.51.100.1:1000"))
+        .bind(server_host, address(internet, "198.51.100.1"), 1000)
         .expect("a socket");
     let client = net
-        .bind(client_host, home, addr("192.168.1.10:40000"))
+        .bind(client_host, address(home, "192.168.1.10"), 40000)
         .expect("a socket");
     {
         let mut state = net.shared.lock();
@@ -103,10 +110,10 @@ async fn forwarders_that_send_to_each_other_stop_at_the_limit() {
     let first_at = addr("192.0.2.1:443");
     let second_at = addr("192.0.2.2:443");
     let _first = net
-        .bind_forwarder(first_host, internet, first_at)
+        .bind_forwarder(first_host, address(internet, "192.0.2.1"), 443)
         .expect("a forwarder");
     let _second = net
-        .bind_forwarder(second_host, internet, second_at)
+        .bind_forwarder(second_host, address(internet, "192.0.2.2"), 443)
         .expect("a forwarder");
     {
         // each has the other as its entity and as its client, which the

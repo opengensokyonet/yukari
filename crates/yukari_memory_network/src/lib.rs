@@ -68,10 +68,12 @@ pub use self::{
     },
     network::{AddGatewayError, Network, SetGatewayBehaviorError},
     realm::{IpVersion, RealmAddress, RealmId, UnknownRealmError},
-    socket::{BindError, Datagram, ExternalAddressError, RecvError, SendError, Socket},
+    socket::{
+        AddressRemovedError, AddressVersionMismatchError, BindError, Datagram,
+        ExternalAddressError, RecvError, SendError, Socket,
+    },
     socket_link::{
-        PeerVersionMismatchError, SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE,
-        SocketLink, SocketLinkAccept, SocketLinkBinding, SocketLinkEnded, SocketLinkRecv,
-        SocketLinkSendError,
+        SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLink, SocketLinkAccept,
+        SocketLinkBinding, SocketLinkEnded, SocketLinkRecv, SocketLinkSendError,
     },
 };

@@ -5,11 +5,11 @@ use core::{net::SocketAddr, time::Duration};
 
 use yukari_memory_network::{DropReason, FORWARDER_REGISTRATION_PAYLOAD, Fate, Outcome};
 
-use crate::{
-    common::TestLinkBinding,
+use super::{
     support::{Connection, Endpoints},
     world::{World, router, world},
 };
+use crate::common::TestLinkBinding;
 
 /// How long the scene lets the connection rest after its first exchange, so
 /// that the acknowledgements owed have gone out, well within the routers'

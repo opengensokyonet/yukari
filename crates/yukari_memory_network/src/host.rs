@@ -5,13 +5,18 @@ use std::collections::HashMap;
 use snafu::Snafu;
 
 use crate::{
-    impairment::Link,
+    impairment::ConnectionState,
     realm::{IpVersion, RealmAddress, UnknownRealmError},
 };
 
 /// A host of a network: the owner of addresses, in one realm or in several
 /// (a host with an IPv4 address behind a NAT and an IPv6 address behind a
 /// firewall is in two).
+///
+/// It is the index of the host in the network that made it, and nothing
+/// binds it to that network: an id of one network given to another points at
+/// whatever has that index there, and what a call does with it is not
+/// defined. The network does not check which network made an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(pub(crate) u32);
 
@@ -28,7 +33,7 @@ pub(crate) struct HostState {
     pub(crate) addresses: Vec<RealmAddress>,
     /// The connection of the host to each realm it has an address in; it
     /// stays when the last address there goes.
-    pub(crate) links: HashMap<crate::realm::RealmId, Link>,
+    pub(crate) connections: HashMap<crate::realm::RealmId, ConnectionState>,
 }
 
 /// Failures of [`Network::add_host_address`](crate::Network::add_host_address).

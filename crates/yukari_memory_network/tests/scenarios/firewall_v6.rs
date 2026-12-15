@@ -5,7 +5,7 @@ use yukari_memory_network::{
     RealmId,
 };
 
-use crate::common::*;
+use crate::{common::*, scenarios::steps::*};
 
 struct Dual {
     lab: Lab,

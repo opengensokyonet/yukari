@@ -20,7 +20,7 @@ use snafu::Snafu;
 
 use super::{BindingShared, LinkShared, SOCKET_LINK_MAX_DATAGRAM_SIZE, lock};
 use crate::{
-    socket::{RecvError, SendError},
+    socket::{AddressRemovedError, RecvError, SendError},
     wait::DueSleep,
 };
 
@@ -31,8 +31,9 @@ use crate::{
 ///
 /// It ends only when the host's address of the socket is removed: from then
 /// on [`recv`](Link::recv) and [`send`](Link::send) fail and
-/// [`ended`](Link::ended) is ready, with [`RecvError::AddressRemoved`].
-/// Datagrams that were due before are received first. It reports a limit of
+/// [`ended`](Link::ended) is ready, with [`RecvError::AddressRemoved`], on
+/// every clone. The datagrams that the link held and nobody had received
+/// are gone with the address, as the socket's own queue is. It reports a limit of
 /// [`SOCKET_LINK_MAX_DATAGRAM_SIZE`] bytes that does not change, marks and
 /// reads no ECN, and reports instants of the network's clock.
 pub struct SocketLink<C: MonotonicClock + 'static> {
@@ -66,8 +67,11 @@ impl<C: MonotonicClock + 'static> core::fmt::Debug for SocketLink<C> {
 #[snafu(visibility(pub(crate)))]
 pub enum SocketLinkSendError {
     /// The host's address of the socket was removed.
-    #[snafu(display("the address of the socket was removed"))]
-    AddressRemoved,
+    #[snafu(display("cannot send on a link whose socket's address was removed"))]
+    AddressRemoved {
+        /// Why.
+        source: AddressRemovedError,
+    },
     /// The datagram is larger than the link's limit.
     #[snafu(display("a datagram of {size} bytes is over the limit of {limit}"))]
     TooLarge {
@@ -138,7 +142,9 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
                     .socket
                     .send_to(datagram.payload, peer)
                     .map_err(|error| match error {
-                        SendError::AddressRemoved => SocketLinkSendError::AddressRemoved,
+                        SendError::AddressRemoved { source } => {
+                            SocketLinkSendError::AddressRemoved { source }
+                        }
                         // the peer of a link is of its socket's IP version
                         SendError::DestinationVersionMismatch { .. } => {
                             unreachable!("a link's peer is of its socket's IP version")
@@ -192,7 +198,14 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
         let this = self.get_mut();
         let binding = &this.link.binding;
         loop {
-            let pumped = binding.pump(Some(cx.waker()));
+            let due = match binding.pump(Some(cx.waker())) {
+                Ok(due) => due,
+                Err(error) => {
+                    // the link has ended: what it still held is gone
+                    lock(&this.link.shared.queue).clear();
+                    return Poll::Ready(Err(error));
+                }
+            };
             let payload = lock(&this.link.shared.queue).pop_front();
             if let Some(payload) = payload {
                 let at = binding.socket.network().clock.now();
@@ -201,7 +214,6 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
                     ArrivalFacts::new(this.link.clone(), at, None),
                 )));
             }
-            let due = pumped?;
             if this
                 .sleep
                 .poll_until(binding.socket.network(), due, cx)
