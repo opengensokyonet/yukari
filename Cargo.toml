@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/yukari_address", "crates/yukari_memory_network", "crates/yukari_wire"]
+members = [
+    "crates/yukari_address",
+    "crates/yukari_connection",
+    "crates/yukari_memory_network",
+    "crates/yukari_wire",
+]
 resolver = "3"
 
 [workspace.package]
@@ -21,6 +26,7 @@ nitori_hetero = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfa
 nitori_io = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 nitori_sync = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 sakuya_connection = { git = "https://github.com/opengensokyonet/sakuya", rev = "13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e" }
+sakuya_connection_multipath = { git = "https://github.com/opengensokyonet/sakuya", rev = "13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e" }
 sakuya_datagram_routing_v1 = { git = "https://github.com/opengensokyonet/sakuya", rev = "13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e" }
 sakuya_endpoint_v1 = { git = "https://github.com/opengensokyonet/sakuya", rev = "13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e" }
 sakuya_link = { git = "https://github.com/opengensokyonet/sakuya", rev = "13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e" }

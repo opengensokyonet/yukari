@@ -1,0 +1,17 @@
+[package]
+name = "yukari_connection"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Yukari NAT traversal protocol and client orchestration core"
+
+[dependencies]
+nitori_clock.workspace = true
+sakuya_connection_multipath.workspace = true
+sakuya_var_int.workspace = true
+sakuya_wire_multipath.workspace = true
+sakuya_wire_v1.workspace = true
+snafu.workspace = true
+yukari_address.workspace = true
+yukari_wire.workspace = true

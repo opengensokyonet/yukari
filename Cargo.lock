@@ -528,6 +528,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "sakuya_connection_multipath"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e#13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e"
+dependencies = [
+ "bytes",
+ "kasen_handshake",
+ "nitori_bytes",
+ "nitori_crypto",
+ "nitori_driver",
+ "nitori_driver_timer",
+ "nitori_io",
+ "sakuya_connection",
+ "sakuya_link",
+ "sakuya_packet_protection_multipath",
+ "sakuya_packet_protection_v1",
+ "sakuya_recovery_v1",
+ "sakuya_stream_v1",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_multipath",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
 name = "sakuya_connection_version_negotiation"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/sakuya?rev=13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e#13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e"
@@ -609,6 +634,18 @@ dependencies = [
  "nitori_bytes",
  "nitori_hetero",
  "nitori_id",
+]
+
+[[package]]
+name = "sakuya_packet_protection_multipath"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e#13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e"
+dependencies = [
+ "kasen_handshake",
+ "nitori_crypto",
+ "sakuya_packet_protection_v1",
+ "sakuya_wire_multipath",
+ "sakuya_wire_v1",
 ]
 
 [[package]]
@@ -1146,6 +1183,20 @@ name = "yukari_address"
 version = "0.0.0"
 dependencies = [
  "sakuya_link",
+]
+
+[[package]]
+name = "yukari_connection"
+version = "0.0.0"
+dependencies = [
+ "nitori_clock",
+ "sakuya_connection_multipath",
+ "sakuya_var_int",
+ "sakuya_wire_multipath",
+ "sakuya_wire_v1",
+ "snafu",
+ "yukari_address",
+ "yukari_wire",
 ]
 
 [[package]]

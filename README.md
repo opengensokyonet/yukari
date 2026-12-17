@@ -4,7 +4,7 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository currently contains two packages: the source of the external addresses of a link's local end, and a network in memory with NAT and firewall gateways, for tests only. The current APIs are experimental and are not stable production APIs.
+This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_connection`) and an in-memory NAT and firewall network simulator (`yukari_memory_network`, for tests only). The current APIs are experimental and are not stable production APIs.
 
 ## Layout
 
@@ -12,7 +12,9 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 
 | Package | What it is | `no_std` |
 | --- | --- | --- |
-| [`crates/yukari_address`](crates/yukari_address/src/lib.rs) | The `ExternalAddressSource` trait, which reports the address an observation point sees a link's local end from, and the changes it reports. | no |
+| [`crates/yukari_wire`](crates/yukari_wire/src/lib.rs) | Wire formats (`v = 0`) for the Yukari NAT traversal extension: frames, `max_candidate_addresses` transport parameter, transport error codes, and `Part`. | no |
+| [`crates/yukari_address`](crates/yukari_address/src/lib.rs) | `ExternalAddressSource`, three-layer read traits (local network changes, per-local external lookup, entity published candidates), shared address table, and source driver. | no |
+| [`crates/yukari_connection`](crates/yukari_connection/src/lib.rs) | Protocol mechanism cores (negotiation, probe quota token bucket, candidate/publish tables, pairing and `REQUEST_PAIRING` state machines, `CeilingPathLimitPolicy`) and pure client orchestration state machine. | no |
 | [`crates/yukari_memory_network`](crates/yukari_memory_network/src/lib.rs) | A network in memory with NAT and firewall gateways, hosts, a forwarder and impairments, driven by a monotonic clock and a seed, for tests only. | no |
 
 ## Development

@@ -1,0 +1,80 @@
+use core::future::{Future, Ready, ready};
+use core::ops::{Add, Sub};
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use core::time::Duration;
+
+use nitori_clock::MonotonicClock;
+
+/// Deterministic millisecond-resolution monotonic instant for unit tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TestInstant(pub(crate) u64);
+
+impl TestInstant {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn from_millis(ms: u64) -> Self {
+        Self(ms)
+    }
+
+    pub(crate) const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(1000))
+    }
+}
+
+impl Add<Duration> for TestInstant {
+    type Output = Self;
+
+    fn add(self, rhs: Duration) -> Self::Output {
+        let ms = u64::try_from(rhs.as_millis()).unwrap_or(u64::MAX);
+        Self(self.0.saturating_add(ms))
+    }
+}
+
+impl Sub for TestInstant {
+    type Output = Duration;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        Duration::from_millis(self.0.saturating_sub(rhs.0))
+    }
+}
+
+/// Verifies at compile time that `TestInstant` satisfies `MonotonicClock::Instant`.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct TestClock {
+    now: TestInstant,
+}
+
+#[allow(dead_code)]
+pub(crate) struct ReadySleep(Ready<()>);
+
+impl Future for ReadySleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl MonotonicClock for TestClock {
+    type Instant = TestInstant;
+    type Sleep = ReadySleep;
+
+    fn now(&self) -> Self::Instant {
+        self.now
+    }
+
+    fn checked_add(&self, at: Self::Instant, by: Duration) -> Option<Self::Instant> {
+        let ms = u64::try_from(by.as_millis()).ok()?;
+        at.0.checked_add(ms).map(TestInstant)
+    }
+
+    fn sleep_until(&self, _at: Self::Instant) -> Self::Sleep {
+        ReadySleep(ready(()))
+    }
+
+    fn timer_granularity(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+}
