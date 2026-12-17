@@ -1,9 +1,10 @@
 //! Per-connection probe quota token bucket and client reachability reserves.
 
 use core::fmt::Debug;
-use core::ops::{Add, Sub};
+use core::ops::Sub;
 use core::time::Duration;
 
+use nitori_clock::MonotonicClock;
 use snafu::Snafu;
 use yukari_wire::reachability::Reachability;
 
@@ -154,6 +155,16 @@ pub enum ProbeQuotaConfigError {
         /// Configured bucket capacity.
         capacity: u64,
     },
+    /// `punch` reserve plus `prepaid_per_probe` overflowed `u64`.
+    #[snafu(display(
+        "punch reserve ({punch_reserve}) plus prepaid_per_probe ({prepaid_per_probe}) overflows u64"
+    ))]
+    QuotaSumOverflow {
+        /// Configured punch reserve.
+        punch_reserve: u64,
+        /// Configured prepaid byte charge.
+        prepaid_per_probe: u64,
+    },
 }
 
 /// Validated configuration for [`ProbeTokenBucket`].
@@ -204,6 +215,12 @@ impl ProbeQuotaConfig {
             return Err(ProbeQuotaConfigError::ReserveExceedsCapacity {
                 punch_reserve: reserve.punch(),
                 capacity,
+            });
+        }
+        if reserve.punch().checked_add(prepaid_per_probe).is_none() {
+            return Err(ProbeQuotaConfigError::QuotaSumOverflow {
+                punch_reserve: reserve.punch(),
+                prepaid_per_probe,
             });
         }
         Ok(Self {
@@ -313,7 +330,7 @@ pub struct ProbeTokenBucket<I> {
 
 impl<I> ProbeTokenBucket<I>
 where
-    I: Ord + Copy + Add<Duration, Output = I> + Sub<Output = Duration>,
+    I: Ord + Copy + Sub<Output = Duration>,
 {
     /// Creates a new full token bucket anchored at `now`.
     pub const fn new(config: ProbeQuotaConfig, now: I) -> Self {
@@ -327,7 +344,10 @@ where
 
     /// Advances discrete time-based refills up to `now`, preserving any
     /// sub-interval remainder in `last_refill`.
-    pub fn refill(&mut self, now: I) {
+    pub fn refill<C>(&mut self, clock: &C, now: I)
+    where
+        C: MonotonicClock<Instant = I>,
+    {
         if now <= self.last_refill {
             return;
         }
@@ -361,17 +381,17 @@ where
         let secs = u64::try_from(consumed_nanos / 1_000_000_000).unwrap_or(u64::MAX);
         let subsec_nanos = (consumed_nanos % 1_000_000_000) as u32;
         let consumed = Duration::new(secs, subsec_nanos);
-        self.last_refill = self.last_refill + consumed;
+        self.last_refill = clock.checked_add(self.last_refill, consumed).unwrap_or(now);
     }
 
-    /// Refills the bucket to full capacity and resets the refill baseline to
-    /// `now`.
+    /// Refills the bucket to full capacity and advances the refill baseline to
+    /// `self.last_refill.max(now)`.
     ///
     /// Callers must invoke this only for verified local network change events,
     /// never in response to incoming peer frames.
     pub fn refill_on_local_network_change(&mut self, now: I) {
         self.tokens = self.config.capacity();
-        self.last_refill = now;
+        self.last_refill = self.last_refill.max(now);
     }
 
     /// Attempts to debit one client-side probe for `reachability` at `now`,
@@ -381,15 +401,20 @@ where
     ///
     /// Returns [`QuotaExhaustedError`] if `tokens < prepaid_per_probe` or
     /// `tokens - prepaid_per_probe < reserve`.
-    pub fn try_charge_client(
+    pub fn try_charge_client<C>(
         &mut self,
+        clock: &C,
         now: I,
         reachability: Reachability,
-    ) -> Result<ProbePrepayment, QuotaExhaustedError> {
-        self.refill(now);
+    ) -> Result<ProbePrepayment, QuotaExhaustedError>
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.refill(clock, now);
         let prepaid = self.config.prepaid_per_probe();
         let reserve = self.config.reserve().for_reachability(reachability);
-        let required = prepaid.saturating_add(reserve);
+        // invariant: `ProbeQuotaConfig::new` guarantees `reserve.punch() + prepaid_per_probe` fits in `u64`.
+        let required = prepaid + reserve;
         let Some(after_charge) = self.tokens.checked_sub(prepaid) else {
             return Err(QuotaExhaustedError {
                 available: self.tokens,
@@ -412,8 +437,15 @@ where
     /// # Errors
     ///
     /// Returns [`QuotaExhaustedError`] if `tokens < prepaid_per_probe`.
-    pub fn try_charge_entity(&mut self, now: I) -> Result<ProbePrepayment, QuotaExhaustedError> {
-        self.refill(now);
+    pub fn try_charge_entity<C>(
+        &mut self,
+        clock: &C,
+        now: I,
+    ) -> Result<ProbePrepayment, QuotaExhaustedError>
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.refill(clock, now);
         let prepaid = self.config.prepaid_per_probe();
         let Some(after_charge) = self.tokens.checked_sub(prepaid) else {
             return Err(QuotaExhaustedError {
@@ -426,15 +458,21 @@ where
     }
 
     /// Refills up to `now` and returns the current available bytes.
-    pub fn available_bytes(&mut self, now: I) -> u64 {
-        self.refill(now);
+    pub fn available_bytes<C>(&mut self, clock: &C, now: I) -> u64
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.refill(clock, now);
         self.tokens
     }
 
     /// Refills up to `now` and returns whether a client probe for
     /// `reachability` would succeed.
-    pub fn can_charge_client(&mut self, now: I, reachability: Reachability) -> bool {
-        self.refill(now);
+    pub fn can_charge_client<C>(&mut self, clock: &C, now: I, reachability: Reachability) -> bool
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.refill(clock, now);
         let prepaid = self.config.prepaid_per_probe();
         let reserve = self.config.reserve().for_reachability(reachability);
         self.tokens
@@ -444,18 +482,25 @@ where
 
     /// Refills up to `now` and returns whether an entity active probe would
     /// succeed.
-    pub fn can_charge_entity(&mut self, now: I) -> bool {
-        self.refill(now);
+    pub fn can_charge_entity<C>(&mut self, clock: &C, now: I) -> bool
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.refill(clock, now);
         self.tokens >= self.config.prepaid_per_probe()
     }
 
     /// Returns the instant at which the next discrete refill will add bytes,
-    /// or `None` if the bucket is already at full capacity.
-    pub fn next_refill_at(&self) -> Option<I> {
+    /// or `None` if the bucket is already at full capacity or the sum overflows
+    /// `clock`.
+    pub fn next_refill_at<C>(&self, clock: &C) -> Option<I>
+    where
+        C: MonotonicClock<Instant = I>,
+    {
         if self.tokens >= self.config.capacity() {
             None
         } else {
-            Some(self.last_refill + self.config.refill_interval())
+            clock.checked_add(self.last_refill, self.config.refill_interval())
         }
     }
 
@@ -473,7 +518,7 @@ mod tests {
         MAX_UNVALIDATED_PREPAID_EXCLUSIVE, ProbeQuotaConfig, ProbeQuotaConfigError,
         ProbeTokenBucket, QuotaExhaustedError, ReachabilityReserve, ReachabilityReserveError,
     };
-    use crate::test_support::TestInstant;
+    use crate::test_support::{TestClock, TestInstant};
     use yukari_wire::reachability::Reachability;
 
     #[test]
@@ -554,39 +599,49 @@ mod tests {
                 capacity: 1024
             })
         );
+
+        let max_reserve = ReachabilityReserve::new(u64::MAX, 1024, 0).unwrap();
+        assert_eq!(
+            ProbeQuotaConfig::new(u64::MAX, 512, Duration::from_secs(5), 512, max_reserve),
+            Err(ProbeQuotaConfigError::QuotaSumOverflow {
+                punch_reserve: u64::MAX,
+                prepaid_per_probe: 512,
+            })
+        );
     }
 
     #[test]
     fn client_three_tier_reserves_protect_open_and_relay() {
+        let clock = TestClock::default();
         let mut bucket = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
         // Punch floor = 2048, prepaid = 512 -> 12 charges drop 8192 -> 2048.
         for _ in 0..12 {
-            assert!(bucket.can_charge_client(TestInstant::ZERO, Reachability::Punch));
+            assert!(bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Punch));
             let prepaid = bucket
-                .try_charge_client(TestInstant::ZERO, Reachability::Punch)
+                .try_charge_client(&clock, TestInstant::ZERO, Reachability::Punch)
                 .unwrap();
             assert_eq!(prepaid.bytes(), 512);
         }
-        assert_eq!(bucket.available_bytes(TestInstant::ZERO), 2048);
-        assert!(!bucket.can_charge_client(TestInstant::ZERO, Reachability::Punch));
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 2048);
+        assert!(!bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Punch));
         let err = bucket
-            .try_charge_client(TestInstant::ZERO, Reachability::Punch)
+            .try_charge_client(&clock, TestInstant::ZERO, Reachability::Punch)
             .unwrap_err();
         assert_eq!(err.available(), 2048);
         assert_eq!(err.required(), 2560);
 
         // Open floor = 1024 -> 2 more charges drop 2048 -> 1024.
         for _ in 0..2 {
-            assert!(bucket.can_charge_client(TestInstant::ZERO, Reachability::Open));
+            assert!(bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Open));
             bucket
-                .try_charge_client(TestInstant::ZERO, Reachability::Open)
+                .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
                 .unwrap();
         }
-        assert_eq!(bucket.available_bytes(TestInstant::ZERO), 1024);
-        assert!(!bucket.can_charge_client(TestInstant::ZERO, Reachability::Open));
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 1024);
+        assert!(!bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Open));
         assert_eq!(
             bucket
-                .try_charge_client(TestInstant::ZERO, Reachability::Open)
+                .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
                 .unwrap_err(),
             QuotaExhaustedError {
                 available: 1024,
@@ -596,16 +651,16 @@ mod tests {
 
         // Relay floor = 0 -> 2 more charges drop 1024 -> 0.
         for _ in 0..2 {
-            assert!(bucket.can_charge_client(TestInstant::ZERO, Reachability::Relay));
+            assert!(bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Relay));
             bucket
-                .try_charge_client(TestInstant::ZERO, Reachability::Relay)
+                .try_charge_client(&clock, TestInstant::ZERO, Reachability::Relay)
                 .unwrap();
         }
-        assert_eq!(bucket.available_bytes(TestInstant::ZERO), 0);
-        assert!(!bucket.can_charge_client(TestInstant::ZERO, Reachability::Relay));
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 0);
+        assert!(!bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Relay));
         assert_eq!(
             bucket
-                .try_charge_client(TestInstant::ZERO, Reachability::Relay)
+                .try_charge_client(&clock, TestInstant::ZERO, Reachability::Relay)
                 .unwrap_err(),
             QuotaExhaustedError {
                 available: 0,
@@ -616,44 +671,98 @@ mod tests {
 
     #[test]
     fn entity_charge_has_no_reserve_and_network_change_refills_to_capacity() {
+        let clock = TestClock::default();
         let mut bucket = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
         for _ in 0..16 {
-            assert!(bucket.can_charge_entity(TestInstant::ZERO));
-            bucket.try_charge_entity(TestInstant::ZERO).unwrap();
+            assert!(bucket.can_charge_entity(&clock, TestInstant::ZERO));
+            bucket.try_charge_entity(&clock, TestInstant::ZERO).unwrap();
         }
-        assert_eq!(bucket.available_bytes(TestInstant::ZERO), 0);
-        assert!(!bucket.can_charge_entity(TestInstant::ZERO));
-        assert!(bucket.try_charge_entity(TestInstant::ZERO).is_err());
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 0);
+        assert!(!bucket.can_charge_entity(&clock, TestInstant::ZERO));
+        assert!(bucket.try_charge_entity(&clock, TestInstant::ZERO).is_err());
 
-        bucket.refill_on_local_network_change(TestInstant::from_secs(1));
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(1)), 8192);
+        bucket.refill_on_local_network_change(TestInstant::from_secs(10));
+        assert_eq!(
+            bucket.available_bytes(&clock, TestInstant::from_secs(10)),
+            8192
+        );
+
+        // Non-monotonic timestamp on local network change does not rewind last_refill.
+        bucket
+            .try_charge_entity(&clock, TestInstant::from_secs(10))
+            .unwrap();
+        bucket.refill_on_local_network_change(TestInstant::from_secs(3));
+        assert_eq!(bucket.next_refill_at(&clock), None);
+        bucket
+            .try_charge_entity(&clock, TestInstant::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            bucket.next_refill_at(&clock),
+            Some(TestInstant::from_secs(15))
+        );
     }
 
     #[test]
     fn discrete_refill_preserves_sub_interval_remainder_and_handles_large_steps() {
+        let clock = TestClock::default();
         let mut bucket = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
         for _ in 0..16 {
-            bucket.try_charge_entity(TestInstant::ZERO).unwrap();
+            bucket.try_charge_entity(&clock, TestInstant::ZERO).unwrap();
         }
-        assert_eq!(bucket.available_bytes(TestInstant::ZERO), 0);
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 0);
 
         // High-frequency small steps: 2s + 2s + 2s = 6s -> 1 interval (5s) + 1s remainder.
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(2)), 0);
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(4)), 0);
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(6)), 512);
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::from_secs(2)), 0);
+        assert_eq!(bucket.available_bytes(&clock, TestInstant::from_secs(4)), 0);
+        assert_eq!(
+            bucket.available_bytes(&clock, TestInstant::from_secs(6)),
+            512
+        );
 
         // Remainder 1s + 3s = 4s < 5s -> still 512.
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(9)), 512);
+        assert_eq!(
+            bucket.available_bytes(&clock, TestInstant::from_secs(9)),
+            512
+        );
         // 1s + 4s = 5s -> second refill at t=10s!
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(10)), 1024);
+        assert_eq!(
+            bucket.available_bytes(&clock, TestInstant::from_secs(10)),
+            1024
+        );
 
         // Non-monotonic timestamp is ignored safely.
-        assert_eq!(bucket.available_bytes(TestInstant::from_secs(3)), 1024);
+        assert_eq!(
+            bucket.available_bytes(&clock, TestInstant::from_secs(3)),
+            1024
+        );
 
         // Huge elapsed time saturates cleanly at capacity without overflow.
         assert_eq!(
-            bucket.available_bytes(TestInstant::from_secs(u64::MAX / 2000)),
+            bucket.available_bytes(&clock, TestInstant::from_secs(u64::MAX / 2000)),
             8192
         );
+    }
+
+    #[test]
+    fn checked_add_overflow_does_not_panic() {
+        let start = TestInstant::from_secs(10);
+        let clock = TestClock::with_max_instant(start, TestInstant::from_secs(12));
+        let mut bucket = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), start);
+        bucket.try_charge_entity(&clock, start).unwrap();
+        // start + 5s = 15s > max(12s) -> next_refill_at returns None without panicking.
+        assert_eq!(bucket.next_refill_at(&clock), None);
+
+        // Advancing time so refill runs when checked_add returns None falls back to `now`.
+        let clock_overflow = TestClock::with_max_instant(start, TestInstant::from_secs(16));
+        let later = TestInstant::from_secs(17);
+        assert_eq!(bucket.available_bytes(&clock_overflow, later), 8192);
+        assert!(bucket.can_charge_client(&clock_overflow, later, Reachability::Punch));
+        assert!(bucket.can_charge_entity(&clock_overflow, later));
+        assert!(
+            bucket
+                .try_charge_client(&clock_overflow, later, Reachability::Punch)
+                .is_ok()
+        );
+        assert_eq!(bucket.next_refill_at(&clock_overflow), None);
     }
 }

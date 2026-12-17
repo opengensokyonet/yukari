@@ -5,12 +5,14 @@ use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sakuya_var_int::{VarInt, VarIntField};
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 use yukari_address::published::CandidateKind;
 use yukari_wire::frame::candidate_address::CandidateAddressFrame;
 use yukari_wire::frame::withdraw_candidate_address::WithdrawCandidateAddressFrame;
 use yukari_wire::reachability::Reachability;
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
+
+use crate::candidate_table::SlotIndexOutOfRangeError;
 
 /// Maps [`CandidateKind`] from `yukari_address` to wire [`Reachability`].
 pub const fn reachability_from_candidate_kind(kind: CandidateKind) -> Reachability {
@@ -44,14 +46,13 @@ pub enum OutboundCandidateFrame {
 
 /// Failures when mutating a [`PublishTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module(publish_slot_error), visibility(pub(crate)))]
 pub enum PublishSlotError {
-    /// Slot index exceeded the client's `max_candidate_addresses` limit.
-    #[snafu(display("publish slot index {index} is out of range for limit {}", limit.get()))]
+    /// Slot index exceeded the peer's `max_candidate_addresses` limit.
+    #[snafu(display("publish slot index is out of range"))]
     IndexOutOfRange {
-        /// Requested slot index.
-        index: VarInt,
-        /// Peer's advertised `max_candidate_addresses` limit.
-        limit: MaxCandidateAddresses,
+        /// Underlying slot index bounds error.
+        source: SlotIndexOutOfRangeError,
     },
     /// Monotonic generation counter reached `VarInt::MAX`.
     #[snafu(display("publish table generation counter exhausted"))]
@@ -105,14 +106,21 @@ impl<Local> PublishTable<Local> {
     }
 
     fn check_index(&self, index: VarInt) -> Result<u64, PublishSlotError> {
-        let raw = index.get();
-        if raw >= self.peer_limit.get().get() {
-            return Err(PublishSlotError::IndexOutOfRange {
-                index,
-                limit: self.peer_limit,
-            });
+        SlotIndexOutOfRangeError::check_index(index, self.peer_limit)
+            .context(publish_slot_error::IndexOutOfRangeSnafu)
+    }
+
+    fn ensure_generations_available(&self, count: usize) -> Result<(), PublishSlotError> {
+        if count == 0 {
+            return Ok(());
         }
-        Ok(raw)
+        let count_u64 = u64::try_from(count).map_err(|_| PublishSlotError::GenerationExhausted)?;
+        let last_gen = self
+            .next_generation
+            .checked_add(count_u64 - 1)
+            .ok_or(PublishSlotError::GenerationExhausted)?;
+        VarInt::new(last_gen).map_err(|_| PublishSlotError::GenerationExhausted)?;
+        Ok(())
     }
 
     fn allocate_generation(&mut self) -> Result<VarInt, PublishSlotError> {
@@ -249,7 +257,7 @@ impl<Local> PublishTable<Local> {
         }
 
         // First pass: keep unchanged addresses in their existing slots; collect
-        // slots to withdraw.
+        // slots to update and slots to withdraw.
         let existing_indices: Vec<u64> = self.slots.keys().copied().collect();
         let mut to_update: Vec<(u64, PublishedCandidate<Local>)> = Vec::new();
         let mut to_withdraw: Vec<u64> = Vec::new();
@@ -267,32 +275,55 @@ impl<Local> PublishTable<Local> {
             }
         }
 
+        let new_candidates: Vec<PublishedCandidate<Local>> =
+            desired_by_addr.into_values().collect();
+        let gens_for_updates = to_update
+            .iter()
+            .filter(|(idx, target)| {
+                self.slots
+                    .get(idx)
+                    .and_then(|s| s.candidate.as_ref())
+                    .is_some_and(|cur| cur.reachability != target.reachability)
+            })
+            .count();
+        let needed_gens =
+            gens_for_updates.saturating_add(to_withdraw.len().max(new_candidates.len()));
+        self.ensure_generations_available(needed_gens)?;
+
         for (idx, candidate) in to_update {
             // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
             let index = VarInt::new(idx).expect("existing slot index fits VarInt");
             self.set_slot(index, candidate)?;
         }
-        for idx in to_withdraw {
+
+        // Pair withdrawn slots directly with new candidates (1 generation per slot),
+        // then withdraw leftover slots, then place leftover new candidates into
+        // empty slots or lowest unused indices.
+        let paired = to_withdraw.len().min(new_candidates.len());
+        let mut withdraw_iter = to_withdraw.into_iter();
+        let mut new_iter = new_candidates.into_iter();
+
+        for (idx, candidate) in (&mut withdraw_iter).take(paired).zip(&mut new_iter) {
+            // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
+            let index = VarInt::new(idx).expect("existing slot index fits VarInt");
+            self.set_slot(index, candidate)?;
+        }
+
+        for idx in withdraw_iter {
             // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
             let index = VarInt::new(idx).expect("existing slot index fits VarInt");
             self.withdraw_slot(index)?;
         }
 
-        // Second pass: place remaining new addresses into empty slots first, then
-        // lowest unused indices.
-        if desired_by_addr.is_empty() {
-            return Ok(());
-        }
-
-        let mut empty_slots: Vec<u64> = self
+        let empty_slots: Vec<u64> = self
             .slots
             .iter()
             .filter_map(|(&idx, slot)| slot.candidate.is_none().then_some(idx))
             .collect();
-        let mut empty_iter = empty_slots.drain(..);
+        let mut empty_iter = empty_slots.into_iter();
         let mut next_unused: u64 = 0;
 
-        for (_, candidate) in desired_by_addr {
+        for candidate in new_iter {
             let target_idx = if let Some(reused) = empty_iter.next() {
                 reused
             } else {
@@ -417,6 +448,7 @@ mod tests {
         OutboundCandidateFrame, PublishSlotError, PublishTable, PublishedCandidate,
         reachability_from_candidate_kind,
     };
+    use crate::candidate_table::SlotIndexOutOfRangeError;
     use sakuya_var_int::VarInt;
     use yukari_address::published::CandidateKind;
     use yukari_wire::reachability::Reachability;
@@ -459,17 +491,16 @@ mod tests {
                 cand("1.1.1.1:443", Reachability::Open, None)
             ),
             Err(PublishSlotError::IndexOutOfRange {
-                index: VarInt::from(2u8),
-                limit: limit(2),
+                source: SlotIndexOutOfRangeError::new(VarInt::from(2u8), limit(2)).unwrap(),
             })
         );
         assert_eq!(
             small.withdraw_slot(VarInt::from(2u8)),
             Err(PublishSlotError::IndexOutOfRange {
-                index: VarInt::from(2u8),
-                limit: limit(2),
+                source: SlotIndexOutOfRangeError::new(VarInt::from(2u8), limit(2)).unwrap(),
             })
         );
+        assert!(SlotIndexOutOfRangeError::new(VarInt::from(1u8), limit(2)).is_none());
 
         let mut huge =
             PublishTable::<SocketAddr>::new(MaxCandidateAddresses::new(VarInt::MAX).unwrap());
@@ -596,6 +627,8 @@ mod tests {
         assert!(table.lookup_current(open.address).is_none());
 
         // Only the changed slot should produce pending frames; `relay`'s slot was untouched.
+        // Because withdrawn `open` was paired directly with `punch`, the slot's
+        // generation incremented only once (gen 1 = relay, gen 2 = open, gen 3 = punch).
         let mut pending = Vec::new();
         while let Some(frame) = table.take_pending_frame() {
             pending.push(frame);
@@ -604,6 +637,7 @@ mod tests {
         match pending[0] {
             OutboundCandidateFrame::Candidate(f) => {
                 assert_eq!(f.address(), punch.address);
+                assert_eq!(f.generation().get(), VarInt::from(3u8));
             }
             OutboundCandidateFrame::Withdraw(_) => panic!("expected slot reuse candidate"),
         }
@@ -637,11 +671,30 @@ mod tests {
     }
 
     #[test]
-    fn generation_exhausted_returns_error() {
+    fn generation_exhausted_returns_error_and_sync_desired_is_atomic() {
         let mut table = PublishTable::<SocketAddr>::new(limit(4));
+        let a = cand("1.1.1.1:443", Reachability::Open, None);
+        let b = cand("8.8.8.8:443", Reachability::Open, None);
+        table.sync_desired(&[a.clone(), b.clone()]).unwrap();
+        while table.take_pending_frame().is_some() {}
+
+        // With 1 generation remaining (VarInt::MAX), syncing 2 changes must fail
+        // upfront without leaving a half-updated table.
+        table.set_next_generation_for_test(VarInt::MAX.get());
+        let c = cand("9.9.9.9:5000", Reachability::Punch, None);
+        let d = cand("4.4.4.4:5000", Reachability::Punch, None);
+        assert_eq!(
+            table.sync_desired(&[c, d]),
+            Err(PublishSlotError::GenerationExhausted)
+        );
+        assert_eq!(table.active_count(), 2);
+        assert!(table.lookup_current(a.address).is_some());
+        assert!(table.lookup_current(b.address).is_some());
+        assert!(!table.has_pending_frames());
+
         table.set_next_generation_for_test(VarInt::MAX.get().saturating_add(1));
         assert_eq!(
-            table.set_slot(VarInt::ZERO, cand("1.1.1.1:443", Reachability::Open, None)),
+            table.set_slot(VarInt::ZERO, cand("2.2.2.2:443", Reachability::Open, None)),
             Err(PublishSlotError::GenerationExhausted)
         );
     }

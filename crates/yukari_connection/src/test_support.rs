@@ -39,11 +39,31 @@ impl Sub for TestInstant {
     }
 }
 
-/// Verifies at compile time that `TestInstant` satisfies `MonotonicClock::Instant`.
+/// Deterministic test clock supporting optional upper bound on `checked_add`.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub(crate) struct TestClock {
     now: TestInstant,
+    max_instant: Option<TestInstant>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self {
+            now: TestInstant::ZERO,
+            max_instant: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl TestClock {
+    pub(crate) const fn with_max_instant(now: TestInstant, max: TestInstant) -> Self {
+        Self {
+            now,
+            max_instant: Some(max),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -67,7 +87,11 @@ impl MonotonicClock for TestClock {
 
     fn checked_add(&self, at: Self::Instant, by: Duration) -> Option<Self::Instant> {
         let ms = u64::try_from(by.as_millis()).ok()?;
-        at.0.checked_add(ms).map(TestInstant)
+        let sum = at.0.checked_add(ms).map(TestInstant)?;
+        match self.max_instant {
+            Some(max) if sum > max => None,
+            _ => Some(sum),
+        }
     }
 
     fn sleep_until(&self, _at: Self::Instant) -> Self::Sleep {

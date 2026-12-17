@@ -87,7 +87,7 @@ fn unit_and_forwarding_impls_work() {
         Poll::Ready(None)
     );
 
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let arc_reader = Arc::new(reader.clone());
     let ref_reader = &reader;
 
@@ -120,7 +120,7 @@ fn unit_and_forwarding_impls_work() {
 
 #[test]
 fn layer1_is_strictly_isolated_from_layers_2_and_3() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let source = writer.register_source();
     let local = addr("192.168.1.10:40000");
 
@@ -212,7 +212,7 @@ fn layer1_is_strictly_isolated_from_layers_2_and_3() {
 
 #[test]
 fn layer2_targeted_wakeup_and_duplicate_suppression() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let source = writer.register_source();
     let local_a = addr("192.168.1.10:40001");
     let local_b = addr("192.168.1.10:40002");
@@ -280,7 +280,7 @@ fn layer2_targeted_wakeup_and_duplicate_suppression() {
 
 #[test]
 fn multi_source_isolation_retains_remaining_observations() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let source1 = writer.register_source();
     let source2 = writer.register_source();
     let local_a = addr("192.168.1.10:40000");
@@ -345,7 +345,7 @@ fn multi_source_isolation_retains_remaining_observations() {
 
 #[test]
 fn layer3_published_dedup_priority_and_observation_integration() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let source = writer.register_source();
     let local_a = addr("192.168.1.10:40000");
     let local_b = addr("192.168.1.11:40000");
@@ -442,7 +442,7 @@ fn layer3_published_dedup_priority_and_observation_integration() {
 
 #[test]
 fn cancellation_safety_removes_waiters_without_leaking() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let unseen_local = addr("192.168.1.99:9999");
     let observed_local = addr("192.168.1.10:40000");
 
@@ -510,7 +510,7 @@ fn cancellation_safety_removes_waiters_without_leaking() {
 
 #[test]
 fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let writer_clone = writer.clone();
     let source = writer.register_source();
     let local = addr("192.168.1.10:40000");

@@ -113,37 +113,73 @@ where
     }
 }
 
-/// Creates a new shared address table, returning its writer and reader handles.
+/// Paired write and read handles of a shared address table.
+pub struct SharedAddressTable<L: Link> {
+    /// Write handle for updating network epochs, sources, and published sets.
+    pub writer: SharedAddressWriter<L>,
+    /// Cloneable read-only handle implementing the three read traits.
+    pub reader: SharedAddressReader<L>,
+}
+
+impl<L: Link> fmt::Debug for SharedAddressTable<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedAddressTable")
+            .field("writer", &self.writer)
+            .field("reader", &self.reader)
+            .finish()
+    }
+}
+
+impl<L: Link> SharedAddressTable<L> {
+    /// Creates a new shared address table, returning its paired writer and
+    /// reader handles.
+    ///
+    /// The table stays open as long as at least one [`SharedAddressWriter`] or
+    /// [`SourceRegistration`] remains alive. Once all writers and source
+    /// registrations are dropped, pending and future waiters resolve to `None`.
+    pub fn new() -> Self {
+        let shared = Arc::new(SharedAddressInner {
+            state: Mutex::new(SharedAddressState {
+                writer_count: 1,
+                source_count: 0,
+                closed: false,
+                network_epoch: 0,
+                network_waiters: WaiterTable::default(),
+                next_source_id: 0,
+                sources: BTreeMap::new(),
+                locals: HashMap::new(),
+                relay_addresses: Vec::new(),
+                open_addresses: Vec::new(),
+                local_punch_addresses: Vec::new(),
+                published_version: 0,
+                published: HashMap::new(),
+                published_waiters: WaiterTable::default(),
+            }),
+            _link: PhantomData,
+        });
+        Self {
+            writer: SharedAddressWriter {
+                shared: Arc::clone(&shared),
+            },
+            reader: SharedAddressReader { shared },
+        }
+    }
+}
+
+impl<L: Link> Default for SharedAddressTable<L> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Creates a new shared address table, returning its [`SharedAddressTable`]
+/// writer and reader handle pair.
 ///
 /// The table stays open as long as at least one [`SharedAddressWriter`] or
 /// [`SourceRegistration`] remains alive. Once all writers and source
 /// registrations are dropped, pending and future waiters resolve to `None`.
-pub fn shared_address_table<L: Link>() -> (SharedAddressWriter<L>, SharedAddressReader<L>) {
-    let shared = Arc::new(SharedAddressInner {
-        state: Mutex::new(SharedAddressState {
-            writer_count: 1,
-            source_count: 0,
-            closed: false,
-            network_epoch: 0,
-            network_waiters: WaiterTable::default(),
-            next_source_id: 0,
-            sources: BTreeMap::new(),
-            locals: HashMap::new(),
-            relay_addresses: Vec::new(),
-            open_addresses: Vec::new(),
-            local_punch_addresses: Vec::new(),
-            published_version: 0,
-            published: HashMap::new(),
-            published_waiters: WaiterTable::default(),
-        }),
-        _link: PhantomData,
-    });
-    (
-        SharedAddressWriter {
-            shared: Arc::clone(&shared),
-        },
-        SharedAddressReader { shared },
-    )
+pub fn shared_address_table<L: Link>() -> SharedAddressTable<L> {
+    SharedAddressTable::new()
 }
 
 /// Read-only handle to a shared address table.

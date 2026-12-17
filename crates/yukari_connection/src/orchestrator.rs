@@ -2,10 +2,11 @@
 //! backoff, local network change debouncing, keepalives, and consent timeouts.
 
 use core::net::SocketAddr;
-use core::ops::{Add, Sub};
+use core::ops::Sub;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use nitori_clock::MonotonicClock;
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR;
 use sakuya_wire_multipath::path_id::PathId;
@@ -74,7 +75,7 @@ pub enum ClientOrchestratorAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BackoffState<I> {
     failures: u32,
-    retry_after: I,
+    retry_after: Option<I>,
     deadline_armed: bool,
 }
 
@@ -99,7 +100,7 @@ pub struct ClientOrchestrator<I> {
 
 impl<I> ClientOrchestrator<I>
 where
-    I: Ord + Copy + Add<Duration, Output = I> + Sub<Output = Duration>,
+    I: Ord + Copy + Sub<Output = Duration>,
 {
     /// Creates a new orchestrator governed by `config`.
     pub fn new(config: OrchestratorConfig) -> Self {
@@ -120,8 +121,14 @@ where
 
     /// Records a local network change event, arming or pushing out the
     /// trailing-edge debounce deadline.
-    pub fn on_local_network_change(&mut self, now: I) {
-        self.debounce_until = Some(now + self.config.network_change_debounce());
+    ///
+    /// If `clock.checked_add` overflows, the debounce deadline is gracefully
+    /// omitted.
+    pub fn on_local_network_change<C>(&mut self, clock: &C, now: I)
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.debounce_until = clock.checked_add(now, self.config.network_change_debounce());
     }
 
     /// Records that pairing on `path_id` toward `entity_addr` was started.
@@ -151,17 +158,20 @@ where
     }
 
     /// Records arrival of a newly acknowledging packet on `path_id`, resetting
-    /// both keepalive and consent timers.
+    /// both keepalive and consent timers when `now >= last_new_ack_at`.
     pub fn on_new_ack(&mut self, path_id: PathId, now: I) {
-        if let Some(active) = self.active_paths.get_mut(&path_id) {
-            if now > active.last_new_ack_at {
-                active.last_new_ack_at = now;
-            }
+        if let Some(active) = self.active_paths.get_mut(&path_id)
+            && now >= active.last_new_ack_at
+        {
+            active.last_new_ack_at = now;
             active.last_ping_sent_at = None;
         }
     }
 
-    fn record_backoff(&mut self, entity_addr: SocketAddr, now: I) {
+    fn record_backoff<C>(&mut self, clock: &C, entity_addr: SocketAddr, now: I)
+    where
+        C: MonotonicClock<Instant = I>,
+    {
         let failures = self
             .backoffs
             .get(&entity_addr)
@@ -171,12 +181,13 @@ where
             self.config.retry_backoff_max(),
             failures,
         );
+        let retry_after = clock.checked_add(now, delay);
         self.backoffs.insert(
             entity_addr,
             BackoffState {
                 failures,
-                retry_after: now + delay,
-                deadline_armed: true,
+                retry_after,
+                deadline_armed: retry_after.is_some(),
             },
         );
     }
@@ -186,12 +197,15 @@ where
     /// When `error` is not `CANDIDATE_ADDRESS_WITHDRAWN`, escalates exponential
     /// retry backoff for the candidate address (`initial * 2^(n-1)`, capped at
     /// `max`) so persistently unreachable paths do not tight-loop on retries.
-    pub fn on_path_failed_or_abandoned(
+    pub fn on_path_failed_or_abandoned<C>(
         &mut self,
+        clock: &C,
         path_id: PathId,
         error: Option<TransportErrorCode>,
         now: I,
-    ) {
+    ) where
+        C: MonotonicClock<Instant = I>,
+    {
         let probing_addr = self.probing_paths.remove(&path_id);
         let active_addr = self
             .active_paths
@@ -201,7 +215,7 @@ where
         if let Some(entity_addr) = probing_addr.or(active_addr)
             && error != Some(CANDIDATE_ADDRESS_WITHDRAWN)
         {
-            self.record_backoff(entity_addr, now);
+            self.record_backoff(clock, entity_addr, now);
         }
     }
 
@@ -211,14 +225,18 @@ where
     /// Does not directly deduct `quota` for `StartPair` actions; the caller
     /// deducts when executing [`ClientPairingCore::begin_pair`] and notifies
     /// [`Self::on_pair_started`].
-    pub fn poll_actions(
+    pub fn poll_actions<C>(
         &mut self,
+        clock: &C,
         now: I,
         candidates: &CandidateTable,
         pairing: &ClientPairingCore,
         quota: &mut ProbeTokenBucket<I>,
         locals: &[LocalSocketInfo],
-    ) -> Vec<ClientOrchestratorAction> {
+    ) -> Vec<ClientOrchestratorAction>
+    where
+        C: MonotonicClock<Instant = I>,
+    {
         let mut actions = Vec::new();
 
         // 1. Complete local network change debounce if elapsed.
@@ -257,13 +275,16 @@ where
             if let Some(active) = self.active_paths.remove(&path_id)
                 && let Some(entity_addr) = active.entity_addr
             {
-                self.record_backoff(entity_addr, now);
+                self.record_backoff(clock, entity_addr, now);
             }
         }
 
         // 3. Disarm any backoff deadlines that have arrived.
         for backoff in self.backoffs.values_mut() {
-            if now >= backoff.retry_after {
+            if backoff
+                .retry_after
+                .is_none_or(|retry_after| now >= retry_after)
+            {
                 backoff.deadline_armed = false;
             }
         }
@@ -275,10 +296,18 @@ where
         }
 
         let mut sorted = candidates.effective_candidates();
+        let candidate_addrs: BTreeSet<SocketAddr> = sorted.iter().map(|e| e.address).collect();
+        self.backoffs.retain(|addr, backoff| {
+            let expired = backoff
+                .retry_after
+                .is_none_or(|retry_after| now >= retry_after);
+            !expired || candidate_addrs.contains(addr)
+        });
+
         sorted.sort_by_key(|entry| (orchestrator_priority(entry.reachability), entry.address));
 
         let prepaid = quota.config().prepaid_per_probe();
-        let mut virtual_tokens = quota.available_bytes(now);
+        let mut virtual_tokens = quota.available_bytes(clock, now);
         let filter = self.config.address_filter();
         let mut deferred_by_quota = false;
 
@@ -302,7 +331,7 @@ where
             if self
                 .backoffs
                 .get(&entry.address)
-                .is_some_and(|b| now < b.retry_after)
+                .is_some_and(|b| b.retry_after.is_some_and(|retry_after| now < retry_after))
             {
                 continue;
             }
@@ -342,7 +371,11 @@ where
         }
 
         if deferred_by_quota {
-            self.quota_wait_until = quota.next_refill_at();
+            self.quota_wait_until = quota.next_refill_at(clock).or_else(|| {
+                (virtual_tokens < quota.config().capacity())
+                    .then(|| clock.checked_add(now, quota.config().refill_interval()))
+                    .flatten()
+            });
         }
 
         actions
@@ -350,7 +383,13 @@ where
 
     /// Returns the earliest upcoming timer deadline across debounce, pending
     /// retry backoffs, quota refill waits, keepalive pings, and consent timeouts.
-    pub fn next_deadline(&self) -> Option<I> {
+    ///
+    /// Deadlines whose addition overflows `clock.checked_add` are gracefully
+    /// omitted.
+    pub fn next_deadline<C>(&self, clock: &C) -> Option<I>
+    where
+        C: MonotonicClock<Instant = I>,
+    {
         let mut earliest = self.debounce_until;
         if let Some(refill_at) = self.quota_wait_until {
             earliest = min_opt(earliest, refill_at);
@@ -360,6 +399,9 @@ where
             if !backoff.deadline_armed {
                 continue;
             }
+            let Some(retry_after) = backoff.retry_after else {
+                continue;
+            };
             if self.probing_paths.values().any(|&a| a == addr)
                 || self
                     .active_paths
@@ -368,18 +410,33 @@ where
             {
                 continue;
             }
-            earliest = min_opt(earliest, backoff.retry_after);
+            earliest = min_opt(earliest, retry_after);
         }
 
         for active in self.active_paths.values() {
-            let consent_at = active.last_new_ack_at + self.config.consent_timeout();
-            let ack_keepalive = active.last_new_ack_at + self.config.keepalive_interval();
+            let consent_at =
+                clock.checked_add(active.last_new_ack_at, self.config.consent_timeout());
+            let ack_keepalive =
+                clock.checked_add(active.last_new_ack_at, self.config.keepalive_interval());
             let ping_at = match active.last_ping_sent_at {
                 None => ack_keepalive,
-                Some(last_ping) => ack_keepalive.max(last_ping + self.config.keepalive_interval()),
+                Some(last_ping) => match (
+                    ack_keepalive,
+                    clock.checked_add(last_ping, self.config.keepalive_interval()),
+                ) {
+                    (Some(ack_next), Some(ping_next)) => Some(ack_next.max(ping_next)),
+                    _ => None,
+                },
             };
-            let path_deadline = ping_at.min(consent_at);
-            earliest = min_opt(earliest, path_deadline);
+            let path_deadline = match (ping_at, consent_at) {
+                (Some(p), Some(c)) => Some(p.min(c)),
+                (Some(p), None) => Some(p),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some(deadline) = path_deadline {
+                earliest = min_opt(earliest, deadline);
+            }
         }
 
         earliest
@@ -419,424 +476,4 @@ fn min_opt<I: Ord + Copy>(current: Option<I>, candidate: I) -> Option<I> {
 }
 
 #[cfg(test)]
-mod tests {
-    use core::net::SocketAddr;
-
-    use super::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo};
-    use crate::candidate_table::CandidateTable;
-    use crate::pairing::ClientPairingCore;
-    use crate::policy::OrchestratorConfig;
-    use crate::quota::ProbeTokenBucket;
-    use crate::test_support::TestInstant;
-    use sakuya_var_int::{VarInt, VarIntField};
-    use sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR;
-    use sakuya_wire_multipath::path_id::PathId;
-    use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
-    use yukari_wire::frame::candidate_address::CandidateAddressFrame;
-    use yukari_wire::reachability::Reachability;
-
-    fn cand_frame(
-        reachability: Reachability,
-        idx: u64,
-        generation: u64,
-        addr: &str,
-    ) -> CandidateAddressFrame {
-        CandidateAddressFrame::new(
-            reachability,
-            VarIntField::shortest(VarInt::new(idx).unwrap()),
-            VarIntField::shortest(VarInt::new(generation).unwrap()),
-            addr.parse().unwrap(),
-        )
-    }
-
-    fn locals() -> Vec<LocalSocketInfo> {
-        vec![LocalSocketInfo::new(
-            "10.0.0.2:4000".parse().unwrap(),
-            vec!["8.8.4.4:4000".parse().unwrap()],
-        )]
-    }
-
-    #[test]
-    fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
-        let cfg = OrchestratorConfig::standard();
-        let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Relay, 0, 1, "1.1.1.1:443"))
-            .unwrap();
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Punch, 1, 2, "9.9.9.9:5000"))
-            .unwrap();
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Open, 2, 3, "8.8.8.8:443"))
-            .unwrap();
-
-        let mut orch = ClientOrchestrator::new(cfg);
-        let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
-        let pairing = ClientPairingCore::new();
-
-        let actions = orch.poll_actions(
-            TestInstant::ZERO,
-            &candidates,
-            &pairing,
-            &mut quota,
-            &locals(),
-        );
-        assert_eq!(actions.len(), 3);
-        let order: Vec<(Reachability, SocketAddr)> = actions
-            .iter()
-            .map(|a| match a {
-                ClientOrchestratorAction::StartPair {
-                    addresses,
-                    reachability,
-                    ..
-                } => (*reachability, addresses.entity()),
-                other => panic!("unexpected action {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            order,
-            vec![
-                (Reachability::Open, "8.8.8.8:443".parse().unwrap()),
-                (Reachability::Punch, "9.9.9.9:5000".parse().unwrap()),
-                (Reachability::Relay, "1.1.1.1:443".parse().unwrap()),
-            ]
-        );
-        // poll_actions must NOT deduct quota directly.
-        assert_eq!(quota.available_bytes(TestInstant::ZERO), 8192);
-    }
-
-    #[test]
-    fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
-        let cfg = OrchestratorConfig::standard();
-        let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
-            .unwrap();
-
-        let mut orch = ClientOrchestrator::new(cfg);
-        let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
-        let mut pairing = ClientPairingCore::new();
-        let loc = locals();
-
-        // Drain quota and trigger a failure backoff (2s).
-        while quota.try_charge_entity(TestInstant::ZERO).is_ok() {}
-        orch.on_pair_started(
-            PathId::new(1),
-            "8.8.8.8:443".parse().unwrap(),
-            TestInstant::ZERO,
-        );
-        orch.on_path_failed_or_abandoned(PathId::new(1), None, TestInstant::ZERO);
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(2)));
-
-        // Network change at t=100ms -> debounce deadline at 300ms (< 2000ms backoff).
-        orch.on_local_network_change(TestInstant::from_millis(100));
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_millis(300)));
-
-        // Second network change at t=250ms pushes debounce to 450ms.
-        orch.on_local_network_change(TestInstant::from_millis(250));
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_millis(450)));
-
-        // During debounce at t=400ms: no StartPair emitted, quota still 0.
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_millis(400),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-        assert_eq!(quota.available_bytes(TestInstant::from_millis(400)), 0);
-
-        // At t=450ms debounce fires: refills quota to 8192, clears backoff, emits StartPair!
-        let actions = orch.poll_actions(
-            TestInstant::from_millis(450),
-            &candidates,
-            &pairing,
-            &mut quota,
-            &loc,
-        );
-        assert_eq!(quota.available_bytes(TestInstant::from_millis(450)), 8192);
-        assert_eq!(actions.len(), 1);
-        match actions[0] {
-            ClientOrchestratorAction::StartPair { addresses, .. } => {
-                assert_eq!(
-                    addresses.entity(),
-                    "8.8.8.8:443".parse::<SocketAddr>().unwrap()
-                );
-                pairing
-                    .begin_pair(
-                        PathId::new(2),
-                        addresses,
-                        Reachability::Open,
-                        &mut quota,
-                        TestInstant::from_millis(450),
-                    )
-                    .unwrap();
-                orch.on_pair_started(
-                    PathId::new(2),
-                    addresses.entity(),
-                    TestInstant::from_millis(450),
-                );
-            }
-            other => panic!("unexpected action {other:?}"),
-        }
-        assert_eq!(orch.next_deadline(), None);
-    }
-
-    #[test]
-    fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
-        let cfg = OrchestratorConfig::standard();
-        let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
-        let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
-            .unwrap();
-
-        let mut orch = ClientOrchestrator::new(cfg);
-        let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
-        let mut pairing = ClientPairingCore::new();
-        let loc = locals();
-
-        let expected_delays_secs = [2u64, 4, 8, 16, 32, 60, 60];
-        let mut now_secs = 0u64;
-        for (idx, &delay) in expected_delays_secs.iter().enumerate() {
-            let pid = PathId::new(u32::try_from(idx + 1).unwrap());
-            let now = TestInstant::from_secs(now_secs);
-            let actions = orch.poll_actions(now, &candidates, &pairing, &mut quota, &loc);
-            assert_eq!(actions.len(), 1);
-            orch.on_pair_started(pid, entity, now);
-            orch.on_path_failed_or_abandoned(pid, None, now);
-
-            // Next retry deadline must be now + delay.
-            assert_eq!(
-                orch.next_deadline(),
-                Some(TestInstant::from_secs(now_secs + delay))
-            );
-            // Before deadline, no StartPair is emitted.
-            assert!(
-                orch.poll_actions(
-                    TestInstant::from_secs(now_secs + delay - 1),
-                    &candidates,
-                    &pairing,
-                    &mut quota,
-                    &loc
-                )
-                .is_empty()
-            );
-            now_secs += delay;
-        }
-
-        // Now simulate CANDIDATE_ADDRESS_WITHDRAWN: pairing blocks retries at gen 1,
-        // unblocks at gen 2.
-        let pid = PathId::new(10);
-        let now = TestInstant::from_secs(now_secs);
-        let actions = orch.poll_actions(now, &candidates, &pairing, &mut quota, &loc);
-        assert_eq!(actions.len(), 1);
-        let ClientOrchestratorAction::StartPair {
-            addresses,
-            reachability,
-            generation,
-            ..
-        } = actions[0]
-        else {
-            panic!("expected StartPair");
-        };
-        pairing
-            .begin_pair(pid, addresses, reachability, &mut quota, now)
-            .unwrap();
-        orch.on_pair_started(pid, entity, now);
-        pairing.on_path_abandoned(pid, CANDIDATE_ADDRESS_WITHDRAWN, Some(generation));
-        orch.on_path_failed_or_abandoned(pid, Some(CANDIDATE_ADDRESS_WITHDRAWN), now);
-
-        // No backoff deadline was armed for CANDIDATE_ADDRESS_WITHDRAWN, and retry is blocked.
-        assert_eq!(orch.next_deadline(), None);
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_secs(now_secs + 100),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-
-        // New generation 2 unblocks retry.
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Open, 0, 2, "8.8.8.8:443"))
-            .unwrap();
-        assert_eq!(
-            orch.poll_actions(
-                TestInstant::from_secs(now_secs + 100),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn keepalive_10s_consent_30s_and_new_ack_reset() {
-        let cfg = OrchestratorConfig::standard();
-        let candidates = CandidateTable::new(cfg.max_candidate_addresses());
-        let mut orch = ClientOrchestrator::new(cfg);
-        let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
-        let pairing = ClientPairingCore::new();
-        let loc = locals();
-        let pid = PathId::new(1);
-
-        orch.on_pair_started(pid, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
-        orch.on_path_validated(pid, TestInstant::ZERO);
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(10)));
-
-        // t=9s: neither ping nor abandon.
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_secs(9),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-
-        // t=10s: first PingPath, next deadline 20s.
-        assert_eq!(
-            orch.poll_actions(
-                TestInstant::from_secs(10),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            ),
-            vec![ClientOrchestratorAction::PingPath { path_id: pid }]
-        );
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(20)));
-
-        // t=15s: throttled until 20s.
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_secs(15),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-
-        // New ACK at t=15s resets keepalive to 25s and consent to 45s!
-        orch.on_new_ack(pid, TestInstant::from_secs(15));
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(25)));
-
-        // t=25s -> PingPath, t=35s -> PingPath, t=44s -> silent, t=45s -> AbandonPath!
-        assert_eq!(
-            orch.poll_actions(
-                TestInstant::from_secs(25),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            ),
-            vec![ClientOrchestratorAction::PingPath { path_id: pid }]
-        );
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(35)));
-        assert_eq!(
-            orch.poll_actions(
-                TestInstant::from_secs(35),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            ),
-            vec![ClientOrchestratorAction::PingPath { path_id: pid }]
-        );
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(45)));
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_secs(44),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            orch.poll_actions(
-                TestInstant::from_secs(45),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            ),
-            vec![ClientOrchestratorAction::AbandonPath {
-                path_id: pid,
-                error: PATH_UNSTABLE_OR_POOR,
-            }]
-        );
-        // Consent expiration arms initial retry backoff (45s + 2s = 47s) to
-        // prevent immediate tight-loop retries against an unreachable candidate.
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(47)));
-        assert!(
-            orch.poll_actions(
-                TestInstant::from_secs(60),
-                &candidates,
-                &pairing,
-                &mut quota,
-                &loc
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn quota_refill_deadline_arms_when_candidate_is_deferred_by_quota() {
-        let cfg = OrchestratorConfig::standard();
-        let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
-        candidates
-            .apply_candidate(&cand_frame(Reachability::Punch, 0, 1, "203.0.113.10:5000"))
-            .unwrap();
-
-        let mut orch = ClientOrchestrator::new(cfg);
-        let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
-        let pairing = ClientPairingCore::new();
-        let loc = locals();
-
-        // Drain Punch budget down to the reserve floor (2048B) at t = 0.
-        while quota
-            .try_charge_client(TestInstant::ZERO, Reachability::Punch)
-            .is_ok()
-        {}
-        assert_eq!(quota.available_bytes(TestInstant::ZERO), 2048);
-
-        // Candidate is deferred due to quota, so next_deadline must arm at the
-        // next discrete refill (t = 5s).
-        let actions = orch.poll_actions(TestInstant::ZERO, &candidates, &pairing, &mut quota, &loc);
-        assert!(actions.is_empty());
-        assert_eq!(orch.next_deadline(), Some(TestInstant::from_secs(5)));
-
-        // At t = 5s, 512B refills (2560B >= 2048B + 512B), unblocking StartPair.
-        let actions = orch.poll_actions(
-            TestInstant::from_secs(5),
-            &candidates,
-            &pairing,
-            &mut quota,
-            &loc,
-        );
-        assert_eq!(actions.len(), 1);
-        assert!(matches!(
-            actions[0],
-            ClientOrchestratorAction::StartPair {
-                reachability: Reachability::Punch,
-                ..
-            }
-        ));
-    }
-}
+mod tests;

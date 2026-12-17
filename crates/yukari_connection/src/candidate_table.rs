@@ -51,17 +51,30 @@ impl SlotRecord {
     }
 }
 
-/// Slot index exceeded the client's advertised `max_candidate_addresses` limit
+/// Slot index exceeded the negotiated `max_candidate_addresses` limit
 /// (`PROTOCOL_VIOLATION`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("candidate slot index {index} is out of range for limit {}", limit.get()))]
+#[snafu(display("slot index {index} is out of range for limit {}", limit.get()))]
 pub struct SlotIndexOutOfRangeError {
     index: VarInt,
     limit: MaxCandidateAddresses,
 }
 
 impl SlotIndexOutOfRangeError {
-    /// The out-of-range slot index from the frame.
+    /// Constructs a [`SlotIndexOutOfRangeError`] only when `index >= limit`.
+    pub(crate) fn new(index: VarInt, limit: MaxCandidateAddresses) -> Option<Self> {
+        (index.get() >= limit.get().get()).then_some(Self { index, limit })
+    }
+
+    /// Validates `index < limit`, returning the raw `u64` slot index on success.
+    pub(crate) fn check_index(index: VarInt, limit: MaxCandidateAddresses) -> Result<u64, Self> {
+        match Self::new(index, limit) {
+            Some(err) => Err(err),
+            None => Ok(index.get()),
+        }
+    }
+
+    /// The out-of-range slot index.
     pub const fn index(&self) -> VarInt {
         self.index
     }
@@ -113,14 +126,7 @@ impl CandidateTable {
     }
 
     fn check_index(&self, index: VarInt) -> Result<u64, SlotIndexOutOfRangeError> {
-        let raw = index.get();
-        if raw >= self.limit.get().get() {
-            return Err(SlotIndexOutOfRangeError {
-                index,
-                limit: self.limit,
-            });
-        }
-        Ok(raw)
+        SlotIndexOutOfRangeError::check_index(index, self.limit)
     }
 
     fn is_newer(&self, index: u64, generation: VarInt) -> bool {
@@ -211,8 +217,8 @@ impl CandidateTable {
     /// Returns the deduplicated effective candidate list keyed by `SocketAddr`.
     ///
     /// When the same address occupies multiple slots, the entry with the best
-    /// reachability (`Relay < Open < Punch`) is kept; ties in reachability keep
-    /// the newer `generation`.
+    /// reachability (`Relay < Open < Punch`) is kept, while `generation` is the
+    /// maximum generation across all active slots for that address.
     pub fn effective_candidates(&self) -> Vec<CandidateEntry> {
         let mut by_addr: BTreeMap<SocketAddr, CandidateEntry> = BTreeMap::new();
         for record in self.slots.values() {
@@ -222,12 +228,14 @@ impl CandidateTable {
             by_addr
                 .entry(entry.address)
                 .and_modify(|best| {
+                    let max_generation = best.generation.max(entry.generation);
                     if entry.reachability < best.reachability
                         || (entry.reachability == best.reachability
                             && entry.generation > best.generation)
                     {
                         *best = entry;
                     }
+                    best.generation = max_generation;
                 })
                 .or_insert(entry);
         }
@@ -373,7 +381,7 @@ mod tests {
         let eff = table.effective_candidates();
         assert_eq!(eff.len(), 1);
         assert_eq!(eff[0].reachability, Reachability::Relay);
-        assert_eq!(eff[0].generation, VarInt::from(1u8));
+        assert_eq!(eff[0].generation, VarInt::from(5u8));
 
         // Withdraw Relay slot -> Open wins over Punch; add another Open with newer generation -> newer wins.
         table.apply_withdraw(&withdraw(2, 6)).unwrap();

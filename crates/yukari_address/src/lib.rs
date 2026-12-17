@@ -16,7 +16,7 @@
 //! - [`external_lookup`]: Layer 2 ([`external_lookup::ExternalAddressLookup`])
 //!   for per-local-end external address queries and targeted wakeups;
 //! - [`published`]: Layer 3 ([`published::PublishedCandidateAddresses`]) for
-//!   the acceptor's deduplicated set of publishable candidate addresses;
+//!   the entity's deduplicated set of publishable candidate addresses;
 //! - [`shared`]: a reader/writer-separated table isolating multiple
 //!   observation sources with cancel-safe wait futures;
 //! - [`driver`]: a host-spawned driver future feeding an

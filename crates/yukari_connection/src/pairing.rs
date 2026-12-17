@@ -1,10 +1,9 @@
 //! `REQUEST_PAIRING` upgrade-only state and entity/client pairing cores.
 
 use core::net::SocketAddr;
-use core::ops::{Add, Sub};
-use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
+use nitori_clock::MonotonicClock;
 use sakuya_var_int::{VarInt, VarIntField};
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
@@ -14,8 +13,13 @@ use yukari_wire::frame::pair_path::{PairAddresses, PairPathFrame};
 use yukari_wire::frame::request_pairing::RequestPairingFrame;
 use yukari_wire::reachability::Reachability;
 
+use crate::policy::AddressFilterPolicy;
 use crate::publish_table::PublishTable;
 use crate::quota::{ProbePrepayment, ProbeTokenBucket, QuotaExhaustedError};
+
+/// Default upper bound on per-address `CANDIDATE_ADDRESS_WITHDRAWN` block
+/// entries retained by [`ClientPairingCore`].
+pub const DEFAULT_MAX_WITHDRAWN_BLOCKS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum PairingRequestLevel {
@@ -214,13 +218,23 @@ pub enum EntityPairAction<Local = SocketAddr> {
     },
 }
 
+/// Attempted to target initial path `0` in `PAIR_PATH`, which is forbidden
+/// (`PROTOCOL_VIOLATION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(display("initial path zero cannot be used for PAIR_PATH"))]
+pub struct InitialPathForbiddenError;
+
 /// Protocol violations detected when validating an incoming `PAIR_PATH` frame
 /// (`PROTOCOL_VIOLATION`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+#[snafu(module(pair_path_protocol_error), visibility(pub(crate)))]
 pub enum PairPathProtocolError {
     /// `PAIR_PATH` named initial path `0`, which is forbidden.
-    #[snafu(display("PAIR_PATH cannot target initial path zero"))]
-    InitialPathForbidden,
+    #[snafu(display("rejected incoming PAIR_PATH"))]
+    InitialPathForbidden {
+        /// Underlying initial path `0` violation.
+        source: InitialPathForbiddenError,
+    },
     /// `PAIR_PATH` named a `path_id` exceeding the local `MAX_PATH_ID` limit.
     #[snafu(display("PAIR_PATH path identifier {path_id} exceeds local path ID limit"))]
     PathIdExceedsLimit {
@@ -272,21 +286,26 @@ impl<Local> EntityPairingCore<Local> {
     /// Returns [`PairPathProtocolError`] (`PROTOCOL_VIOLATION`) if `path_id` is
     /// zero, exceeds the entity's local limit, or conflicts with an earlier
     /// `PAIR_PATH` for the same `path_id`.
-    pub fn on_pair_path<I>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pair_path<C>(
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
         published: &PublishTable<Local>,
-        quota: &mut ProbeTokenBucket<I>,
-        now: I,
+        quota: &mut ProbeTokenBucket<C::Instant>,
+        filter: &AddressFilterPolicy,
+        clock: &C,
+        now: C::Instant,
     ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
     where
         Local: Clone,
-        I: Ord + Copy + Add<Duration, Output = I> + Sub<Output = Duration>,
+        C: MonotonicClock,
     {
         let path_id = frame.path_id().get();
         if path_id == PathId::ZERO {
-            return Err(PairPathProtocolError::InitialPathForbidden);
+            return Err(PairPathProtocolError::InitialPathForbidden {
+                source: InitialPathForbiddenError,
+            });
         }
         if path_status == EntityPathStatus::ExceedsLocalLimit {
             return Err(PairPathProtocolError::PathIdExceedsLimit { path_id });
@@ -322,10 +341,13 @@ impl<Local> EntityPairingCore<Local> {
                 Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id })
             }
             Reachability::Punch => {
+                if !filter.is_allowed(addresses.client()) {
+                    return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
+                }
                 let Some(local) = candidate.local.clone() else {
                     return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
                 };
-                match quota.try_charge_entity(now) {
+                match quota.try_charge_entity(clock, now) {
                     Ok(prepayment) => Ok(EntityPairAction::ActiveProbe {
                         path_id,
                         local,
@@ -337,16 +359,11 @@ impl<Local> EntityPairingCore<Local> {
             }
         }
     }
-}
 
-/// Output of [`ClientPairingCore::begin_pair`]: the `PAIR_PATH` frame to send
-/// and the probe quota voucher for the initial client probe.
-#[derive(Debug, PartialEq, Eq)]
-pub struct StartedPair {
-    /// `PAIR_PATH` frame queued for transmission.
-    pub frame: PairPathFrame,
-    /// Probe quota voucher debited from the client's token bucket.
-    pub prepayment: ProbePrepayment,
+    /// Removes retired `path_id` from the entity's tracked pairing history.
+    pub fn on_path_retired(&mut self, path_id: PathId) {
+        self.seen_pairs.remove(&path_id);
+    }
 }
 
 /// Failures when starting a new client-side pairing in [`ClientPairingCore`].
@@ -354,8 +371,11 @@ pub struct StartedPair {
 #[snafu(module(begin_pair_error), visibility(pub(crate)))]
 pub enum BeginPairError {
     /// `path_id` was `PathId::ZERO`, which cannot be paired.
-    #[snafu(display("path identifier zero cannot be used for PAIR_PATH"))]
-    InitialPathForbidden,
+    #[snafu(display("cannot start pairing"))]
+    InitialPathForbidden {
+        /// Underlying initial path `0` violation.
+        source: InitialPathForbiddenError,
+    },
     /// `path_id` has already been assigned to an earlier pairing.
     #[snafu(display("path identifier {path_id} has already been paired"))]
     DuplicatePathId {
@@ -382,61 +402,96 @@ enum PairFrameState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClientPairRecord {
     addresses: PairAddresses,
+    candidate_generation: VarInt,
     state: PairFrameState,
 }
 
 /// Client-side pairing state machine tracking outbound `PAIR_PATH` frames and
 /// `CANDIDATE_ADDRESS_WITHDRAWN` retry blocks.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientPairingCore {
     records: BTreeMap<PathId, ClientPairRecord>,
-    withdrawn_generations: HashMap<SocketAddr, VarInt>,
+    withdrawn_generations: BTreeMap<SocketAddr, VarInt>,
+    max_withdrawn_blocks: usize,
+}
+
+impl Default for ClientPairingCore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ClientPairingCore {
-    /// Creates an empty client pairing state machine.
+    /// Creates an empty client pairing state machine using
+    /// [`DEFAULT_MAX_WITHDRAWN_BLOCKS`].
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_withdrawn_blocks(DEFAULT_MAX_WITHDRAWN_BLOCKS)
     }
 
-    /// Initiates pairing for `path_id` toward `addresses`, debiting client
-    /// probe quota for `reachability` at `now`.
+    /// Creates an empty client pairing state machine retaining at most
+    /// `max_withdrawn_blocks` address block entries.
+    pub fn with_max_withdrawn_blocks(max_withdrawn_blocks: usize) -> Self {
+        Self {
+            records: BTreeMap::new(),
+            withdrawn_generations: BTreeMap::new(),
+            max_withdrawn_blocks,
+        }
+    }
+
+    /// Returns the configured maximum number of retained withdrawn-address
+    /// blocks.
+    pub const fn max_withdrawn_blocks(&self) -> usize {
+        self.max_withdrawn_blocks
+    }
+
+    /// Returns the number of currently tracked withdrawn-address blocks.
+    pub fn withdrawn_block_count(&self) -> usize {
+        self.withdrawn_generations.len()
+    }
+
+    /// Initiates pairing for `path_id` toward `addresses` (observed at
+    /// `candidate_generation`), debiting client probe quota for `reachability`
+    /// at `now` and queuing a pending `PAIR_PATH` frame for
+    /// [`Self::take_pending_frame`].
     ///
     /// # Errors
     ///
     /// Returns [`BeginPairError`] if `path_id == PathId::ZERO`, `path_id` was
     /// already paired, or the client token bucket lacks quota.
-    pub fn begin_pair<I>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_pair<C>(
         &mut self,
         path_id: PathId,
         addresses: PairAddresses,
         reachability: Reachability,
-        quota: &mut ProbeTokenBucket<I>,
-        now: I,
-    ) -> Result<StartedPair, BeginPairError>
+        candidate_generation: VarInt,
+        quota: &mut ProbeTokenBucket<C::Instant>,
+        clock: &C,
+        now: C::Instant,
+    ) -> Result<ProbePrepayment, BeginPairError>
     where
-        I: Ord + Copy + Add<Duration, Output = I> + Sub<Output = Duration>,
+        C: MonotonicClock,
     {
         if path_id == PathId::ZERO {
-            return Err(BeginPairError::InitialPathForbidden);
+            return Err(BeginPairError::InitialPathForbidden {
+                source: InitialPathForbiddenError,
+            });
         }
         if self.records.contains_key(&path_id) {
             return Err(BeginPairError::DuplicatePathId { path_id });
         }
         let prepayment = quota
-            .try_charge_client(now, reachability)
+            .try_charge_client(clock, now, reachability)
             .context(begin_pair_error::QuotaExhaustedSnafu)?;
         self.records.insert(
             path_id,
             ClientPairRecord {
                 addresses,
+                candidate_generation,
                 state: PairFrameState::PendingSend,
             },
         );
-        Ok(StartedPair {
-            frame: PairPathFrame::new(VarIntField::shortest(path_id), addresses),
-            prepayment,
-        })
+        Ok(prepayment)
     }
 
     /// Takes the next pending `PAIR_PATH` frame and marks it in flight.
@@ -472,28 +527,62 @@ impl ClientPairingCore {
         }
     }
 
+    fn record_withdrawn_block(&mut self, address: SocketAddr, blocked_gen: VarInt) {
+        if self.max_withdrawn_blocks == 0 {
+            return;
+        }
+        if let Some(existing) = self.withdrawn_generations.get_mut(&address) {
+            *existing = (*existing).max(blocked_gen);
+            return;
+        }
+        while self.withdrawn_generations.len() >= self.max_withdrawn_blocks {
+            let Some((&oldest_addr, _)) = self
+                .withdrawn_generations
+                .iter()
+                .min_by_key(|&(&addr, &generation)| (generation, addr))
+            else {
+                break;
+            };
+            self.withdrawn_generations.remove(&oldest_addr);
+        }
+        self.withdrawn_generations.insert(address, blocked_gen);
+    }
+
     /// Marks `path_id` as abandoned and stops retransmitting its `PAIR_PATH`.
     ///
     /// When `error == CANDIDATE_ADDRESS_WITHDRAWN`, records the entity candidate
-    /// address and `observed_generation` so retries are blocked until the
-    /// entity advertises a strictly newer generation.
+    /// address with `record.candidate_generation.max(current_max_generation.unwrap_or(record.candidate_generation))`
+    /// so retries are blocked until the entity advertises a strictly newer
+    /// generation.
     pub fn on_path_abandoned(
         &mut self,
         path_id: PathId,
         error: TransportErrorCode,
-        observed_generation: Option<VarInt>,
+        current_max_generation: Option<VarInt>,
     ) {
         let Some(record) = self.records.get_mut(&path_id) else {
             return;
         };
         record.state = PairFrameState::Abandoned;
         if error == CANDIDATE_ADDRESS_WITHDRAWN {
-            let blocked_gen = observed_generation.unwrap_or(VarInt::MAX);
-            self.withdrawn_generations
-                .entry(record.addresses.entity())
-                .and_modify(|existing| *existing = (*existing).max(blocked_gen))
-                .or_insert(blocked_gen);
+            let entity_addr = record.addresses.entity();
+            let blocked_gen = record
+                .candidate_generation
+                .max(current_max_generation.unwrap_or(record.candidate_generation));
+            self.record_withdrawn_block(entity_addr, blocked_gen);
         }
+    }
+
+    /// Removes all withdrawn-address block entries whose blocked generation is
+    /// strictly less than `min_generation`.
+    pub fn prune_withdrawn_blocks_below(&mut self, min_generation: VarInt) {
+        self.withdrawn_generations
+            .retain(|_, &mut generation| generation >= min_generation);
+    }
+
+    /// Removes retired `path_id` from the client's tracked pairing records.
+    pub fn on_path_retired(&mut self, path_id: PathId) {
+        self.records.remove(&path_id);
     }
 
     /// Returns `true` if `address` was previously rejected with
@@ -521,417 +610,4 @@ impl ClientPairingCore {
 }
 
 #[cfg(test)]
-mod tests {
-    use core::net::{SocketAddr, SocketAddrV4};
-
-    use super::{
-        BeginPairError, ClientPairingCore, EntityPairAction, EntityPairingCore, EntityPathStatus,
-        PairPathProtocolError, RequestPairingReceiver, RequestPairingSender,
-    };
-    use crate::publish_table::{PublishTable, PublishedCandidate};
-    use crate::quota::{ProbeQuotaConfig, ProbeTokenBucket};
-    use crate::test_support::TestInstant;
-    use sakuya_var_int::{VarInt, VarIntField};
-    use sakuya_wire_multipath::path_id::PathId;
-    use sakuya_wire_v1::transport_error::TransportErrorCode;
-    use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
-    use yukari_wire::frame::pair_path::{PairAddresses, PairPathFrame};
-    use yukari_wire::frame::request_pairing::RequestPairingFrame;
-    use yukari_wire::reachability::Reachability;
-    use yukari_wire::transport_parameter::MaxCandidateAddresses;
-
-    fn v4(s: &str) -> SocketAddrV4 {
-        s.parse().unwrap()
-    }
-
-    fn pair_addrs(entity: &str, client: &str) -> PairAddresses {
-        PairAddresses::V4 {
-            entity: v4(entity),
-            client: v4(client),
-        }
-    }
-
-    fn pair_frame(path_id: u32, entity: &str, client: &str) -> PairPathFrame {
-        PairPathFrame::new(
-            VarIntField::shortest(PathId::new(path_id)),
-            pair_addrs(entity, client),
-        )
-    }
-
-    #[test]
-    fn request_pairing_only_escalates_and_never_downgrades() {
-        let mut sender = RequestPairingSender::new();
-        let mut receiver = RequestPairingReceiver::new();
-        assert!(!sender.has_requested());
-        assert!(!sender.is_required());
-        assert!(!receiver.has_requested());
-
-        sender.request(false);
-        assert!(sender.has_requested());
-        assert!(!sender.is_required());
-        let opt = sender.take_pending_frame().unwrap();
-        assert_eq!(opt, RequestPairingFrame::OPTIONAL);
-        assert!(receiver.on_frame(opt));
-        assert!(receiver.has_requested());
-        assert!(!receiver.is_required());
-
-        // Escalate while Optional is in flight; old Optional loss must not resend Optional.
-        sender.request(true);
-        assert!(sender.is_required());
-        sender.on_frame_lost(RequestPairingFrame::OPTIONAL);
-        let req = sender.take_pending_frame().unwrap();
-        assert_eq!(req, RequestPairingFrame::REQUIRED);
-
-        // Calling request(false) while Required is a no-op.
-        sender.request(false);
-        assert!(sender.is_required());
-        assert_eq!(sender.take_pending_frame(), None);
-
-        // Loss of Required re-queues Required; ACK clears it.
-        sender.on_frame_lost(RequestPairingFrame::REQUIRED);
-        assert_eq!(
-            sender.take_pending_frame(),
-            Some(RequestPairingFrame::REQUIRED)
-        );
-        sender.on_frame_acked(RequestPairingFrame::REQUIRED);
-        assert_eq!(sender.take_pending_frame(), None);
-
-        // Receiver upgrades to Required and ignores stale Optional.
-        assert!(receiver.on_frame(RequestPairingFrame::REQUIRED));
-        assert!(receiver.is_required());
-        assert!(!receiver.on_frame(RequestPairingFrame::OPTIONAL));
-        assert!(receiver.is_required());
-    }
-
-    #[test]
-    fn entity_pairing_all_eight_branches() {
-        let limit = MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap();
-        let mut published = PublishTable::<SocketAddr>::new(limit);
-        published
-            .set_slot(
-                VarInt::from(0u8),
-                PublishedCandidate {
-                    address: "1.1.1.1:443".parse().unwrap(),
-                    local: None,
-                    reachability: Reachability::Relay,
-                },
-            )
-            .unwrap();
-        published
-            .set_slot(
-                VarInt::from(1u8),
-                PublishedCandidate {
-                    address: "8.8.8.8:443".parse().unwrap(),
-                    local: Some("10.0.0.1:443".parse().unwrap()),
-                    reachability: Reachability::Open,
-                },
-            )
-            .unwrap();
-        published
-            .set_slot(
-                VarInt::from(2u8),
-                PublishedCandidate {
-                    address: "9.9.9.9:5000".parse().unwrap(),
-                    local: Some("10.0.0.2:5000".parse().unwrap()),
-                    reachability: Reachability::Punch,
-                },
-            )
-            .unwrap();
-        published
-            .set_slot(
-                VarInt::from(3u8),
-                PublishedCandidate {
-                    address: "4.4.4.4:5000".parse().unwrap(),
-                    local: None,
-                    reachability: Reachability::Punch,
-                },
-            )
-            .unwrap();
-
-        let mut core = EntityPairingCore::new();
-        let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
-
-        // 1. PathId::ZERO -> InitialPathForbidden (PROTOCOL_VIOLATION)
-        let err0 = core
-            .on_pair_path(
-                &pair_frame(0, "1.1.1.1:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            )
-            .unwrap_err();
-        assert_eq!(err0, PairPathProtocolError::InitialPathForbidden);
-        assert_eq!(
-            err0.transport_error_code(),
-            TransportErrorCode::PROTOCOL_VIOLATION
-        );
-
-        // 2. ExceedsLocalLimit -> PathIdExceedsLimit (PROTOCOL_VIOLATION)
-        let err_lim = core
-            .on_pair_path(
-                &pair_frame(99, "1.1.1.1:443", "5.5.5.5:1000"),
-                EntityPathStatus::ExceedsLocalLimit,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err_lim,
-            PairPathProtocolError::PathIdExceedsLimit {
-                path_id: PathId::new(99)
-            }
-        );
-        assert_eq!(
-            err_lim.transport_error_code(),
-            TransportErrorCode::PROTOCOL_VIOLATION
-        );
-
-        // 3. Not in publish table -> AbandonPath(CANDIDATE_ADDRESS_WITHDRAWN)
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(1, "6.6.6.6:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AbandonPath {
-                path_id: PathId::new(1),
-                error: CANDIDATE_ADDRESS_WITHDRAWN,
-            })
-        );
-
-        // 4. Duplicate PAIR_PATH on path 1 -> Ignore
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(1, "6.6.6.6:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::Ignore)
-        );
-
-        // 5. Same path_id with different content -> ConflictingPairPath
-        let err_conflict = core
-            .on_pair_path(
-                &pair_frame(1, "1.1.1.1:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err_conflict,
-            PairPathProtocolError::ConflictingPairPath {
-                path_id: PathId::new(1)
-            }
-        );
-
-        // 6. Abandoned path -> Ignore
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(2, "1.1.1.1:443", "5.5.5.5:1000"),
-                EntityPathStatus::Abandoned,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::Ignore)
-        );
-
-        // 7. OpenedByClientPacket -> AcceptWithoutActiveProbe without charging bucket
-        let tokens_before = quota.available_bytes(TestInstant::ZERO);
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(3, "9.9.9.9:5000", "5.5.5.5:1000"),
-                EntityPathStatus::OpenedByClientPacket,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AcceptWithoutActiveProbe {
-                path_id: PathId::new(3)
-            })
-        );
-        assert_eq!(quota.available_bytes(TestInstant::ZERO), tokens_before);
-
-        // 8a. Relay & Open -> AcceptWithoutActiveProbe without charging bucket
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(4, "1.1.1.1:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AcceptWithoutActiveProbe {
-                path_id: PathId::new(4)
-            })
-        );
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(5, "8.8.8.8:443", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AcceptWithoutActiveProbe {
-                path_id: PathId::new(5)
-            })
-        );
-        assert_eq!(quota.available_bytes(TestInstant::ZERO), tokens_before);
-
-        // 8b. Punch with local = None -> AcceptWithoutActiveProbe without charging bucket
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(6, "4.4.4.4:5000", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AcceptWithoutActiveProbe {
-                path_id: PathId::new(6)
-            })
-        );
-        assert_eq!(quota.available_bytes(TestInstant::ZERO), tokens_before);
-
-        // 8c. Punch with local = Some -> ActiveProbe charges bucket
-        match core
-            .on_pair_path(
-                &pair_frame(7, "9.9.9.9:5000", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            )
-            .unwrap()
-        {
-            EntityPairAction::ActiveProbe {
-                path_id,
-                local,
-                client,
-                prepayment,
-            } => {
-                assert_eq!(path_id, PathId::new(7));
-                assert_eq!(local, "10.0.0.2:5000".parse::<SocketAddr>().unwrap());
-                assert_eq!(client, "5.5.5.5:1000".parse::<SocketAddr>().unwrap());
-                assert_eq!(prepayment.bytes(), 512);
-            }
-            other => panic!("unexpected action: {other:?}"),
-        }
-        assert_eq!(
-            quota.available_bytes(TestInstant::ZERO),
-            tokens_before - 512
-        );
-
-        // 8d. Drain bucket -> Punch degrades gracefully to AcceptWithoutActiveProbe
-        while quota.try_charge_entity(TestInstant::ZERO).is_ok() {}
-        assert_eq!(
-            core.on_pair_path(
-                &pair_frame(8, "9.9.9.9:5000", "5.5.5.5:1000"),
-                EntityPathStatus::UnusedOrPrepared,
-                &published,
-                &mut quota,
-                TestInstant::ZERO,
-            ),
-            Ok(EntityPairAction::AcceptWithoutActiveProbe {
-                path_id: PathId::new(8)
-            })
-        );
-    }
-
-    #[test]
-    fn client_pairing_withdrawn_block_and_abandoned_loss_suppression() {
-        let mut client = ClientPairingCore::new();
-        let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
-        let addrs = pair_addrs("9.9.9.9:5000", "5.5.5.5:1000");
-
-        assert_eq!(
-            client
-                .begin_pair(
-                    PathId::ZERO,
-                    addrs,
-                    Reachability::Punch,
-                    &mut quota,
-                    TestInstant::ZERO
-                )
-                .unwrap_err(),
-            BeginPairError::InitialPathForbidden
-        );
-
-        let started = client
-            .begin_pair(
-                PathId::new(1),
-                addrs,
-                Reachability::Punch,
-                &mut quota,
-                TestInstant::ZERO,
-            )
-            .unwrap();
-        assert_eq!(started.frame.path_id().get(), PathId::new(1));
-        assert_eq!(started.prepayment.bytes(), 512);
-
-        assert_eq!(
-            client
-                .begin_pair(
-                    PathId::new(1),
-                    addrs,
-                    Reachability::Punch,
-                    &mut quota,
-                    TestInstant::ZERO
-                )
-                .unwrap_err(),
-            BeginPairError::DuplicatePathId {
-                path_id: PathId::new(1)
-            }
-        );
-
-        // Take frame -> in flight, then lose -> re-queued, take again -> in flight.
-        assert!(client.take_pending_frame().is_some());
-        client.on_frame_lost(PathId::new(1));
-        assert!(client.has_pending_frames());
-        assert!(client.take_pending_frame().is_some());
-
-        // Abandon with CANDIDATE_ADDRESS_WITHDRAWN at generation 4.
-        client.on_path_abandoned(
-            PathId::new(1),
-            CANDIDATE_ADDRESS_WITHDRAWN,
-            Some(VarInt::from(4u8)),
-        );
-        assert!(client.is_abandoned(PathId::new(1)));
-
-        // Loss after abandon must NOT re-queue PAIR_PATH.
-        client.on_frame_lost(PathId::new(1));
-        assert!(!client.has_pending_frames());
-        assert_eq!(client.take_pending_frame(), None);
-
-        // Blocked for generation <= 4, unblocked when generation >= 5 arrives.
-        let entity_addr: SocketAddr = "9.9.9.9:5000".parse().unwrap();
-        assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(3u8)));
-        assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(4u8)));
-        assert!(!client.is_withdrawn_blocked(entity_addr, VarInt::from(5u8)));
-
-        // Drain remaining punch quota and verify BeginPairError::QuotaExhausted.
-        while quota
-            .try_charge_client(TestInstant::ZERO, Reachability::Punch)
-            .is_ok()
-        {}
-        assert!(matches!(
-            client.begin_pair(
-                PathId::new(2),
-                addrs,
-                Reachability::Punch,
-                &mut quota,
-                TestInstant::ZERO
-            ),
-            Err(BeginPairError::QuotaExhausted { .. })
-        ));
-    }
-}
+mod tests;

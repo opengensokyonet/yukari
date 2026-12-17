@@ -14,7 +14,7 @@ use crate::{
     external_lookup::ExternalAddressLookup,
     network_change::LocalNetworkChanges,
     published::{CandidateKind, PublishedCandidateAddresses},
-    shared::shared_address_table,
+    shared::{SharedAddressTable, shared_address_table},
     test_support::{TestLink, WakeCounter, addr, poll_once},
 };
 
@@ -90,7 +90,7 @@ fn assert_send<T: Send>(_value: &T) {}
 
 #[test]
 fn driver_applies_changes_and_clears_on_error() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let other_source = writer.register_source();
     let local_a = addr("192.168.1.10:40000");
     let local_b = addr("192.168.1.11:40000");
@@ -138,7 +138,7 @@ fn driver_applies_changes_and_clears_on_error() {
 
 #[test]
 fn dropping_driver_future_clears_all_observations_and_wakes_waiters() {
-    let (writer, reader) = shared_address_table::<TestLink>();
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let local_a = addr("192.168.1.10:40000");
     let local_b = addr("192.168.1.11:40000");
     let ext_a = addr("203.0.113.7:40000");
