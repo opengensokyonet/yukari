@@ -784,6 +784,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sakuya_wire_multipath"
+version = "0.0.0"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e#13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "snafu",
+]
+
+[[package]]
 name = "sakuya_wire_v1"
 version = "0.0.0"
 source = "git+https://github.com/opengensokyonet/sakuya?rev=13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e#13eee14c5cbeeae9a4177ef5cdb8a54f347a3b8e"
@@ -1162,6 +1176,20 @@ dependencies = [
  "snafu",
  "tokio",
  "yukari_address",
+]
+
+[[package]]
+name = "yukari_wire"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "nitori_bytes",
+ "nitori_io",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_multipath",
+ "sakuya_wire_v1",
+ "snafu",
 ]
 
 [[package]]

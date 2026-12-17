@@ -1,0 +1,20 @@
+[package]
+name = "yukari_wire"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Yukari QUIC NAT traversal extension wire formats: candidate address frames, pair path frames, pairing requests, transport parameters, and error codes"
+
+[dependencies]
+bytes.workspace = true
+nitori_bytes.workspace = true
+nitori_io.workspace = true
+sakuya_var_int.workspace = true
+sakuya_wire.workspace = true
+sakuya_wire_multipath.workspace = true
+sakuya_wire_v1.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+sakuya_wire_v1 = { workspace = true, features = ["test-util"] }
