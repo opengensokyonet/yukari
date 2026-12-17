@@ -1,0 +1,593 @@
+use core::{
+    net::SocketAddr,
+    pin::pin,
+    task::{Poll, Waker},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use super::*;
+use crate::test_support::{TestLink, WakeCounter, addr, poll_once};
+
+fn collect_external(
+    lookup: &impl ExternalAddressLookup<TestLink>,
+    local: &SocketAddr,
+) -> (u64, BTreeSet<SocketAddr>) {
+    let mut out = BTreeSet::new();
+    let version = lookup.visit_external_addresses(local, |peer| {
+        out.insert(*peer);
+    });
+    (version, out)
+}
+
+fn collect_published(
+    published: &impl PublishedCandidateAddresses<TestLink>,
+) -> (
+    u64,
+    BTreeMap<SocketAddr, (Option<SocketAddr>, CandidateKind)>,
+) {
+    let mut out = BTreeMap::new();
+    let version = published.visit_published_candidates(|entry| {
+        let prev = out.insert(*entry.address(), (entry.local().copied(), entry.kind()));
+        assert!(prev.is_none(), "duplicate published address");
+    });
+    (version, out)
+}
+
+#[test]
+fn unit_and_forwarding_impls_work() {
+    let local = addr("192.0.2.1:1000");
+
+    assert_eq!(().network_epoch(), 0);
+    assert_eq!(
+        ExternalAddressLookup::<TestLink>::observation_version(&(), &local),
+        0
+    );
+    let mut visited = 0usize;
+    assert_eq!(
+        ExternalAddressLookup::<TestLink>::visit_external_addresses(&(), &local, |_| {
+            visited += 1;
+        }),
+        0
+    );
+    assert_eq!(
+        PublishedCandidateAddresses::<TestLink>::published_version(&()),
+        0
+    );
+    assert_eq!(
+        PublishedCandidateAddresses::<TestLink>::visit_published_candidates(&(), |_| {
+            visited += 1;
+        }),
+        0
+    );
+    assert_eq!(visited, 0);
+
+    assert_eq!(
+        poll_once(pin!(().wait_network_change(0)), Waker::noop()),
+        Poll::Ready(None)
+    );
+    assert_eq!(
+        poll_once(
+            pin!(ExternalAddressLookup::<TestLink>::wait_external_change(
+                &(),
+                &local,
+                0
+            )),
+            Waker::noop()
+        ),
+        Poll::Ready(None)
+    );
+    assert_eq!(
+        poll_once(
+            pin!(PublishedCandidateAddresses::<TestLink>::wait_published_change(&(), 0)),
+            Waker::noop()
+        ),
+        Poll::Ready(None)
+    );
+
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let arc_reader = Arc::new(reader.clone());
+    let ref_reader = &reader;
+
+    assert_eq!(ref_reader.network_epoch(), 0);
+    assert_eq!(arc_reader.network_epoch(), 0);
+
+    writer.set_relay_addresses([addr("198.51.100.1:443")]);
+    assert_eq!(ref_reader.published_version(), 1);
+    assert_eq!(arc_reader.published_version(), 1);
+
+    let source = writer.register_source();
+    source.apply(ExternalAddressChange::Observed {
+        local,
+        external: addr("203.0.113.1:5000"),
+    });
+    assert_eq!(ref_reader.observation_version(&local), 1);
+    assert_eq!(arc_reader.observation_version(&local), 1);
+
+    let mut fut_ref = pin!(ref_reader.wait_network_change(0));
+    assert_eq!(poll_once(fut_ref.as_mut(), Waker::noop()), Poll::Pending);
+    writer.notify_network_change();
+    assert_eq!(
+        poll_once(fut_ref.as_mut(), Waker::noop()),
+        Poll::Ready(Some(1))
+    );
+
+    let fut_arc = pin!(arc_reader.wait_external_change(&local, 0));
+    assert_eq!(poll_once(fut_arc, Waker::noop()), Poll::Ready(Some(1)));
+}
+
+#[test]
+fn layer1_is_strictly_isolated_from_layers_2_and_3() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let source = writer.register_source();
+    let local = addr("192.168.1.10:40000");
+
+    let waker_l1 = WakeCounter::new();
+    let waker_l2 = WakeCounter::new();
+    let waker_l3 = WakeCounter::new();
+
+    let mut wait_l1 = pin!(reader.wait_network_change(0));
+    let mut wait_l2 = pin!(reader.wait_external_change(&local, 0));
+    let mut wait_l3 = pin!(reader.wait_published_change(0));
+
+    assert_eq!(
+        poll_once(wait_l1.as_mut(), &waker_l1.waker()),
+        Poll::Pending
+    );
+    assert_eq!(
+        poll_once(wait_l2.as_mut(), &waker_l2.waker()),
+        Poll::Pending
+    );
+    assert_eq!(
+        poll_once(wait_l3.as_mut(), &waker_l3.waker()),
+        Poll::Pending
+    );
+
+    // Layer 2 & Layer 3 mutations must never touch Layer 1.
+    source.apply(ExternalAddressChange::Observed {
+        local,
+        external: addr("203.0.113.10:40000"),
+    });
+    writer.set_relay_addresses([addr("198.51.100.1:443")]);
+    writer.set_open_addresses([OpenAddress {
+        address: addr("198.51.100.2:443"),
+        local: Some(local),
+    }]);
+    writer.set_local_punch_addresses([LocalPunchAddress {
+        address: addr("192.168.1.10:40000"),
+        local,
+    }]);
+    source.apply(ExternalAddressChange::Lost { local });
+    source.clear();
+
+    assert_eq!(reader.network_epoch(), 0);
+    assert_eq!(waker_l1.count(), 0);
+    assert_eq!(
+        poll_once(wait_l1.as_mut(), &waker_l1.waker()),
+        Poll::Pending
+    );
+    assert!(waker_l2.count() >= 1);
+    assert!(waker_l3.count() >= 1);
+
+    let l2_ver = reader.observation_version(&local);
+    let l3_ver = reader.published_version();
+    let waker_l2_after = WakeCounter::new();
+    let waker_l3_after = WakeCounter::new();
+    let mut wait_l2_after = pin!(reader.wait_external_change(&local, l2_ver));
+    let mut wait_l3_after = pin!(reader.wait_published_change(l3_ver));
+    assert_eq!(
+        poll_once(wait_l2_after.as_mut(), &waker_l2_after.waker()),
+        Poll::Pending
+    );
+    assert_eq!(
+        poll_once(wait_l3_after.as_mut(), &waker_l3_after.waker()),
+        Poll::Pending
+    );
+
+    // Layer 1 mutation must never touch Layer 2 or Layer 3.
+    let new_epoch = writer.notify_network_change();
+    assert_eq!(new_epoch, 1);
+    assert_eq!(reader.network_epoch(), 1);
+    assert_eq!(waker_l1.count(), 1);
+    assert_eq!(
+        poll_once(wait_l1.as_mut(), &waker_l1.waker()),
+        Poll::Ready(Some(1))
+    );
+
+    assert_eq!(reader.observation_version(&local), l2_ver);
+    assert_eq!(reader.published_version(), l3_ver);
+    assert_eq!(waker_l2_after.count(), 0);
+    assert_eq!(waker_l3_after.count(), 0);
+    assert_eq!(
+        poll_once(wait_l2_after.as_mut(), &waker_l2_after.waker()),
+        Poll::Pending
+    );
+    assert_eq!(
+        poll_once(wait_l3_after.as_mut(), &waker_l3_after.waker()),
+        Poll::Pending
+    );
+}
+
+#[test]
+fn layer2_targeted_wakeup_and_duplicate_suppression() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let source = writer.register_source();
+    let local_a = addr("192.168.1.10:40001");
+    let local_b = addr("192.168.1.10:40002");
+    let ext_1 = addr("203.0.113.7:10001");
+    let ext_2 = addr("203.0.113.7:10002");
+
+    let waker_a = WakeCounter::new();
+    let waker_b = WakeCounter::new();
+
+    let mut wait_a = pin!(reader.wait_external_change(&local_a, 0));
+    let mut wait_b = pin!(reader.wait_external_change(&local_b, 0));
+    assert_eq!(poll_once(wait_a.as_mut(), &waker_a.waker()), Poll::Pending);
+    assert_eq!(poll_once(wait_b.as_mut(), &waker_b.waker()), Poll::Pending);
+
+    source.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_1,
+    });
+
+    assert_eq!(waker_a.count(), 1);
+    assert_eq!(waker_b.count(), 0);
+    assert_eq!(
+        poll_once(wait_a.as_mut(), &waker_a.waker()),
+        Poll::Ready(Some(1))
+    );
+    assert_eq!(poll_once(wait_b.as_mut(), &waker_b.waker()), Poll::Pending);
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (1, BTreeSet::from([ext_1]))
+    );
+    assert_eq!(collect_external(&reader, &local_b), (0, BTreeSet::new()));
+
+    // Re-reporting the same external address does not bump version or wake.
+    let mut wait_a2 = pin!(reader.wait_external_change(&local_a, 1));
+    assert_eq!(poll_once(wait_a2.as_mut(), &waker_a.waker()), Poll::Pending);
+    source.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_1,
+    });
+    assert_eq!(reader.observation_version(&local_a), 1);
+    assert_eq!(waker_a.count(), 1);
+    assert_eq!(waker_b.count(), 0);
+
+    // Lost on an unseen local does nothing.
+    source.apply(ExternalAddressChange::Lost { local: local_b });
+    assert_eq!(reader.observation_version(&local_b), 0);
+    assert_eq!(waker_b.count(), 0);
+
+    // Updating local_a to a new address wakes only local_a.
+    source.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_2,
+    });
+    assert_eq!(waker_a.count(), 2);
+    assert_eq!(waker_b.count(), 0);
+    assert_eq!(
+        poll_once(wait_a2.as_mut(), &waker_a.waker()),
+        Poll::Ready(Some(2))
+    );
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (2, BTreeSet::from([ext_2]))
+    );
+}
+
+#[test]
+fn multi_source_isolation_retains_remaining_observations() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let source1 = writer.register_source();
+    let source2 = writer.register_source();
+    let local_a = addr("192.168.1.10:40000");
+    let ext_shared = addr("203.0.113.7:40000");
+    let ext_other = addr("203.0.113.7:40001");
+
+    // Both sources report the same address on local_a.
+    source1.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_shared,
+    });
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (1, BTreeSet::from([ext_shared]))
+    );
+
+    let waker = WakeCounter::new();
+    let mut wait = pin!(reader.wait_external_change(&local_a, 1));
+    assert_eq!(poll_once(wait.as_mut(), &waker.waker()), Poll::Pending);
+
+    source2.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_shared,
+    });
+    assert_eq!(reader.observation_version(&local_a), 1);
+    assert_eq!(waker.count(), 0);
+
+    // Losing source1 keeps source2's observation without bumping or waking.
+    source1.apply(ExternalAddressChange::Lost { local: local_a });
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (1, BTreeSet::from([ext_shared]))
+    );
+    assert_eq!(waker.count(), 0);
+
+    // Now source1 observes a distinct address on local_a.
+    source1.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: ext_other,
+    });
+    assert_eq!(waker.count(), 1);
+    assert_eq!(
+        poll_once(wait.as_mut(), &waker.waker()),
+        Poll::Ready(Some(2))
+    );
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (2, BTreeSet::from([ext_shared, ext_other]))
+    );
+
+    // Dropping source1 removes only ext_other, leaving ext_shared from source2.
+    drop(source1);
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (3, BTreeSet::from([ext_shared]))
+    );
+
+    // Dropping source2 empties local_a.
+    drop(source2);
+    assert_eq!(collect_external(&reader, &local_a), (4, BTreeSet::new()));
+}
+
+#[test]
+fn layer3_published_dedup_priority_and_observation_integration() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let source = writer.register_source();
+    let local_a = addr("192.168.1.10:40000");
+    let local_b = addr("192.168.1.11:40000");
+    let shared_addr = addr("203.0.113.7:40000");
+    let local_punch = addr("192.168.1.10:40000");
+
+    // External observation enters as Punch.
+    source.apply(ExternalAddressChange::Observed {
+        local: local_a,
+        external: shared_addr,
+    });
+    writer.set_local_punch_addresses([LocalPunchAddress {
+        address: local_punch,
+        local: local_a,
+    }]);
+    assert_eq!(
+        collect_published(&reader),
+        (
+            2,
+            BTreeMap::from([
+                (shared_addr, (Some(local_a), CandidateKind::Punch)),
+                (local_punch, (Some(local_a), CandidateKind::Punch)),
+            ])
+        )
+    );
+
+    // Open overrides Punch for shared_addr.
+    writer.set_open_addresses([OpenAddress {
+        address: shared_addr,
+        local: Some(local_b),
+    }]);
+    assert_eq!(
+        collect_published(&reader),
+        (
+            3,
+            BTreeMap::from([
+                (shared_addr, (Some(local_b), CandidateKind::Open)),
+                (local_punch, (Some(local_a), CandidateKind::Punch)),
+            ])
+        )
+    );
+
+    // Relay overrides Open and Punch for shared_addr (and sets local to None).
+    writer.set_relay_addresses([shared_addr]);
+    assert_eq!(
+        collect_published(&reader),
+        (
+            4,
+            BTreeMap::from([
+                (shared_addr, (None, CandidateKind::Relay)),
+                (local_punch, (Some(local_a), CandidateKind::Punch)),
+            ])
+        )
+    );
+
+    // Re-setting identical relay addresses does not bump published_version.
+    let waker = WakeCounter::new();
+    let mut wait = pin!(reader.wait_published_change(4));
+    assert_eq!(poll_once(wait.as_mut(), &waker.waker()), Poll::Pending);
+    writer.set_relay_addresses([shared_addr]);
+    assert_eq!(reader.published_version(), 4);
+    assert_eq!(waker.count(), 0);
+
+    // Losing the underlying observation while Relay still covers shared_addr
+    // updates Layer 2 but does not change Layer 3.
+    source.apply(ExternalAddressChange::Lost { local: local_a });
+    assert_eq!(collect_external(&reader, &local_a), (2, BTreeSet::new()));
+    assert_eq!(reader.published_version(), 4);
+    assert_eq!(waker.count(), 0);
+
+    // Removing Relay falls back to Open.
+    writer.set_relay_addresses([]);
+    assert_eq!(waker.count(), 1);
+    assert_eq!(
+        poll_once(wait.as_mut(), &waker.waker()),
+        Poll::Ready(Some(5))
+    );
+    assert_eq!(
+        collect_published(&reader),
+        (
+            5,
+            BTreeMap::from([
+                (shared_addr, (Some(local_b), CandidateKind::Open)),
+                (local_punch, (Some(local_a), CandidateKind::Punch)),
+            ])
+        )
+    );
+
+    // Removing Open and local punch clears published set.
+    writer.set_open_addresses([]);
+    writer.set_local_punch_addresses([]);
+    assert_eq!(collect_published(&reader), (7, BTreeMap::new()));
+}
+
+#[test]
+fn cancellation_safety_removes_waiters_without_leaking() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let unseen_local = addr("192.168.1.99:9999");
+    let observed_local = addr("192.168.1.10:40000");
+
+    let source = writer.register_source();
+    source.apply(ExternalAddressChange::Observed {
+        local: observed_local,
+        external: addr("203.0.113.7:40000"),
+    });
+
+    let waker1 = WakeCounter::new();
+    let waker2 = WakeCounter::new();
+
+    {
+        let mut f1 = pin!(reader.wait_network_change(0));
+        let mut f2 = pin!(reader.wait_external_change(&unseen_local, 0));
+        let mut f3 = pin!(reader.wait_external_change(&observed_local, 1));
+        let mut f4 = pin!(reader.wait_published_change(1));
+
+        assert_eq!(poll_once(f1.as_mut(), &waker1.waker()), Poll::Pending);
+        assert_eq!(poll_once(f2.as_mut(), &waker1.waker()), Poll::Pending);
+        assert_eq!(poll_once(f3.as_mut(), &waker1.waker()), Poll::Pending);
+        assert_eq!(poll_once(f4.as_mut(), &waker1.waker()), Poll::Pending);
+
+        // Re-polling with a new waker updates the existing waiter slot in place.
+        assert_eq!(poll_once(f1.as_mut(), &waker2.waker()), Poll::Pending);
+
+        let state = reader.shared.lock_state();
+        assert_eq!(state.network_waiters.waiters.len(), 1);
+        assert_eq!(state.published_waiters.waiters.len(), 1);
+        assert_eq!(state.locals[&unseen_local].waiters.waiters.len(), 1);
+        assert_eq!(state.locals[&observed_local].waiters.waiters.len(), 1);
+    }
+
+    // All futures were dropped: waiter tables are completely empty and the
+    // unseen local's zero-version placeholder entry was pruned.
+    {
+        let state = reader.shared.lock_state();
+        assert!(state.network_waiters.is_empty());
+        assert!(state.published_waiters.is_empty());
+        assert!(!state.locals.contains_key(&unseen_local));
+        assert!(state.locals[&observed_local].waiters.is_empty());
+    }
+
+    // Registering, cancelling repeatedly, then checking only surviving waker fires.
+    for _ in 0..10 {
+        let mut f = pin!(reader.wait_network_change(0));
+        assert_eq!(poll_once(f.as_mut(), &waker1.waker()), Poll::Pending);
+    }
+    let mut surviving = pin!(reader.wait_network_change(0));
+    assert_eq!(
+        poll_once(surviving.as_mut(), &waker2.waker()),
+        Poll::Pending
+    );
+
+    let before_w1 = waker1.count();
+    let before_w2 = waker2.count();
+    writer.notify_network_change();
+    assert_eq!(waker1.count(), before_w1);
+    assert_eq!(waker2.count(), before_w2 + 1);
+    assert_eq!(
+        poll_once(surviving.as_mut(), &waker2.waker()),
+        Poll::Ready(Some(1))
+    );
+}
+
+#[test]
+fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
+    let (writer, reader) = shared_address_table::<TestLink>();
+    let writer_clone = writer.clone();
+    let source = writer.register_source();
+    let local = addr("192.168.1.10:40000");
+
+    let w1 = WakeCounter::new();
+    let w2 = WakeCounter::new();
+    let w3 = WakeCounter::new();
+
+    let mut wait_l1 = pin!(reader.wait_network_change(0));
+    let mut wait_l2 = pin!(reader.wait_external_change(&local, 0));
+    let mut wait_l3 = pin!(reader.wait_published_change(0));
+
+    assert_eq!(poll_once(wait_l1.as_mut(), &w1.waker()), Poll::Pending);
+    assert_eq!(poll_once(wait_l2.as_mut(), &w2.waker()), Poll::Pending);
+    assert_eq!(poll_once(wait_l3.as_mut(), &w3.waker()), Poll::Pending);
+
+    // Dropping one writer clone does not close the table.
+    drop(writer_clone);
+    assert_eq!(w1.count(), 0);
+    assert_eq!(w2.count(), 0);
+    assert_eq!(w3.count(), 0);
+
+    // Dropping the last writer closes Layer 1 immediately (no one can signal
+    // further network changes), while Layer 2 and Layer 3 stay open as long as
+    // a source registration remains alive.
+    drop(writer);
+    assert_eq!(w1.count(), 1);
+    assert_eq!(poll_once(wait_l1.as_mut(), &w1.waker()), Poll::Ready(None));
+    assert_eq!(w2.count(), 0);
+    assert_eq!(w3.count(), 0);
+
+    // The remaining source can still push a final update before being dropped.
+    source.apply(ExternalAddressChange::Observed {
+        local,
+        external: addr("203.0.113.7:40000"),
+    });
+    assert_eq!(w2.count(), 1);
+    assert_eq!(w3.count(), 1);
+    assert_eq!(
+        poll_once(wait_l2.as_mut(), &w2.waker()),
+        Poll::Ready(Some(1))
+    );
+    assert_eq!(
+        poll_once(wait_l3.as_mut(), &w3.waker()),
+        Poll::Ready(Some(1))
+    );
+
+    // Re-arm Layer 2 and Layer 3 waits at version 1, then drop the last source.
+    let mut wait_l2_next = pin!(reader.wait_external_change(&local, 1));
+    let mut wait_l3_next = pin!(reader.wait_published_change(1));
+    assert_eq!(poll_once(wait_l2_next.as_mut(), &w2.waker()), Poll::Pending);
+    assert_eq!(poll_once(wait_l3_next.as_mut(), &w3.waker()), Poll::Pending);
+
+    drop(source);
+
+    // Layer 2 & 3 had clearing changes (version -> 2), so they observe Some(2)
+    // first before closing.
+    assert_eq!(
+        poll_once(wait_l2_next.as_mut(), &w2.waker()),
+        Poll::Ready(Some(2))
+    );
+    assert_eq!(
+        poll_once(wait_l3_next.as_mut(), &w3.waker()),
+        Poll::Ready(Some(2))
+    );
+
+    // Subsequent waits at the latest version immediately resolve to None.
+    assert_eq!(
+        poll_once(pin!(reader.wait_network_change(0)), Waker::noop()),
+        Poll::Ready(None)
+    );
+    assert_eq!(
+        poll_once(pin!(reader.wait_external_change(&local, 2)), Waker::noop()),
+        Poll::Ready(None)
+    );
+    assert_eq!(
+        poll_once(pin!(reader.wait_published_change(2)), Waker::noop()),
+        Poll::Ready(None)
+    );
+}

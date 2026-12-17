@@ -1,4 +1,5 @@
-//! Where the local end of a link is seen from outside.
+//! Where the local end of a link is seen from outside, and the shared
+//! address state built from those observations.
 //!
 //! A host behind a NAT does not know the address its datagrams have once
 //! they have crossed it: that is the address a peer, or a server somewhere
@@ -6,6 +7,20 @@
 //! each local end of the links it serves, the external address seen from
 //! the observation point it watches, and when that address no longer holds,
 //! as [`ExternalAddressChange`]s.
+//!
+//! Beyond the source trait itself, this crate provides three decoupled query
+//! and notification layers plus a shared implementation and driver:
+//!
+//! - [`network_change`]: Layer 1 ([`network_change::LocalNetworkChanges`]) for
+//!   host-local network changes, isolated from remote external observations;
+//! - [`external_lookup`]: Layer 2 ([`external_lookup::ExternalAddressLookup`])
+//!   for per-local-end external address queries and targeted wakeups;
+//! - [`published`]: Layer 3 ([`published::PublishedCandidateAddresses`]) for
+//!   the acceptor's deduplicated set of publishable candidate addresses;
+//! - [`shared`]: a reader/writer-separated table isolating multiple
+//!   observation sources with cancel-safe wait futures;
+//! - [`driver`]: a host-spawned driver future feeding an
+//!   [`ExternalAddressSource`] into a [`shared::SourceRegistration`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -13,6 +28,14 @@
 use core::{fmt, future::Future};
 
 use sakuya_link::Link;
+
+pub mod driver;
+pub mod external_lookup;
+pub mod network_change;
+pub mod published;
+pub mod shared;
+#[cfg(test)]
+mod test_support;
 
 /// A change of the external address of one local end of the links of type
 /// `L`, as an [`ExternalAddressSource`] reports it.
