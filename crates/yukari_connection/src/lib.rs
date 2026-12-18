@@ -82,9 +82,9 @@ pub mod driver_declarations {
     pub use crate::negotiation_driver::{NegotiateYukari, ScheduleYukariNegotiation};
     #[nitori_driver::reexport_declarations(Reaction)]
     pub use crate::retention_driver::{
-        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLogicalPathEnding,
-        ObserveLogicalPathStarted, ObserveRetentionAbandon, ObserveValidationFailed,
-        ObserveValidationOutcome, WakeYukariOnClose,
+        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkPathEnding,
+        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObserveRetentionAbandon,
+        ObserveValidationFailed, ObserveValidationOutcome, WakeYukariOnClose,
     };
     #[nitori_driver::reexport_declarations(Build, Component)]
     pub use crate::retention_driver::{RetentionAbandonError, YukariCloseActor};

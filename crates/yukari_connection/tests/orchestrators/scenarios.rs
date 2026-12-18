@@ -342,7 +342,7 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
         let (client_handle, client_binding_driver) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
             .unwrap();
-        let client_handle = Arc::new(client_handle);
+        let client_handle = Rc::new(client_handle);
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
@@ -388,7 +388,7 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             server_conn.clone(),
             server_table.reader.clone(),
         ));
-        let connect_handle = Arc::clone(&client_handle);
+        let connect_handle = Rc::clone(&client_handle);
         let client_orch_task = tokio::task::spawn_local(drive_client_orchestrator(
             client_conn.clone(),
             OrchestratorConfig::standard(),
@@ -396,7 +396,7 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             client_table.reader.clone(),
             move |local, peer| {
                 assert_eq!(local, client_addr);
-                let handle = Arc::clone(&connect_handle);
+                let handle = Rc::clone(&connect_handle);
                 async move {
                     handle
                         .connect(peer, target())
@@ -611,7 +611,7 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             let (client_handle, client_binding_driver) = client_endpoint
                 .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
                 .unwrap();
-            let client_handle = Arc::new(client_handle);
+            let client_handle = Rc::new(client_handle);
 
             let mut tasks = vec![
                 tokio::task::spawn_local(server_reflow),
@@ -651,7 +651,7 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                     server_conn.clone(),
                     server_stub.clone(),
                 ));
-            let connect_handle = Arc::clone(&client_handle);
+            let connect_handle = Rc::clone(&client_handle);
             let client_task = tokio::task::spawn_local(drive_client_orchestrator::<
                 _,
                 NoAddressLink,
@@ -666,7 +666,7 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 client_stub.clone(),
                 client_stub.clone(),
                 move |_local, peer| {
-                    let handle = Arc::clone(&connect_handle);
+                    let handle = Rc::clone(&connect_handle);
                     async move {
                         handle
                             .connect(peer, target())

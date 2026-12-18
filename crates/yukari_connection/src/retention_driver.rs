@@ -7,34 +7,40 @@ use std::sync::Arc;
 use nitori_driver::{
     component::{ArgsOf, Build, Component, Part as DriverPart, PartList},
     id::Numbered,
-    need::{At, Cap, Defer, Mut, Pos, Ref, Requests, SequentialNeeds, View, WakerOf},
+    need::{
+        At, Cap, Defer, Members, Mut, OwnKey, Pos, Ref, Requests, SequentialNeeds, Under, View,
+        WakerOf,
+    },
     nitori_hetero::{List, list::List0, list_pat},
     react::{NodeEnding, NodeStarted, Reaction},
     request::NodeRequest,
     structure::KeyAddress,
 };
 use sakuya_connection::{
-    clock::InstantOf,
+    clock::{InstantOf, LinkIdOf},
     error::{ConnectionErrorPosition, ConnectionErrorsOf},
     kind::{self, ConnectionRequest, PathEntryKey, RetentionStart},
+    role::ActiveLinkPath,
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
     v1::{
-        Choices,
+        Choices, CloseCauseOf,
         close::{
-            LocalCloseCause,
+            CloseReasonRecord, LocalCloseCause,
             roles_driver::{CloseDisposition, CloseFromAnyNode},
         },
         close_request::DatagramAcceptance,
         component_events::CloseReasonWritten,
+        driver_declarations::PacketNumbers,
         path_validation::{
             AdditionalPathValidationFailed, PathValidationOutcome, ValidationOutcomeReached,
         },
+        send::PendingProbePings,
     },
 };
 use sakuya_stream_v1::connection::CloseReason;
 use sakuya_wire::parts::{Alternative, PartsError};
-use sakuya_wire_multipath::path_id::PathId;
+use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 
 use crate::{
@@ -143,6 +149,60 @@ where
         outcome: PathValidationOutcome,
     ) {
         state.on_path_validation_failed(key.0, outcome);
+    }
+}
+
+/// Observes link path teardown to abandon an opening candidate logical path
+/// once its last candidate link path ends without ever validating.
+pub struct ObserveLinkPathEnding<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeEnding<kind::LinkPath<T, P>>> for ObserveLinkPathEnding<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + ConnectionErrorsOf + 'static,
+{
+    type Needs = List![
+        Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
+        OwnKey<LinkIdOf<T>>,
+        Ref<PathEntryKey<P>>,
+        Under<PathEntryKey<P>, Ref<ActiveLinkPath<LinkIdOf<T>>>>,
+        Under<PacketNumbers, List![OwnKey<LinkIdOf<T>>, Ref<PendingProbePings>]>,
+        Mut<YukariStateOf<T>>,
+        Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+    ];
+
+    fn run<I: Pos>(
+        list_pat![close_reason, own_link, key, sides, links, state, requests]: View<
+            '_,
+            Self::Needs,
+            I,
+        >,
+        (): (),
+    ) {
+        if close_reason.is_written() {
+            return;
+        }
+        let has_inactive_send_side = sides
+            .iter()
+            .next()
+            .is_some_and(|(_, active)| active.link().is_none());
+        if !has_inactive_send_side {
+            return;
+        }
+        let has_other_links = links.iter().any(|(_, list_pat![id, _])| *id != own_link);
+        if has_other_links {
+            return;
+        }
+        if state.on_opening_candidates_exhausted(key.0) {
+            requests.push(NodeRequest::new(
+                KeyAddress::here(),
+                ConnectionRequest::AbandonPath {
+                    path: key.0,
+                    error: PATH_UNSTABLE_OR_POOR,
+                },
+            ));
+        }
     }
 }
 

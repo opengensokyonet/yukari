@@ -201,3 +201,82 @@ fn frame_source_only_one_rtt_and_error_codes_match() {
     assert_eq!(wrong_lvl.code(), TransportErrorCode::PROTOCOL_VIOLATION);
     assert_eq!(wrong_lvl.frame_type(), Some(ft.get()));
 }
+
+#[test]
+fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths() {
+    let clock = TestClock::default();
+    let mut client: YukariState<TestInstant> = YukariState::new(YukariArgs::client(
+        limit(8),
+        ProbeQuotaConfig::standard(),
+        AddressFilterPolicy::default(),
+    ));
+    client.finish_negotiation(
+        Role::Client,
+        NegotiationState::Enabled {
+            max_candidate_addresses: limit(8),
+        },
+        TestInstant::ZERO,
+    );
+    client.drain_events();
+
+    let entity_addr: SocketAddr = "198.51.100.10:443".parse().unwrap();
+    let client_addr: SocketAddr = "203.0.113.5:5000".parse().unwrap();
+    let addrs = PairAddresses::V4 {
+        entity: match entity_addr {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => unreachable!(),
+        },
+        client: match client_addr {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => unreachable!(),
+        },
+    };
+
+    assert!(!client.on_opening_candidates_exhausted(PathId::ZERO));
+    assert!(!client.on_opening_candidates_exhausted(PathId::new(1)));
+
+    let p1 = PathId::new(1);
+    let p2 = PathId::new(2);
+    {
+        let c = client.client_mut().unwrap();
+        for pid in [p1, p2] {
+            c.pairing
+                .begin_pair(
+                    pid,
+                    addrs,
+                    Reachability::Open,
+                    VarInt::from(1u8),
+                    &mut c.quota,
+                    &clock,
+                    TestInstant::ZERO,
+                )
+                .unwrap();
+        }
+    }
+    client.record_client_pair_started(p1, entity_addr);
+    client.record_client_pair_started(p2, entity_addr);
+
+    // Validated path must not be treated as opening-exhausted.
+    client.on_path_validated(p1);
+    client.drain_events();
+    assert!(!client.on_opening_candidates_exhausted(p1));
+    assert!(client.drain_events().is_empty());
+
+    // Unvalidated tracked path transitions to abandoned and wakes observers.
+    let flag = Arc::new(TestWake::default());
+    client.register_observer_waker(&Waker::from(Arc::clone(&flag)));
+    assert!(client.on_opening_candidates_exhausted(p2));
+    assert!(flag.0.load(Ordering::Relaxed));
+    assert!(!client.client().unwrap().tracked_paths.contains(&p2));
+    assert!(client.client().unwrap().pairing.is_abandoned(p2));
+    assert_eq!(
+        client.drain_events(),
+        [YukariMechanismEvent::PathAbandoned {
+            path_id: p2,
+            error: Some(sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR),
+        }]
+    );
+
+    // Idempotent once already abandoned.
+    assert!(!client.on_opening_candidates_exhausted(p2));
+}

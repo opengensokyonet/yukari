@@ -296,7 +296,7 @@ where
             .next(|list_pat![_closing, _state, sources, _clock, _requests]| {
                 let args = sources.args();
                 (
-                    args.config().clone(),
+                    *args.config(),
                     args.network_changes().clone(),
                     args.external_lookup().clone(),
                 )

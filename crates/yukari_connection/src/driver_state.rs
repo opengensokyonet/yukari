@@ -99,6 +99,7 @@ pub(crate) struct ClientMechanismState<I> {
     pub(crate) address_filter: AddressFilterPolicy,
     pub(crate) path_entities: BTreeMap<PathId, SocketAddr>,
     pub(crate) tracked_paths: BTreeSet<PathId>,
+    pub(crate) validated_paths: BTreeSet<PathId>,
 }
 
 /// Entity-side protocol state active once Yukari is negotiated on a server.
@@ -251,6 +252,7 @@ impl<I, Local> YukariState<I, Local> {
                             address_filter: args.address_filter(),
                             path_entities: BTreeMap::new(),
                             tracked_paths: BTreeSet::new(),
+                            validated_paths: BTreeSet::new(),
                         });
                     }
                     Role::Server => {
@@ -349,6 +351,7 @@ impl<I, Local> YukariState<I, Local> {
         if let Some(client) = self.client_mut() {
             client.path_entities.insert(path_id, entity_addr);
             client.tracked_paths.insert(path_id);
+            client.validated_paths.remove(&path_id);
         }
     }
 
@@ -453,6 +456,7 @@ impl<I, Local> YukariState<I, Local> {
                 .on_path_abandoned(path_id, code, current_max_generation);
         }
         client.tracked_paths.remove(&path_id);
+        client.validated_paths.remove(&path_id);
         self.push_event(YukariMechanismEvent::PathAbandoned { path_id, error });
     }
 
@@ -464,6 +468,7 @@ impl<I, Local> YukariState<I, Local> {
             return;
         };
         if client.tracked_paths.contains(&path_id) {
+            client.validated_paths.insert(path_id);
             self.push_event(YukariMechanismEvent::PathValidated { path_id });
         }
     }
@@ -484,11 +489,27 @@ impl<I, Local> YukariState<I, Local> {
                 .pairing
                 .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
             client.tracked_paths.remove(&path_id);
+            client.validated_paths.remove(&path_id);
             self.push_event(YukariMechanismEvent::PathAbandoned {
                 path_id,
                 error: Some(PATH_UNSTABLE_OR_POOR),
             });
         }
+    }
+
+    pub(crate) fn on_opening_candidates_exhausted(&mut self, path_id: PathId) -> bool {
+        if path_id == PathId::ZERO {
+            return false;
+        }
+        let Some(client) = self.client_mut() else {
+            return false;
+        };
+        if !client.tracked_paths.contains(&path_id) || client.validated_paths.contains(&path_id) {
+            return false;
+        }
+        client.tracked_paths.remove(&path_id);
+        self.on_path_validation_failed(path_id, PathValidationOutcome::AddressFailed);
+        true
     }
 
     pub(crate) fn on_logical_path_started(
@@ -512,6 +533,7 @@ impl<I, Local> YukariState<I, Local> {
                 client.pairing.on_path_retired(path_id);
                 client.path_entities.remove(&path_id);
                 client.tracked_paths.remove(&path_id);
+                client.validated_paths.remove(&path_id);
                 self.push_event(YukariMechanismEvent::PathRetired { path_id });
             }
             MechanismPhase::Entity(entity) => {

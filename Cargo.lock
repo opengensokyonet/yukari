@@ -1233,10 +1233,12 @@ dependencies = [
  "nitori_clock_tokio",
  "nitori_crypto",
  "nitori_crypto_aws_lc",
+ "nitori_driver",
  "nitori_hetero",
  "nitori_io",
  "nitori_sync",
  "sakuya_connection",
+ "sakuya_connection_multipath",
  "sakuya_datagram_routing_v1",
  "sakuya_endpoint_v1",
  "sakuya_link",
@@ -1246,10 +1248,14 @@ dependencies = [
  "sakuya_v1_test_client",
  "sakuya_v1_test_server",
  "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_multipath",
  "sakuya_wire_v1",
  "snafu",
  "tokio",
  "yukari_address",
+ "yukari_connection",
+ "yukari_wire",
 ]
 
 [[package]]

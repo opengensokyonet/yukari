@@ -57,9 +57,10 @@ use crate::{
     local_addr::LocalSocketAddr,
     negotiation_driver::{NegotiateYukari, ScheduleYukariNegotiation, YukariNegotiationCheck},
     retention_driver::{
-        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLogicalPathEnding,
-        ObserveLogicalPathStarted, ObserveRetentionAbandon, ObserveValidationFailed,
-        ObserveValidationOutcome, RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
+        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkPathEnding,
+        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObserveRetentionAbandon,
+        ObserveValidationFailed, ObserveValidationOutcome, RetentionAbandonError,
+        WakeYukariOnClose, YukariCloseActor,
     },
     sending::{GatherYukariControl, WriteYukariControl, YukariControlPending},
 };
@@ -141,6 +142,7 @@ nitori_driver::part! {
             kind::LinkPath<T, P>: [
                 ValidationOutcomeReached => ObserveValidationOutcome<T, P>,
                 AdditionalPathValidationFailed => ObserveValidationFailed<T, P>,
+                NodeEnding<kind::LinkPath<T, P>> => ObserveLinkPathEnding<T, P>,
             ],
         ];
     }

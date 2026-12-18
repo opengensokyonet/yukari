@@ -51,7 +51,7 @@ use nitori_sync::MutexSynchronization;
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
     kind::Open,
-    v1::{self, application_handles::connection::ConnectionHandle, retry::ContinueOnRetry},
+    v1::{self, retry::ContinueOnRetry},
 };
 use sakuya_connection_multipath::{
     self as mp, MultipathChoices, MultipathConnectionArgs,
