@@ -1,6 +1,8 @@
 //! `REQUEST_PAIRING` upgrade-only state and entity/client pairing cores.
 
 use core::net::SocketAddr;
+use core::ops::Sub;
+use core::time::Duration;
 use std::collections::BTreeMap;
 
 use nitori_clock::MonotonicClock;
@@ -75,15 +77,25 @@ impl RequestPairingSender {
         }
     }
 
+    /// Peeks at a pending `REQUEST_PAIRING` frame without marking it in flight.
+    pub const fn peek_pending_frame(&self) -> Option<RequestPairingFrame> {
+        if !matches!(self.transmission, RequestTransmission::PendingSend) {
+            return None;
+        }
+        Some(RequestPairingFrame::new(matches!(
+            self.level,
+            PairingRequestLevel::Required
+        )))
+    }
+
     /// Takes a pending `REQUEST_PAIRING` frame to transmit and marks it in
     /// flight.
     pub fn take_pending_frame(&mut self) -> Option<RequestPairingFrame> {
-        if self.transmission != RequestTransmission::PendingSend {
-            return None;
-        }
-        let required = self.level == PairingRequestLevel::Required;
-        self.transmission = RequestTransmission::InFlight { required };
-        Some(RequestPairingFrame::new(required))
+        let frame = self.peek_pending_frame()?;
+        self.transmission = RequestTransmission::InFlight {
+            required: frame.is_required(),
+        };
+        Some(frame)
     }
 
     /// Marks `frame` acknowledged if it matches the currently in-flight level.
@@ -301,6 +313,32 @@ impl<Local> EntityPairingCore<Local> {
         Local: Clone,
         C: MonotonicClock,
     {
+        self.on_pair_path_with(
+            frame,
+            path_status,
+            published,
+            quota,
+            filter,
+            now,
+            |at, by| clock.checked_add(at, by),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_pair_path_with<I>(
+        &mut self,
+        frame: &PairPathFrame,
+        path_status: EntityPathStatus,
+        published: &PublishTable<Local>,
+        quota: &mut ProbeTokenBucket<I>,
+        filter: &AddressFilterPolicy,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
+    where
+        Local: Clone,
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
         let path_id = frame.path_id().get();
         if path_id == PathId::ZERO {
             return Err(PairPathProtocolError::InitialPathForbidden {
@@ -347,7 +385,7 @@ impl<Local> EntityPairingCore<Local> {
                 let Some(local) = candidate.local.clone() else {
                     return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
                 };
-                match quota.try_charge_entity(clock, now) {
+                match quota.try_charge_entity_with(now, checked_add) {
                     Ok(prepayment) => Ok(EntityPairAction::ActiveProbe {
                         path_id,
                         local,
@@ -472,6 +510,31 @@ impl ClientPairingCore {
     where
         C: MonotonicClock,
     {
+        self.begin_pair_with(
+            path_id,
+            addresses,
+            reachability,
+            candidate_generation,
+            quota,
+            now,
+            |at, by| clock.checked_add(at, by),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_pair_with<I>(
+        &mut self,
+        path_id: PathId,
+        addresses: PairAddresses,
+        reachability: Reachability,
+        candidate_generation: VarInt,
+        quota: &mut ProbeTokenBucket<I>,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<ProbePrepayment, BeginPairError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
         if path_id == PathId::ZERO {
             return Err(BeginPairError::InitialPathForbidden {
                 source: InitialPathForbiddenError,
@@ -481,7 +544,7 @@ impl ClientPairingCore {
             return Err(BeginPairError::DuplicatePathId { path_id });
         }
         let prepayment = quota
-            .try_charge_client(clock, now, reachability)
+            .try_charge_client_with(now, reachability, checked_add)
             .context(begin_pair_error::QuotaExhaustedSnafu)?;
         self.records.insert(
             path_id,
@@ -492,6 +555,18 @@ impl ClientPairingCore {
             },
         );
         Ok(prepayment)
+    }
+
+    /// Peeks at the next pending `PAIR_PATH` frame without marking it in flight.
+    pub fn peek_pending_frame(&self) -> Option<PairPathFrame> {
+        let (&path_id, record) = self
+            .records
+            .iter()
+            .find(|(_, rec)| rec.state == PairFrameState::PendingSend)?;
+        Some(PairPathFrame::new(
+            VarIntField::shortest(path_id),
+            record.addresses,
+        ))
     }
 
     /// Takes the next pending `PAIR_PATH` frame and marks it in flight.

@@ -18,10 +18,13 @@ bytes = "1.12.1"
 futures-core = { version = "0.3.34", default-features = false }
 kasen_handshake = { git = "https://github.com/opengensokyonet/kasen", rev = "97c36f4da6bae2fae8a3b600099eb362b4f76f12", default-features = false }
 nitori_bytes = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
+nitori_call = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 nitori_clock = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af" }
 nitori_clock_tokio = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af" }
 nitori_crypto = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af" }
 nitori_crypto_aws_lc = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af" }
+nitori_driver = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
+nitori_driver_timer = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 nitori_hetero = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 nitori_io = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }
 nitori_sync = { git = "https://github.com/opengensokyonet/nitori", rev = "2cfac477e6e2129ffd56d91d45a18df85ed280af", default-features = false }

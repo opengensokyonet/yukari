@@ -343,18 +343,15 @@ impl<Local> PublishTable<Local> {
         Ok(())
     }
 
-    /// Takes the lowest-index pending candidate or withdraw frame and marks
-    /// that slot in flight at its current generation.
-    pub fn take_pending_frame(&mut self) -> Option<OutboundCandidateFrame> {
-        let (&idx, slot) = self
-            .slots
-            .iter_mut()
-            .find(|(_, slot)| slot.transmission == SlotTransmission::PendingSend)?;
+    fn build_pending_frame(
+        idx: u64,
+        slot: &PublishedSlot<Local>,
+    ) -> Option<OutboundCandidateFrame> {
         // invariant: `idx` was checked against `peer_limit` (`<= VarInt::MAX`).
         let index_var = VarInt::new(idx).ok()?;
         let index_field = VarIntField::shortest(index_var);
         let gen_field = VarIntField::shortest(slot.generation);
-        let frame = match &slot.candidate {
+        Some(match &slot.candidate {
             Some(candidate) => OutboundCandidateFrame::Candidate(CandidateAddressFrame::new(
                 candidate.reachability,
                 index_field,
@@ -365,7 +362,27 @@ impl<Local> PublishTable<Local> {
                 index_field,
                 gen_field,
             )),
-        };
+        })
+    }
+
+    /// Peeks at the lowest-index pending candidate or withdraw frame without
+    /// advancing its state to in flight.
+    pub fn peek_pending_frame(&self) -> Option<OutboundCandidateFrame> {
+        let (&idx, slot) = self
+            .slots
+            .iter()
+            .find(|(_, slot)| slot.transmission == SlotTransmission::PendingSend)?;
+        Self::build_pending_frame(idx, slot)
+    }
+
+    /// Takes the lowest-index pending candidate or withdraw frame and marks
+    /// that slot in flight at its current generation.
+    pub fn take_pending_frame(&mut self) -> Option<OutboundCandidateFrame> {
+        let (&idx, slot) = self
+            .slots
+            .iter_mut()
+            .find(|(_, slot)| slot.transmission == SlotTransmission::PendingSend)?;
+        let frame = Self::build_pending_frame(idx, slot)?;
         slot.transmission = SlotTransmission::InFlight {
             generation: slot.generation,
         };
@@ -528,10 +545,13 @@ mod tests {
             )
             .unwrap();
 
+        let peeked = table.peek_pending_frame().unwrap();
         let first = match table.take_pending_frame().unwrap() {
             OutboundCandidateFrame::Candidate(f) => f,
             OutboundCandidateFrame::Withdraw(_) => panic!("expected candidate frame"),
         };
+        assert_eq!(peeked, OutboundCandidateFrame::Candidate(first));
+        assert_eq!(table.peek_pending_frame(), None);
         assert_eq!(first.generation().get(), VarInt::from(1u8));
         assert!(!table.has_pending_frames());
 

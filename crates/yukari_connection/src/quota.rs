@@ -348,6 +348,14 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
+        self.refill_with(now, |at, by| clock.checked_add(at, by));
+    }
+
+    pub(crate) fn refill_with(
+        &mut self,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
         if now <= self.last_refill {
             return;
         }
@@ -381,7 +389,7 @@ where
         let secs = u64::try_from(consumed_nanos / 1_000_000_000).unwrap_or(u64::MAX);
         let subsec_nanos = (consumed_nanos % 1_000_000_000) as u32;
         let consumed = Duration::new(secs, subsec_nanos);
-        self.last_refill = clock.checked_add(self.last_refill, consumed).unwrap_or(now);
+        self.last_refill = checked_add(self.last_refill, consumed).unwrap_or(now);
     }
 
     /// Refills the bucket to full capacity and advances the refill baseline to
@@ -410,7 +418,16 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.refill(clock, now);
+        self.try_charge_client_with(now, reachability, |at, by| clock.checked_add(at, by))
+    }
+
+    pub(crate) fn check_charge_client_with(
+        &mut self,
+        now: I,
+        reachability: Reachability,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<u64, QuotaExhaustedError> {
+        self.refill_with(now, checked_add);
         let prepaid = self.config.prepaid_per_probe();
         let reserve = self.config.reserve().for_reachability(reachability);
         // invariant: `ProbeQuotaConfig::new` guarantees `reserve.punch() + prepaid_per_probe` fits in `u64`.
@@ -427,7 +444,17 @@ where
                 required,
             });
         }
-        self.tokens = after_charge;
+        Ok(prepaid)
+    }
+
+    pub(crate) fn try_charge_client_with(
+        &mut self,
+        now: I,
+        reachability: Reachability,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<ProbePrepayment, QuotaExhaustedError> {
+        let prepaid = self.check_charge_client_with(now, reachability, checked_add)?;
+        self.tokens -= prepaid;
         Ok(ProbePrepayment { bytes: prepaid })
     }
 
@@ -445,7 +472,15 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.refill(clock, now);
+        self.try_charge_entity_with(now, |at, by| clock.checked_add(at, by))
+    }
+
+    pub(crate) fn try_charge_entity_with(
+        &mut self,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<ProbePrepayment, QuotaExhaustedError> {
+        self.refill_with(now, checked_add);
         let prepaid = self.config.prepaid_per_probe();
         let Some(after_charge) = self.tokens.checked_sub(prepaid) else {
             return Err(QuotaExhaustedError {
@@ -462,7 +497,15 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.refill(clock, now);
+        self.available_bytes_with(now, |at, by| clock.checked_add(at, by))
+    }
+
+    pub(crate) fn available_bytes_with(
+        &mut self,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> u64 {
+        self.refill_with(now, checked_add);
         self.tokens
     }
 
@@ -472,12 +515,8 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.refill(clock, now);
-        let prepaid = self.config.prepaid_per_probe();
-        let reserve = self.config.reserve().for_reachability(reachability);
-        self.tokens
-            .checked_sub(prepaid)
-            .is_some_and(|after| after >= reserve)
+        self.check_charge_client_with(now, reachability, |at, by| clock.checked_add(at, by))
+            .is_ok()
     }
 
     /// Refills up to `now` and returns whether an entity active probe would
@@ -497,10 +536,17 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
+        self.next_refill_at_with(|at, by| clock.checked_add(at, by))
+    }
+
+    pub(crate) fn next_refill_at_with(
+        &self,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Option<I> {
         if self.tokens >= self.config.capacity() {
             None
         } else {
-            clock.checked_add(self.last_refill, self.config.refill_interval())
+            checked_add(self.last_refill, self.config.refill_interval())
         }
     }
 

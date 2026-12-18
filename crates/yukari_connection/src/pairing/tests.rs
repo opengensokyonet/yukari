@@ -794,3 +794,47 @@ fn path_retirement_and_bounded_withdrawn_blocks_prevent_unbounded_growth() {
     assert!(!client.is_withdrawn_blocked(addrs2.entity(), VarInt::from(3u8)));
     assert!(client.is_withdrawn_blocked(addrs3.entity(), VarInt::from(5u8)));
 }
+
+#[test]
+fn peek_pending_frame_does_not_mark_in_flight() {
+    let mut sender = RequestPairingSender::new();
+    assert_eq!(sender.peek_pending_frame(), None);
+    sender.request(false);
+    assert_eq!(
+        sender.peek_pending_frame(),
+        Some(RequestPairingFrame::OPTIONAL)
+    );
+    assert_eq!(
+        sender.peek_pending_frame(),
+        Some(RequestPairingFrame::OPTIONAL)
+    );
+    assert_eq!(
+        sender.take_pending_frame(),
+        Some(RequestPairingFrame::OPTIONAL)
+    );
+    assert_eq!(sender.peek_pending_frame(), None);
+
+    let clock = TestClock::default();
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
+    let mut client = ClientPairingCore::new();
+    assert_eq!(client.peek_pending_frame(), None);
+    let addrs = pair_addrs("198.51.100.1:5000", "5.5.5.5:1000");
+    client
+        .begin_pair(
+            PathId::new(1),
+            addrs,
+            Reachability::Open,
+            VarInt::from(1u8),
+            &mut quota,
+            &clock,
+            TestInstant::ZERO,
+        )
+        .unwrap();
+    let expected = pair_frame(1, "198.51.100.1:5000", "5.5.5.5:1000");
+    assert_eq!(client.peek_pending_frame(), Some(expected));
+    assert_eq!(client.peek_pending_frame(), Some(expected));
+    assert!(client.has_pending_frames());
+    assert_eq!(client.take_pending_frame(), Some(expected));
+    assert_eq!(client.peek_pending_frame(), None);
+    assert!(!client.has_pending_frames());
+}

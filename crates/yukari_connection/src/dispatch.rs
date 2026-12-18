@@ -1,0 +1,218 @@
+//! Incoming Yukari frame dispatch during packet loan processing.
+
+use core::marker::PhantomData;
+
+use nitori_driver::{
+    capability::{Contribute, DispatchRun},
+    need::{Clock, Members, Mut, Pos, Ref, Requests, Under, View},
+    nitori_hetero::{List, list_pat},
+    request::NodeRequest,
+    structure::KeyAddress,
+};
+use sakuya_connection::{
+    clock::{ConnectionChoices, InstantOf},
+    dispatch::{DispatchFacts, FrameReceivers},
+    error::{ConnectionErrorOf, ConnectionErrorPosition, ConnectionErrorsOf},
+    kind::{self, ConnectionRequest},
+    share::{LinkPathIdentifierOf, LogicalPathKeys},
+    start::PartStarts,
+    v1::{Choices, close_request::DatagramAcceptance, common_choices::CommonSide},
+};
+use sakuya_connection_multipath::{
+    MultipathChoices,
+    paths::{PathIdStatus, PathTableOf, State as PathState},
+};
+use sakuya_wire::parts::{Alternative, PartsError};
+use sakuya_wire_multipath::path_id::PathId;
+use sakuya_wire_v1::frame::set::FrameKind;
+use yukari_wire::frame::{Frame, FrameTypeValue};
+
+use crate::{
+    Part,
+    candidate_table::TableUpdate,
+    driver_state::{EntityActiveProbe, YukariMechanismEvent, YukariStateOf},
+    error::ConnectionError,
+    pairing::{EntityPairAction, EntityPathStatus},
+};
+
+type Facts<T, P> = DispatchFacts<InstantOf<T>, LinkPathIdentifierOf<T, P>>;
+
+/// Frame receiver contribution for the Yukari protocol part.
+pub struct ReceiveYukariFrames<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Contribute<FrameReceivers> for ReceiveYukariFrames<T, P>
+where
+    T: Choices<Host: MultipathChoices, Clock: 'static>,
+    P: LogicalPathKeys + PartStarts<T, P> + ConnectionErrorsOf + 'static,
+{
+    type Needs = List![
+        Mut<YukariStateOf<T>>,
+        Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
+        Clock<<T as ConnectionChoices>::Clock>,
+        Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+    ];
+}
+
+impl<T, P>
+    DispatchRun<FrameReceivers, Frame, (&Facts<T, P>, bool), Result<(), ConnectionErrorOf<P>>>
+    for ReceiveYukariFrames<T, P>
+where
+    T: Choices<Host: MultipathChoices, Clock: 'static>,
+    P: LogicalPathKeys<Key = PathId>
+        + PartStarts<T, P>
+        + ConnectionErrorsOf
+        + ConnectionErrorPosition<Part>
+        + 'static,
+    P::ConnectionErrors: Alternative<ConnectionError, <P as ConnectionErrorPosition<Part>>::Index>,
+{
+    fn dispatch_run<I: Pos>(
+        list_pat![state, tables, clock, requests]: View<'_, Self::Needs, I>,
+        frame: Frame,
+        (packet, closing): (&Facts<T, P>, bool),
+    ) -> Result<(), ConnectionErrorOf<P>> {
+        if closing {
+            return Ok(());
+        }
+
+        let inject = |err: ConnectionError| PartsError(P::ConnectionErrors::inject(err));
+        let frame_type = FrameTypeValue::of(frame.type_value())
+            .expect("decoded Yukari frame carries a valid FrameTypeValue");
+        let kind = frame.frame_type();
+
+        if !kind.can_appear_in(packet.level()) {
+            return Err(inject(ConnectionError::FrameWrongEncryptionLevel {
+                frame_type,
+                level: packet.level(),
+            }));
+        }
+
+        if !state.is_enabled() {
+            return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
+        }
+
+        let role = <T::Side as CommonSide>::ROLE;
+        if !kind.receivable_by(role) {
+            return Err(inject(ConnectionError::FrameWrongRole { frame_type, role }));
+        }
+
+        match frame {
+            Frame::CandidateAddress(f) => {
+                let client = state
+                    .client_mut()
+                    .expect("client frame role already checked");
+                match client.candidates.apply_candidate(&f) {
+                    Ok(TableUpdate::Applied) => {
+                        state.push_event(YukariMechanismEvent::CandidatesChanged);
+                    }
+                    Ok(TableUpdate::IgnoredStale) => {}
+                    Err(source) => {
+                        return Err(inject(ConnectionError::SlotIndexOutOfRange {
+                            frame_type,
+                            source,
+                        }));
+                    }
+                }
+            }
+            Frame::WithdrawCandidateAddress(f) => {
+                let client = state
+                    .client_mut()
+                    .expect("client frame role already checked");
+                match client.candidates.apply_withdraw(&f) {
+                    Ok(TableUpdate::Applied) => {
+                        state.push_event(YukariMechanismEvent::CandidatesChanged);
+                    }
+                    Ok(TableUpdate::IgnoredStale) => {}
+                    Err(source) => {
+                        return Err(inject(ConnectionError::SlotIndexOutOfRange {
+                            frame_type,
+                            source,
+                        }));
+                    }
+                }
+            }
+            Frame::RequestPairing(f) => {
+                let client = state
+                    .client_mut()
+                    .expect("client frame role already checked");
+                if client.request_pairing.on_frame(f) {
+                    state.push_event(YukariMechanismEvent::PairingRequested {
+                        required: f.is_required(),
+                    });
+                }
+            }
+            Frame::PairPath(f) => {
+                let Some((_, table)) = tables.iter().next() else {
+                    return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
+                };
+                let Some(paths) = table.paths() else {
+                    return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
+                };
+                let path_id = f.path_id().get();
+                let path_status = if path_id > paths.local_limit() {
+                    EntityPathStatus::ExceedsLocalLimit
+                } else {
+                    match paths.target(path_id) {
+                        PathIdStatus::Held | PathIdStatus::Ended => EntityPathStatus::Abandoned,
+                        PathIdStatus::Unused | PathIdStatus::Live(PathState::Prepared) => {
+                            EntityPathStatus::UnusedOrPrepared
+                        }
+                        PathIdStatus::Live(PathState::Claimed | PathState::Open) => {
+                            EntityPathStatus::OpenedByClientPacket
+                        }
+                    }
+                };
+                let entity = state
+                    .entity_mut()
+                    .expect("entity frame role already checked");
+                let action = entity
+                    .pairing
+                    .on_pair_path_with(
+                        &f,
+                        path_status,
+                        &entity.publish_table,
+                        &mut entity.quota,
+                        &entity.address_filter,
+                        packet.at(),
+                        |at, by| clock.checked_add(at, by),
+                    )
+                    .map_err(|source| {
+                        inject(ConnectionError::PairPathProtocol { frame_type, source })
+                    })?;
+                match action {
+                    EntityPairAction::Ignore
+                    | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
+                    EntityPairAction::AbandonPath { path_id, error } => {
+                        if entity.started_paths.contains(&path_id) {
+                            requests.push(NodeRequest::new(
+                                KeyAddress::here(),
+                                ConnectionRequest::AbandonPath {
+                                    path: path_id,
+                                    error,
+                                },
+                            ));
+                        } else {
+                            entity.pending_abandons.insert(path_id, error);
+                        }
+                    }
+                    EntityPairAction::ActiveProbe {
+                        path_id,
+                        local,
+                        client,
+                        prepayment,
+                    } => {
+                        entity.pending_probes.push_back(EntityActiveProbe {
+                            path_id,
+                            local,
+                            client,
+                            prepayment,
+                        });
+                        state.wake_probe();
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

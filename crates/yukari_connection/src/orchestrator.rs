@@ -128,7 +128,15 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.debounce_until = clock.checked_add(now, self.config.network_change_debounce());
+        self.on_local_network_change_with(now, |at, by| clock.checked_add(at, by));
+    }
+
+    pub(crate) fn on_local_network_change_with(
+        &mut self,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
+        self.debounce_until = checked_add(now, self.config.network_change_debounce());
     }
 
     /// Records that pairing on `path_id` toward `entity_addr` was started.
@@ -168,10 +176,12 @@ where
         }
     }
 
-    fn record_backoff<C>(&mut self, clock: &C, entity_addr: SocketAddr, now: I)
-    where
-        C: MonotonicClock<Instant = I>,
-    {
+    fn record_backoff_with(
+        &mut self,
+        entity_addr: SocketAddr,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
         let failures = self
             .backoffs
             .get(&entity_addr)
@@ -181,7 +191,7 @@ where
             self.config.retry_backoff_max(),
             failures,
         );
-        let retry_after = clock.checked_add(now, delay);
+        let retry_after = checked_add(now, delay);
         self.backoffs.insert(
             entity_addr,
             BackoffState {
@@ -206,6 +216,18 @@ where
     ) where
         C: MonotonicClock<Instant = I>,
     {
+        self.on_path_failed_or_abandoned_with(path_id, error, now, |at, by| {
+            clock.checked_add(at, by)
+        });
+    }
+
+    pub(crate) fn on_path_failed_or_abandoned_with(
+        &mut self,
+        path_id: PathId,
+        error: Option<TransportErrorCode>,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
         let probing_addr = self.probing_paths.remove(&path_id);
         let active_addr = self
             .active_paths
@@ -215,7 +237,7 @@ where
         if let Some(entity_addr) = probing_addr.or(active_addr)
             && error != Some(CANDIDATE_ADDRESS_WITHDRAWN)
         {
-            self.record_backoff(clock, entity_addr, now);
+            self.record_backoff_with(entity_addr, now, checked_add);
         }
     }
 
@@ -237,6 +259,20 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
+        self.poll_actions_with(now, candidates, pairing, quota, locals, |at, by| {
+            clock.checked_add(at, by)
+        })
+    }
+
+    pub(crate) fn poll_actions_with(
+        &mut self,
+        now: I,
+        candidates: &CandidateTable,
+        pairing: &ClientPairingCore,
+        quota: &mut ProbeTokenBucket<I>,
+        locals: &[LocalSocketInfo],
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> Vec<ClientOrchestratorAction> {
         let mut actions = Vec::new();
 
         // 1. Complete local network change debounce if elapsed.
@@ -275,7 +311,7 @@ where
             if let Some(active) = self.active_paths.remove(&path_id)
                 && let Some(entity_addr) = active.entity_addr
             {
-                self.record_backoff(clock, entity_addr, now);
+                self.record_backoff_with(entity_addr, now, &mut checked_add);
             }
         }
 
@@ -307,7 +343,7 @@ where
         sorted.sort_by_key(|entry| (orchestrator_priority(entry.reachability), entry.address));
 
         let prepaid = quota.config().prepaid_per_probe();
-        let mut virtual_tokens = quota.available_bytes(clock, now);
+        let mut virtual_tokens = quota.available_bytes_with(now, &mut checked_add);
         let filter = self.config.address_filter();
         let mut deferred_by_quota = false;
 
@@ -371,9 +407,9 @@ where
         }
 
         if deferred_by_quota {
-            self.quota_wait_until = quota.next_refill_at(clock).or_else(|| {
+            self.quota_wait_until = quota.next_refill_at_with(&mut checked_add).or_else(|| {
                 (virtual_tokens < quota.config().capacity())
-                    .then(|| clock.checked_add(now, quota.config().refill_interval()))
+                    .then(|| checked_add(now, quota.config().refill_interval()))
                     .flatten()
             });
         }
