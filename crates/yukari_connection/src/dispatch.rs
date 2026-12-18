@@ -18,10 +18,7 @@ use sakuya_connection::{
     start::PartStarts,
     v1::{Choices, close_request::DatagramAcceptance, common_choices::CommonSide},
 };
-use sakuya_connection_multipath::{
-    MultipathChoices,
-    paths::{PathIdStatus, PathTableOf, State as PathState},
-};
+use sakuya_connection_multipath::{MultipathChoices, paths::PathTableOf};
 use sakuya_wire::parts::{Alternative, PartsError};
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::frame::set::FrameKind;
@@ -30,9 +27,12 @@ use yukari_wire::frame::{Frame, FrameTypeValue};
 use crate::{
     Part,
     candidate_table::TableUpdate,
-    driver_state::{EntityActiveProbe, YukariMechanismEvent, YukariStateOf},
+    driver_state::{
+        EntityActiveProbe, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, PendingReadyPair,
+        YukariMechanismEvent, YukariStateOf, entity_path_status,
+    },
     error::ConnectionError,
-    pairing::{EntityPairAction, EntityPathStatus},
+    pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
 };
 
 type Facts<T, P> = DispatchFacts<InstantOf<T>, LinkPathIdentifierOf<T, P>>;
@@ -148,26 +148,86 @@ where
                 let Some(paths) = table.paths() else {
                     return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
                 };
+                state.prune_ended_entity_paths(|id| paths.target(id));
                 let path_id = f.path_id().get();
-                let path_status = if path_id > paths.local_limit() {
-                    EntityPathStatus::ExceedsLocalLimit
-                } else {
-                    match paths.target(path_id) {
-                        PathIdStatus::Held | PathIdStatus::Ended => EntityPathStatus::Abandoned,
-                        PathIdStatus::Unused | PathIdStatus::Live(PathState::Prepared) => {
-                            EntityPathStatus::UnusedOrPrepared
-                        }
-                        PathIdStatus::Live(PathState::Claimed | PathState::Open) => {
-                            EntityPathStatus::OpenedByClientPacket
-                        }
-                    }
-                };
+                let path_status = entity_path_status(paths, path_id);
                 let entity = state
                     .entity_mut()
                     .expect("entity frame role already checked");
-                let action = entity
-                    .pairing
-                    .on_pair_path_with(
+                let map_protocol_err =
+                    |source| inject(ConnectionError::PairPathProtocol { frame_type, source });
+                if path_id == PathId::ZERO || path_status == EntityPathStatus::ExceedsLocalLimit {
+                    entity
+                        .pairing
+                        .record_pair_without_active_probe(&f, path_status, &entity.publish_table)
+                        .map_err(map_protocol_err)?;
+                    return Ok(());
+                }
+                if let Some(seen) = entity.pairing.seen_addresses(path_id) {
+                    if seen != f.addresses() {
+                        return Err(map_protocol_err(
+                            PairPathProtocolError::ConflictingPairPath { path_id },
+                        ));
+                    }
+                    return Ok(());
+                }
+                if let Some(pending) = entity.pending_ready_pairs.get(&path_id) {
+                    if pending.frame.addresses() != f.addresses() {
+                        return Err(map_protocol_err(
+                            PairPathProtocolError::ConflictingPairPath { path_id },
+                        ));
+                    }
+                    return Ok(());
+                }
+
+                if path_status == EntityPathStatus::UnusedOrPrepared
+                    && !entity.started_paths.contains(&path_id)
+                {
+                    if entity
+                        .publish_table
+                        .lookup_current(f.addresses().entity())
+                        .is_none()
+                    {
+                        let action = entity
+                            .pairing
+                            .record_pair_without_active_probe(
+                                &f,
+                                path_status,
+                                &entity.publish_table,
+                            )
+                            .map_err(map_protocol_err)?;
+                        if let EntityPairAction::AbandonPath { path_id, error } = action {
+                            entity.insert_pending_abandon(path_id, error);
+                        }
+                    } else if entity.pending_ready_pairs.len() < MAX_PENDING_READY_PAIRS {
+                        entity.pending_ready_pairs.insert(
+                            path_id,
+                            PendingReadyPair {
+                                frame: f,
+                                received_at: packet.at(),
+                            },
+                        );
+                    } else {
+                        let _ = entity
+                            .pairing
+                            .record_pair_without_active_probe(
+                                &f,
+                                path_status,
+                                &entity.publish_table,
+                            )
+                            .map_err(map_protocol_err)?;
+                    }
+                    return Ok(());
+                }
+
+                let action = if entity.pending_probes.len() >= MAX_PENDING_PROBES {
+                    entity.pairing.record_pair_without_active_probe(
+                        &f,
+                        path_status,
+                        &entity.publish_table,
+                    )
+                } else {
+                    entity.pairing.on_pair_path_with(
                         &f,
                         path_status,
                         &entity.publish_table,
@@ -176,9 +236,9 @@ where
                         packet.at(),
                         |at, by| clock.checked_add(at, by),
                     )
-                    .map_err(|source| {
-                        inject(ConnectionError::PairPathProtocol { frame_type, source })
-                    })?;
+                }
+                .map_err(map_protocol_err)?;
+
                 match action {
                     EntityPairAction::Ignore
                     | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
@@ -192,7 +252,7 @@ where
                                 },
                             ));
                         } else {
-                            entity.pending_abandons.insert(path_id, error);
+                            entity.insert_pending_abandon(path_id, error);
                         }
                     }
                     EntityPairAction::ActiveProbe {

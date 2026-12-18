@@ -350,6 +350,26 @@ impl Harness {
             .flatten()
     }
 
+    pub fn ping_client_path_zero(&self) {
+        self.client_state
+            .borrow_mut()
+            .lend::<RootOf<ClientComposition>, nitori_driver::need::Requests<
+                nitori_driver::request::NodeRequest<
+                    sakuya_connection::kind::Connection<ClientChoices, Parts>,
+                    sakuya_connection::kind::Connection<ClientChoices, Parts>,
+                >,
+            >, _>(
+                &sakuya_connection::v1::driver_declarations::KeyAddress::here(),
+                |requests| {
+                    requests.push(nitori_driver::request::NodeRequest::new(
+                        sakuya_connection::v1::driver_declarations::KeyAddress::here(),
+                        sakuya_connection::kind::ConnectionRequest::PingPath { path: PathId::ZERO },
+                    ));
+                },
+            )
+            .unwrap();
+    }
+
     pub fn client_largest_acked(&self, path: PathId) -> Option<PacketNumber> {
         self.client_state
             .borrow_mut()
@@ -388,6 +408,230 @@ impl Harness {
         client_endpoint.close();
         for task in tasks {
             within("driver task ended", task).await.unwrap();
+        }
+    }
+}
+
+pub fn pair_addrs(
+    entity: SocketAddr,
+    client: SocketAddr,
+) -> yukari_wire::frame::pair_path::PairAddresses {
+    match (entity, client) {
+        (SocketAddr::V4(entity), SocketAddr::V4(client)) => {
+            yukari_wire::frame::pair_path::PairAddresses::V4 { entity, client }
+        }
+        (SocketAddr::V6(entity), SocketAddr::V6(client)) => {
+            yukari_wire::frame::pair_path::PairAddresses::V6 { entity, client }
+        }
+        _ => panic!("mismatched address families"),
+    }
+}
+
+pub struct CustomEndpoints {
+    pub net: MemoryNetwork<TokioClock>,
+    pub server_addr: SocketAddr,
+    pub server_endpoint: Endpoint<InMemory, Server, NoClient>,
+    pub client_endpoint: Endpoint<InMemory, NoServer, Client>,
+    pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory, Client>,
+    pub server_state: SharedDriver<ServerComposition>,
+    pub client_state: SharedDriver<ClientComposition>,
+    pub server_conn: Handle<ServerComposition>,
+    pub client_conn: Handle<ClientComposition>,
+    pub incoming: IncomingStream<InMemory, Server>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl CustomEndpoints {
+    pub async fn start(
+        seed: u64,
+        server_thresholds: sakuya_recovery_v1::loss::LossThresholds,
+        client_thresholds: sakuya_recovery_v1::loss::LossThresholds,
+        server_yukari: yukari_connection::YukariArgs,
+        client_yukari: yukari_connection::YukariArgs,
+    ) -> Self {
+        let server_addr = addr("198.51.100.1:443");
+        let client_addr = addr("192.0.2.1:50000");
+        let net = MemoryNetwork::new(TokioClock, seed, server_addr, Impairments::default());
+
+        let server_cfg = ServerConfig::new(
+            ServerStarts,
+            ServerCryptoReceiveCapacities {
+                initial: 16 * 1024 + 4,
+                handshake: 4096,
+            },
+            server_thresholds,
+            list![
+                v1_config!(ServerChoices, Parts),
+                multipath_args(true),
+                server_yukari,
+            ],
+            aead_tokens(),
+            LoadStatelessRetryPolicy::new(
+                CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
+            ),
+        )
+        .unwrap();
+        let (server_endpoint, server_reflow) = Endpoint::<InMemory, Server, NoClient>::new(
+            endpoint_config(0x5e5e_0000_0000_0000 + seed, server_cfg, ()),
+        )
+        .unwrap();
+        let (_, server_binding_driver) = server_endpoint
+            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .unwrap();
+        let mut incoming = server_endpoint.incoming();
+
+        let client_cfg = ClientConfig::new(
+            ClientStarts {
+                tickets: Arc::new(TakeOnceTicketMap::new(
+                    SystemClock,
+                    Duration::from_secs(86_400),
+                    4,
+                )),
+            },
+            ClientCryptoReceiveCapacities {
+                initial: 16 * 1024 + 4,
+                handshake: 64 * 1024 + 4,
+                one_rtt: 16 * 1024 + 4,
+            },
+            client_thresholds,
+            list![
+                v1_config!(ClientChoices, Parts),
+                multipath_args(true),
+                client_yukari,
+            ],
+            ClientTokens::new(),
+            ContinueOnRetry,
+        )
+        .unwrap();
+        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
+            endpoint_config(0xc11e_0000_0000_0000 + seed, (), client_cfg),
+        )
+        .unwrap();
+        let (client_handle, client_binding_driver) = client_endpoint
+            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .unwrap();
+
+        let mut tasks = vec![
+            tokio::task::spawn_local(server_reflow),
+            tokio::task::spawn_local(server_binding_driver),
+            tokio::task::spawn_local(client_reflow),
+            tokio::task::spawn_local(client_binding_driver),
+        ];
+
+        let outgoing = within(
+            "client takes initial link",
+            client_handle.connect(server_addr, target()),
+        )
+        .await
+        .unwrap();
+        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let client_conn = ConnectionHandle::new(client_state.clone());
+        tasks.push(tokio::task::spawn_local({
+            let client_state = client_state.clone();
+            async move {
+                let _ = SharedConnectionDriver::new(client_state).await;
+            }
+        }));
+
+        let Some(Incoming::Terminable(half)) = within(
+            "incoming connection",
+            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
+        )
+        .await
+        else {
+            panic!("server stopped accepting");
+        };
+        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let server_conn = ConnectionHandle::new(server_state.clone());
+        tasks.push(tokio::task::spawn_local({
+            let server_state = server_state.clone();
+            async move {
+                let _ = SharedConnectionDriver::new(server_state).await;
+            }
+        }));
+
+        Self {
+            net,
+            server_addr,
+            server_endpoint,
+            client_endpoint,
+            client_handle,
+            server_state,
+            client_state,
+            server_conn,
+            client_conn,
+            incoming,
+            tasks,
+        }
+    }
+
+    pub fn client_path_state(&self, path: PathId) -> Option<PathState> {
+        self.client_state
+            .borrow_mut()
+            .operate(&Open::<ClientChoices, Parts>::at(), |view| {
+                ViewField::<PathTableOf<ClientChoices>>::field(&view)
+                    .paths()
+                    .and_then(|paths| paths.state(path))
+            })
+            .unwrap()
+            .flatten()
+    }
+
+    pub fn server_path_state(&self, path: PathId) -> Option<PathState> {
+        self.server_state
+            .borrow_mut()
+            .operate(&Open::<ServerChoices, Parts>::at(), |view| {
+                ViewField::<PathTableOf<ServerChoices>>::field(&view)
+                    .paths()
+                    .and_then(|paths| paths.state(path))
+            })
+            .unwrap()
+            .flatten()
+    }
+
+    pub async fn wait_handshakes_and_yukari(&self) {
+        within("client handshake", self.client_conn.handshake_completed())
+            .await
+            .unwrap();
+        within("server handshake", self.server_conn.handshake_completed())
+            .await
+            .unwrap();
+        wait_until("yukari enabled on both ends", || {
+            self.client_conn
+                .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|l| match l {
+                    ConnectionLoan::Live(mut g) => g.negotiation().is_some(),
+                    _ => false,
+                })
+                && self
+                    .server_conn
+                    .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+                        match l {
+                            ConnectionLoan::Live(g) => g.negotiation().is_some(),
+                            _ => false,
+                        }
+                    })
+        })
+        .await;
+    }
+
+    pub async fn shut_down(self, close_client: bool) {
+        self.shut_down_within(close_client, super::fixtures::DEADLINE)
+            .await;
+    }
+
+    pub async fn shut_down_within(self, close_client: bool, task_deadline: Duration) {
+        if close_client {
+            self.client_conn.close(AppClose(0));
+            let _ = within("client closed on shutdown", self.client_conn.closed()).await;
+        }
+        drop((self.incoming, self.client_handle));
+        self.server_endpoint.close();
+        self.client_endpoint.close();
+        for task in self.tasks {
+            tokio::time::timeout(task_deadline, task)
+                .await
+                .unwrap_or_else(|_| panic!("driver task ended within {task_deadline:?}"))
+                .unwrap();
         }
     }
 }

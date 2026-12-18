@@ -6,11 +6,12 @@ use std::sync::Arc;
 use nitori_driver::{
     need::{Cap, Clock, Defer, Members, Mut, Pos, Ref, SequentialNeeds, Under, View},
     nitori_hetero::{List, list_pat},
-    react::{Deferred, Reaction, ReactionPoint},
+    react::{Deferred, NodeStarted, Reaction, ReactionPoint},
 };
 use sakuya_connection::{
     clock::ConnectionChoices,
     error::{ConnectionErrorPosition, ConnectionErrorsOf},
+    kind,
     part::FirstParameterPosition,
     share::LogicalPathKeys,
     start::PartStarts,
@@ -30,6 +31,7 @@ use sakuya_stream_v1::connection::CloseReason;
 use sakuya_wire::parts::{Alternative, Lookup, PartsError};
 use sakuya_wire_v1::{
     parameters::ParametersOf,
+    role::Role,
     transport_parameters::{TransportParameterSlots, TransportParameterSpace},
 };
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
@@ -38,8 +40,79 @@ use crate::{
     Part,
     driver_state::YukariStateOf,
     error::ConnectionError,
-    negotiation::{NegotiationInput, negotiate},
+    negotiation::{NegotiationError, NegotiationInput, negotiate},
 };
+
+fn close_with_negotiation_error<T, P>(
+    mut closing: impl CloseDisposition<T, P>,
+    source: NegotiationError,
+) where
+    T: Choices<Clock: 'static>,
+    P: LogicalPathKeys
+        + PartStarts<T, P>
+        + ConnectionErrorsOf
+        + ConnectionErrorPosition<Part>
+        + 'static,
+    P::ConnectionErrors: Alternative<ConnectionError, <P as ConnectionErrorPosition<Part>>::Index>,
+{
+    let error = PartsError(P::ConnectionErrors::inject(ConnectionError::Negotiation {
+        source,
+    }));
+    let cause = LocalCloseCause::Connection(error);
+    if closing.write_reason(CloseReason::Local(Arc::new(cause))) {
+        closing.notify_close();
+        closing.begin_closing();
+    }
+}
+
+/// Validates at `Open` startup that a server has not been misconfigured with a
+/// local `max_candidate_addresses` transport parameter, stripping it before any
+/// parameter can be serialized on the wire and closing with `INTERNAL_ERROR`.
+pub struct ValidateLocalYukariOffer<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeStarted<kind::Open<T, P>>> for ValidateLocalYukariOffer<T, P>
+where
+    T: Choices<Clock: 'static>,
+    P: LogicalPathKeys
+        + PartStarts<T, P>
+        + ConnectionErrorsOf
+        + ConnectionErrorPosition<Part>
+        + 'static,
+    P::ConnectionErrors: Alternative<ConnectionError, <P as ConnectionErrorPosition<Part>>::Index>,
+{
+    type Needs = SequentialNeeds<
+        List![
+            List![
+                Mut<YukariStateOf<T>>,
+                Mut<LocalTransportParameters<yukari_connection::Part>>,
+            ],
+            Cap<CloseFromAnyNode<T, P>>,
+        ],
+    >;
+
+    fn run<I: Pos>(steps: View<'_, Self::Needs, I>, (): ()) {
+        let (invalid, next) = steps.next(|list_pat![state, local]| {
+            if <T::Side as CommonSide>::ROLE == Role::Server
+                && local.configured().is_some_and(|slots| slots.0.is_some())
+            {
+                *local = LocalTransportParameters::Configured(sakuya_wire::parts::list![None]);
+                state.fail_local_configuration();
+                true
+            } else {
+                false
+            }
+        });
+        if invalid {
+            next.next(|closing| {
+                close_with_negotiation_error::<T, P>(
+                    closing,
+                    NegotiationError::UnexpectedLocalParameter,
+                );
+            });
+        }
+    }
+}
 
 /// Deferred reaction point scheduled when local parameters, peer parameters, or
 /// handshake confirmation advance, ensuring multipath negotiation settles first.
@@ -107,6 +180,9 @@ where
     fn run<I: Pos>(steps: View<'_, Self::Needs, I>, (): ()) {
         let (outcome, next) = steps.next(|list_pat![state, open, clock]| {
             if !state.is_negotiating() {
+                if state.is_enabled() {
+                    state.wake_observers();
+                }
                 return None;
             }
             let (_, list_pat![path_table, local, peer]) = open.iter().next()?;
@@ -139,16 +215,7 @@ where
         });
 
         if let Some(source) = outcome {
-            next.next(|mut closing| {
-                let error = PartsError(P::ConnectionErrors::inject(ConnectionError::Negotiation {
-                    source,
-                }));
-                let cause = LocalCloseCause::Connection(error);
-                if closing.write_reason(CloseReason::Local(Arc::new(cause))) {
-                    closing.notify_close();
-                    closing.begin_closing();
-                }
-            });
+            next.next(|closing| close_with_negotiation_error::<T, P>(closing, source));
         }
     }
 }

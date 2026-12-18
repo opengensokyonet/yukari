@@ -377,7 +377,7 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
                 g.begin_pair_and_probe(
                     link_2,
                     pair_addrs(h.server_addr, client_addr_2),
-                    Reachability::Open,
+                    Reachability::Punch,
                     VarInt::from(1u8),
                 )
             })
@@ -447,8 +447,9 @@ fn request_pairing_escalates_and_never_downgrades() {
             assert_eq!(state.peek_pending_frame(), None);
         });
 
+        assert!(!h.lend_client(|g| g.ping_path(PathId::ZERO)));
         let acked_before = h.client_largest_acked(PathId::ZERO);
-        h.lend_client(|g| g.ping_path(PathId::ZERO));
+        h.ping_client_path_zero();
         wait_until(
             "round trip after non-downgrade request_pairing(false)",
             || h.client_largest_acked(PathId::ZERO) > acked_before,

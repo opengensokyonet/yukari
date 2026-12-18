@@ -8,8 +8,8 @@ use nitori_driver::{
     component::{ArgsOf, Build, Component, Part as DriverPart, PartList},
     id::Numbered,
     need::{
-        At, Cap, Defer, Members, Mut, OwnKey, Pos, Ref, Requests, SequentialNeeds, Under, View,
-        WakerOf,
+        At, Cap, Clock, Defer, Members, Mut, OwnKey, Pos, Ref, Requests, SequentialNeeds, Under,
+        View, WakerOf,
     },
     nitori_hetero::{List, list::List0, list_pat},
     react::{NodeEnding, NodeStarted, Reaction},
@@ -17,10 +17,9 @@ use nitori_driver::{
     structure::KeyAddress,
 };
 use sakuya_connection::{
-    clock::{InstantOf, LinkIdOf},
+    clock::{ConnectionChoices, InstantOf, LinkIdOf},
     error::{ConnectionErrorPosition, ConnectionErrorsOf},
     kind::{self, ConnectionRequest, PathEntryKey, RetentionStart},
-    role::ActiveLinkPath,
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
     v1::{
@@ -38,13 +37,21 @@ use sakuya_connection::{
         send::PendingProbePings,
     },
 };
+use sakuya_connection_multipath::{
+    MultipathChoices,
+    paths::{PathIdStatus, PathTableOf, State as PathState},
+};
 use sakuya_stream_v1::connection::CloseReason;
 use sakuya_wire::parts::{Alternative, PartsError};
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 
 use crate::{
-    Part, driver_state::YukariStateOf, error::ConnectionError, sending::YukariControlPending,
+    Part,
+    driver_state::{YukariStateOf, entity_path_status},
+    error::ConnectionError,
+    pairing::EntityPathStatus,
+    sending::YukariControlPending,
 };
 
 /// Stores the peer's `PATH_ABANDON` transport error code on a
@@ -159,21 +166,21 @@ pub struct ObserveLinkPathEnding<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeEnding<kind::LinkPath<T, P>>> for ObserveLinkPathEnding<T, P>
 where
-    T: Choices,
+    T: Choices<Host: MultipathChoices>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + ConnectionErrorsOf + 'static,
 {
     type Needs = List![
         Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
         OwnKey<LinkIdOf<T>>,
         Ref<PathEntryKey<P>>,
-        Under<PathEntryKey<P>, Ref<ActiveLinkPath<LinkIdOf<T>>>>,
+        Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
         Under<PacketNumbers, List![OwnKey<LinkIdOf<T>>, Ref<PendingProbePings>]>,
         Mut<YukariStateOf<T>>,
         Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
     ];
 
     fn run<I: Pos>(
-        list_pat![close_reason, own_link, key, sides, links, state, requests]: View<
+        list_pat![close_reason, own_link, key, tables, links, state, requests]: View<
             '_,
             Self::Needs,
             I,
@@ -183,11 +190,13 @@ where
         if close_reason.is_written() {
             return;
         }
-        let has_inactive_send_side = sides
+        let is_claimed = tables
             .iter()
             .next()
-            .is_some_and(|(_, active)| active.link().is_none());
-        if !has_inactive_send_side {
+            .and_then(|(_, table)| table.paths())
+            .and_then(|paths| paths.state(key.0))
+            == Some(PathState::Claimed);
+        if !is_claimed {
             return;
         }
         let has_other_links = links.iter().any(|(_, list_pat![id, _])| *id != own_link);
@@ -206,30 +215,132 @@ where
     }
 }
 
-/// Observes logical path startup to flush any deferred entity `AbandonPath`
-/// decision queued before the path node started, and wakes client observers
-/// waiting for a prepared path.
+/// Observes logical path startup to flush deferred entity `AbandonPath` and
+/// `PAIR_PATH` decisions queued before the path node started, and wakes
+/// observers waiting for a prepared path.
 pub struct ObserveLogicalPathStarted<T, P>(PhantomData<fn() -> (T, P)>);
 
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeStarted<kind::LogicalPath<T, P>>> for ObserveLogicalPathStarted<T, P>
 where
-    T: Choices,
+    T: Choices<Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
     type Needs = List![
         Ref<PathEntryKey<P>>,
+        Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
+        Clock<<T as ConnectionChoices>::Clock>,
         Mut<YukariStateOf<T>>,
         Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
     ];
 
-    fn run<I: Pos>(list_pat![key, state, requests]: View<'_, Self::Needs, I>, (): ()) {
-        if let Some(error) = state.on_logical_path_started(key.0) {
+    fn run<I: Pos>(
+        list_pat![key, tables, clock, state, requests]: View<'_, Self::Needs, I>,
+        (): (),
+    ) {
+        let current_status = tables
+            .iter()
+            .next()
+            .and_then(|(_, table)| table.paths())
+            .map_or(EntityPathStatus::UnusedOrPrepared, |paths| {
+                entity_path_status(paths, key.0)
+            });
+        if let Some(error) =
+            state.on_logical_path_started(key.0, current_status, clock.now(), |at, by| {
+                clock.checked_add(at, by)
+            })
+        {
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionRequest::AbandonPath { path: key.0, error },
             ));
         }
+        state.wake_observers();
+    }
+}
+
+/// Observes local abandonment startup to stop retransmissions on the client and
+/// cancel pending probes on the entity.
+pub struct ObserveLocalAbandon<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeStarted<kind::LocalAbandon<T, P>>> for ObserveLocalAbandon<T, P>
+where
+    T: Choices<Host: MultipathChoices>,
+    P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
+{
+    type Needs = List![
+        Ref<PathEntryKey<P>>,
+        Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
+        Mut<YukariStateOf<T>>,
+    ];
+
+    fn run<I: Pos>(list_pat![key, tables, state]: View<'_, Self::Needs, I>, (): ()) {
+        let is_live = tables
+            .iter()
+            .next()
+            .and_then(|(_, table)| table.paths())
+            .is_some_and(|paths| matches!(paths.target(key.0), PathIdStatus::Live(_)));
+        if state.entity().is_some() || is_live {
+            state.on_local_path_abandoned(key.0);
+        } else if let Some(client) = state.client_mut()
+            && !client.pairing.is_abandoned(key.0)
+        {
+            // Peer-initiated PATH_ABANDON starts an AnswerAbandon before AddRetention:
+            // stop PAIR_PATH immediately while preserving tracked_paths so
+            // ObserveRetentionAbandon can emit the peer's exact error code.
+            client
+                .pairing
+                .on_path_abandoned(key.0, PATH_UNSTABLE_OR_POOR, None);
+        }
+    }
+}
+
+/// Observes path entry teardown to reclaim any residual entity pairing/probe
+/// state (or client fallback retirement).
+pub struct ObservePathEntryEnding<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeEnding<kind::PathEntry<T, P>>> for ObservePathEntryEnding<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
+{
+    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+
+    fn run<I: Pos>(list_pat![key, state]: View<'_, Self::Needs, I>, (): ()) {
+        state.on_path_entry_ended(key.0);
+    }
+}
+
+/// Wakes Yukari observers when a connection link entry starts.
+pub struct ObserveLinkEntryStarted<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeStarted<kind::LinkEntry<T, P>>> for ObserveLinkEntryStarted<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys + PartStarts<T, P> + 'static,
+{
+    type Needs = Mut<YukariStateOf<T>>;
+
+    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
+        state.wake_observers();
+    }
+}
+
+/// Wakes Yukari observers when a connection link entry ends.
+pub struct ObserveLinkEntryEnding<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeEnding<kind::LinkEntry<T, P>>> for ObserveLinkEntryEnding<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys + PartStarts<T, P> + 'static,
+{
+    type Needs = Mut<YukariStateOf<T>>;
+
+    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
         state.wake_observers();
     }
 }

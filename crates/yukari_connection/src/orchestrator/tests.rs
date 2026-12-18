@@ -602,3 +602,308 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
     assert!(actions.is_empty());
     assert_eq!(orch.next_deadline(&clock), None);
 }
+
+#[test]
+fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
+    let cfg = OrchestratorConfig::standard();
+    let clock = TestClock::default();
+    let candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut orch = ClientOrchestrator::new(cfg);
+    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let pairing = ClientPairingCore::new();
+    let loc = locals();
+    let pid = PathId::new(1);
+
+    orch.on_pair_started(pid, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
+    orch.on_path_validated(pid, TestInstant::ZERO);
+
+    assert_eq!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(10),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        ),
+        vec![ClientOrchestratorAction::PingPath { path_id: pid }]
+    );
+
+    // Repeatedly feeding the same last_new_ack_at in 10s..20s must not clear
+    // last_ping_sent_at or emit high-frequency PingPath actions.
+    for sec in [11, 15, 19] {
+        orch.on_new_ack(pid, TestInstant::ZERO);
+        assert!(
+            orch.poll_actions(
+                &clock,
+                TestInstant::from_secs(sec),
+                &candidates,
+                &pairing,
+                &mut quota,
+                &loc,
+            )
+            .is_empty(),
+            "unexpected ping flood at t={sec}s"
+        );
+        assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(20)));
+    }
+
+    assert_eq!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(20),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        ),
+        vec![ClientOrchestratorAction::PingPath { path_id: pid }]
+    );
+    orch.on_new_ack(pid, TestInstant::ZERO);
+    assert!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(25),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(30),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        ),
+        vec![ClientOrchestratorAction::AbandonPath {
+            path_id: pid,
+            error: PATH_UNSTABLE_OR_POOR,
+        }]
+    );
+}
+
+#[test]
+fn duplicate_on_path_validated_preserves_entity_addr() {
+    let cfg = OrchestratorConfig::standard();
+    let clock = TestClock::default();
+    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
+    candidates
+        .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
+        .unwrap();
+
+    let mut orch = ClientOrchestrator::new(cfg);
+    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let pairing = ClientPairingCore::new();
+    let loc = locals();
+    let pid = PathId::new(1);
+
+    orch.on_pair_started(pid, entity, TestInstant::ZERO);
+    orch.on_path_validated(pid, TestInstant::from_secs(1));
+    // Redundant validation event for an already active path must preserve entity_addr.
+    orch.on_path_validated(pid, TestInstant::from_secs(2));
+
+    assert_eq!(
+        orch.active_paths.get(&pid).and_then(|a| a.entity_addr),
+        Some(entity)
+    );
+    assert!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(5),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        )
+        .is_empty()
+    );
+
+    // Consent timeout at 32s still attributes backoff to `entity`.
+    assert_eq!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(32),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        ),
+        vec![ClientOrchestratorAction::AbandonPath {
+            path_id: pid,
+            error: PATH_UNSTABLE_OR_POOR,
+        }]
+    );
+    assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(34)));
+}
+
+#[test]
+fn path_retired_event_clears_probing_and_active_without_backoff() {
+    use crate::YukariArgs;
+    use crate::driver_state::YukariState;
+    use crate::negotiation::NegotiationState;
+    use crate::orchestrator_bridge::step_client_orchestrator;
+    use crate::policy::AddressFilterPolicy;
+    use crate::quota::ProbeQuotaConfig;
+    use nitori_clock::MonotonicClock;
+    use sakuya_wire_v1::role::Role;
+    use yukari_wire::transport_parameter::MaxCandidateAddresses;
+
+    let cfg = OrchestratorConfig::standard();
+    let clock = TestClock::default();
+    let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
+    let mut state: YukariState<TestInstant> = YukariState::new(YukariArgs::client(
+        MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap(),
+        ProbeQuotaConfig::standard(),
+        AddressFilterPolicy::default(),
+    ));
+    state.finish_negotiation(
+        Role::Client,
+        NegotiationState::Enabled {
+            max_candidate_addresses: MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap(),
+        },
+        TestInstant::ZERO,
+    );
+    state
+        .client_mut()
+        .unwrap()
+        .candidates
+        .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
+        .unwrap();
+    state.drain_events();
+
+    let mut orch = ClientOrchestrator::new(cfg);
+    let loc = locals();
+
+    // 1. Probing path retired directly -> clears probing_paths with no backoff.
+    let p1 = PathId::new(1);
+    orch.on_pair_started(p1, entity, TestInstant::ZERO);
+    state.record_client_pair_started(p1, entity);
+    state.on_path_retired(p1);
+    let actions = step_client_orchestrator(
+        &mut state,
+        &mut orch,
+        &loc,
+        [],
+        TestInstant::from_secs(1),
+        |at, by| clock.checked_add(at, by),
+    );
+    assert!(orch.probing_paths.is_empty());
+    assert_eq!(orch.next_deadline(&clock), None);
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(
+        actions[0],
+        ClientOrchestratorAction::StartPair { .. }
+    ));
+
+    // 2. Validated active path retired directly -> clears active_paths with no backoff.
+    let p2 = PathId::new(2);
+    orch.on_pair_started(p2, entity, TestInstant::from_secs(1));
+    state.record_client_pair_started(p2, entity);
+    state.on_path_validated(p2);
+    let actions = step_client_orchestrator(
+        &mut state,
+        &mut orch,
+        &loc,
+        [],
+        TestInstant::from_secs(2),
+        |at, by| clock.checked_add(at, by),
+    );
+    assert!(actions.is_empty());
+    assert!(orch.active_paths.contains_key(&p2));
+
+    state.on_path_retired(p2);
+    let actions = step_client_orchestrator(
+        &mut state,
+        &mut orch,
+        &loc,
+        [],
+        TestInstant::from_secs(3),
+        |at, by| clock.checked_add(at, by),
+    );
+    assert!(orch.active_paths.is_empty());
+    assert_eq!(orch.next_deadline(&clock), None);
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(
+        actions[0],
+        ClientOrchestratorAction::StartPair { .. }
+    ));
+}
+
+#[test]
+fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
+    use core::time::Duration;
+
+    let cfg = OrchestratorConfig::standard();
+    let clock = TestClock::default();
+    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
+    candidates
+        .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
+        .unwrap();
+
+    let mut orch = ClientOrchestrator::new(cfg);
+    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let pairing = ClientPairingCore::new();
+    let loc = locals();
+
+    // Start failure escalates backoff (2s then 4s) and suppresses immediate retries.
+    orch.on_pair_start_failed(&clock, entity, TestInstant::ZERO);
+    assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(2)));
+    assert!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(1),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        orch.poll_actions(
+            &clock,
+            TestInstant::from_secs(2),
+            &candidates,
+            &pairing,
+            &mut quota,
+            &loc,
+        )
+        .len(),
+        1
+    );
+
+    orch.on_pair_start_failed(&clock, entity, TestInstant::from_secs(2));
+    assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(6)));
+
+    // Quota block arms and tightens quota_wait_until, ignoring overflow cleanly.
+    let mut quota_orch = ClientOrchestrator::new(cfg);
+    quota_orch.on_quota_blocked(&clock, TestInstant::from_secs(10), Duration::from_secs(5));
+    assert_eq!(
+        quota_orch.next_deadline(&clock),
+        Some(TestInstant::from_secs(15))
+    );
+    quota_orch.on_quota_blocked(&clock, TestInstant::from_secs(10), Duration::from_secs(2));
+    assert_eq!(
+        quota_orch.next_deadline(&clock),
+        Some(TestInstant::from_secs(12))
+    );
+
+    let overflow_clock =
+        TestClock::with_max_instant(TestInstant::from_secs(10), TestInstant::from_secs(11));
+    quota_orch.on_quota_blocked(
+        &overflow_clock,
+        TestInstant::from_secs(10),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        quota_orch.next_deadline(&overflow_clock),
+        Some(TestInstant::from_secs(12))
+    );
+}

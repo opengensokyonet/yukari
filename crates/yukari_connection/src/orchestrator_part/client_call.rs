@@ -36,7 +36,7 @@ use sakuya_connection::{
 };
 use sakuya_connection_multipath::{
     MultipathChoices,
-    paths::{PathAdmissions, PathControlPending, State as PathState},
+    paths::{PathAdmissions, PathControlPending, State as PathState, claim::OpenPathError},
     preparation::PathTableOf,
 };
 use sakuya_link::Link;
@@ -45,14 +45,15 @@ use sakuya_wire_v1::role::Role;
 use yukari_address::network_change::LocalNetworkChanges;
 
 use crate::{
+    capabilities::BeginPairAndProbeError,
     driver_state::YukariStateOf,
     local_addr::LocalSocketAddr,
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction},
     orchestrator_bridge::{
         WaitOutcome, await_with_close_watch, collect_external_addresses,
-        commit_client_pair_started, deduplicate_socket_addrs, precheck_client_pair_quota,
-        step_client_orchestrator, wait_client_triggers,
+        commit_client_pair_started_prechecked, deduplicate_socket_addrs, step_client_orchestrator,
+        validate_and_precheck_client_pair, wait_client_triggers,
     },
     orchestrator_part::{AddressLinkOf, OrchestratorSourcesOf, YukariOrchestratorChoices},
     sending::YukariControlPending,
@@ -107,6 +108,7 @@ where
 enum PairStartOutcome {
     Started,
     Blocked,
+    Skipped,
     Failed,
     Closed,
 }
@@ -125,7 +127,7 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
     T::SocketLinkConnector: SocketLinkConnector<T::Link>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
@@ -195,7 +197,7 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
     T::SocketLinkConnector: SocketLinkConnector<T::Link>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
@@ -312,28 +314,30 @@ where
         let network_changed = seen_epoch != last_network_epoch;
         last_network_epoch = seen_epoch;
 
-        let local_addrs = host.with(|mut view| {
-            let (closed, next) =
+        let Some((local_addrs, seen_observer_epoch)) = host.with(|mut view| {
+            let ((closed, seen_observer_epoch), next) =
                 view.needs()
                     .reborrow()
                     .next(|list_pat![closing, state, _, _, _]| {
-                        closing.is_written() || !state.is_enabled()
+                        (
+                            closing.is_written() || !state.is_enabled(),
+                            state.observer_epoch(),
+                        )
                     });
             if closed {
                 return None;
             }
-            Some(
-                next.next(|list_pat![_connector, entries]| {
+            let local_addrs = next
+                .next(|list_pat![_connector, entries]| {
                     deduplicate_socket_addrs(
                         entries
                             .iter()
                             .filter_map(|(_, list_pat![id, _])| id.local.as_socket_addr()),
                     )
                 })
-                .0,
-            )
-        });
-        let Some(local_addrs) = local_addrs else {
+                .0;
+            Some((local_addrs, seen_observer_epoch))
+        }) else {
             return;
         };
 
@@ -453,32 +457,51 @@ where
                 .0
             });
 
-            let connect_fut = match connect_init {
+            let link = match connect_init {
                 ConnectInit::Closed => return,
-                ConnectInit::NoEntry => continue,
-                ConnectInit::Ready(fut) => fut,
+                ConnectInit::NoEntry => None,
+                ConnectInit::Ready(connect_fut) => {
+                    let Some(link_result) = await_with_close_watch(connect_fut, |waker| {
+                        host.with(|mut view| {
+                            view.needs()
+                                .reborrow()
+                                .next(|list_pat![closing, state, _, _, _]| {
+                                    if closing.is_written() || !state.is_enabled() {
+                                        return false;
+                                    }
+                                    state.register_observer_waker(waker);
+                                    true
+                                })
+                                .0
+                        })
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    link_result.ok()
+                }
             };
-
-            let link_result = await_with_close_watch(connect_fut, |waker| {
-                host.with(|mut view| {
+            let Some(link) = link else {
+                let keep_running = host.with(|mut view| {
                     view.needs()
                         .reborrow()
-                        .next(|list_pat![closing, state, _, _, _]| {
+                        .next(|list_pat![closing, state, _sources, clock, _requests]| {
                             if closing.is_written() || !state.is_enabled() {
                                 return false;
                             }
-                            state.register_observer_waker(waker);
+                            orchestrator.on_pair_start_failed_with(
+                                addresses.entity(),
+                                clock.now(),
+                                |at, by| clock.checked_add(at, by),
+                            );
                             true
                         })
                         .0
-                })
-            })
-            .await;
-
-            let Some(link_result) = link_result else {
-                return;
-            };
-            let Ok(link) = link_result else {
+                });
+                if !keep_running {
+                    return;
+                }
                 continue;
             };
 
@@ -520,28 +543,61 @@ where
                         if closing.is_written() || !state.is_enabled() {
                             return PairStartOutcome::Closed;
                         }
+                        let now = clock.now();
                         let Some((_, list_pat![table, admissions])) = open_nodes.iter_mut().next()
                         else {
+                            orchestrator.on_pair_start_failed_with(
+                                addresses.entity(),
+                                now,
+                                |at, by| clock.checked_add(at, by),
+                            );
                             return PairStartOutcome::Failed;
                         };
-                        if let Some(next_prepared) = table.paths().and_then(|paths| {
-                            live_paths
-                                .iter()
-                                .copied()
-                                .find(|&p| paths.state(p) == Some(PathState::Prepared))
-                        }) && occupied_paths.contains(&next_prepared)
-                        {
+                        let all_prepared_safe = table.paths().is_none_or(|paths| {
+                            logical_paths.iter().all(|&p| {
+                                paths.state(p) != Some(PathState::Prepared)
+                                    || (live_paths.contains(&p) && !occupied_paths.contains(&p))
+                            })
+                        });
+                        if !all_prepared_safe {
+                            orchestrator.on_pair_start_failed_with(
+                                addresses.entity(),
+                                now,
+                                |at, by| clock.checked_add(at, by),
+                            );
                             return PairStartOutcome::Failed;
                         }
-                        let now = clock.now();
-                        let Ok(prepaid) = precheck_client_pair_quota::<_, _, CloseCauseOf<T, P>>(
-                            state,
-                            now,
-                            reachability,
-                            |at, by| clock.checked_add(at, by),
-                        ) else {
-                            return PairStartOutcome::Blocked;
-                        };
+                        let prepaid =
+                            match validate_and_precheck_client_pair::<_, _, CloseCauseOf<T, P>>(
+                                state,
+                                link_id.peer.as_socket_addr(),
+                                addresses,
+                                reachability,
+                                generation,
+                                now,
+                                |at, by| clock.checked_add(at, by),
+                            ) {
+                                Ok((prepaid, _)) => prepaid,
+                                Err(BeginPairAndProbeError::NotEnabled) => {
+                                    return PairStartOutcome::Closed;
+                                }
+                                Err(BeginPairAndProbeError::QuotaExhausted { source }) => {
+                                    orchestrator.on_quota_blocked_with(
+                                        now,
+                                        source.retry_after(),
+                                        |at, by| clock.checked_add(at, by),
+                                    );
+                                    return PairStartOutcome::Blocked;
+                                }
+                                Err(
+                                    BeginPairAndProbeError::CandidateNotFound { .. }
+                                    | BeginPairAndProbeError::CandidateMismatch { .. }
+                                    | BeginPairAndProbeError::CandidateWithdrawnBlocked { .. }
+                                    | BeginPairAndProbeError::AddressFiltered { .. }
+                                    | BeginPairAndProbeError::LinkPeerMismatch { .. }
+                                    | BeginPairAndProbeError::ClaimAndAdd { .. },
+                                ) => return PairStartOutcome::Skipped,
+                            };
                         let mut hinted = false;
                         let claimed =
                             table.claim_next(confirmed, &admissions.paths, || hinted = true);
@@ -550,7 +606,20 @@ where
                         }
                         let path_id = match claimed {
                             Ok(path_id) => path_id,
-                            Err(_) => return PairStartOutcome::Blocked,
+                            Err(OpenPathError::Blocked { .. }) => {
+                                return PairStartOutcome::Blocked;
+                            }
+                            Err(OpenPathError::NotNegotiated) => {
+                                return PairStartOutcome::Closed;
+                            }
+                            Err(OpenPathError::ConnectionIdsExhausted) => {
+                                orchestrator.on_pair_start_failed_with(
+                                    addresses.entity(),
+                                    now,
+                                    |at, by| clock.checked_add(at, by),
+                                );
+                                return PairStartOutcome::Failed;
+                            }
                         };
                         requests.push(NodeRequest::new(
                             KeyAddress::here(),
@@ -569,7 +638,7 @@ where
                                 },
                             },
                         ));
-                        if commit_client_pair_started::<_, _, CloseCauseOf<T, P>>(
+                        commit_client_pair_started_prechecked(
                             state,
                             path_id,
                             addresses,
@@ -577,11 +646,7 @@ where
                             generation,
                             now,
                             |at, by| clock.checked_add(at, by),
-                        )
-                        .is_err()
-                        {
-                            return PairStartOutcome::Closed;
-                        }
+                        );
                         if state.has_pending_control() {
                             yukari_pending.defer();
                         }
@@ -595,7 +660,9 @@ where
             match outcome {
                 PairStartOutcome::Closed => return,
                 PairStartOutcome::Blocked => break,
-                PairStartOutcome::Started | PairStartOutcome::Failed => {}
+                PairStartOutcome::Started
+                | PairStartOutcome::Skipped
+                | PairStartOutcome::Failed => {}
             }
         }
 
@@ -624,7 +691,7 @@ where
             &external_lookup,
             &collected.versions,
             sleep,
-            |waker, registered| {
+            |waker| {
                 host.with(|mut view| {
                     view.needs()
                         .reborrow()
@@ -632,9 +699,7 @@ where
                             if closing.is_written() || !state.is_enabled() {
                                 return Poll::Ready(WaitOutcome::Stop);
                             }
-                            if state.has_events()
-                                || (registered && !state.has_observer_waker(waker))
-                            {
+                            if state.has_events() || state.observer_epoch() != seen_observer_epoch {
                                 return Poll::Ready(WaitOutcome::Continue);
                             }
                             state.register_observer_waker(waker);

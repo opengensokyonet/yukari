@@ -60,13 +60,10 @@ pub use client_call::ClientOrchestratorCallWithNeeds;
 #[nitori_driver::reexport_declarations(CallKind)]
 pub use entity_call::EntityPublisherCallWithNeeds;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Never {}
-
 /// Zero-cost uninhabited placeholder [`Link`] for [`YukariOrchestratorChoices`]
 /// hosts that leave unused address-source associated types at `()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoAddressLink(Never);
+pub struct NoAddressLink(!);
 
 impl Link for NoAddressLink {
     type Local = SocketAddr;
@@ -401,7 +398,7 @@ nitori_driver::part! {
         T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr + FromSocketAddr>,
+            Link: Link<Local: LocalSocketAddr + FromSocketAddr, Peer: LocalSocketAddr>,
         >,
         T::SocketLinkConnector: SocketLinkConnector<T::Link>,
         P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>

@@ -55,12 +55,16 @@ use crate::{
     error::ConnectionError,
     feedback::ReturnYukariControl,
     local_addr::LocalSocketAddr,
-    negotiation_driver::{NegotiateYukari, ScheduleYukariNegotiation, YukariNegotiationCheck},
+    negotiation_driver::{
+        NegotiateYukari, ScheduleYukariNegotiation, ValidateLocalYukariOffer,
+        YukariNegotiationCheck,
+    },
     retention_driver::{
-        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkPathEnding,
-        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObserveRetentionAbandon,
-        ObserveValidationFailed, ObserveValidationOutcome, RetentionAbandonError,
-        WakeYukariOnClose, YukariCloseActor,
+        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkEntryEnding,
+        ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLocalAbandon,
+        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObservePathEntryEnding,
+        ObserveRetentionAbandon, ObserveValidationFailed, ObserveValidationOutcome,
+        RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
     },
     sending::{GatherYukariControl, WriteYukariControl, YukariControlPending},
 };
@@ -129,11 +133,22 @@ nitori_driver::part! {
                 YukariControlPending => WakeLinkPlanners<T, P, YukariControlPending, DatagramAcceptance>,
                 CloseReasonWritten => WakeYukariOnClose<T, P>,
             ],
+            kind::Open<T, P>: [
+                NodeStarted<kind::Open<T, P>> => ValidateLocalYukariOffer<T, P>,
+            ],
+            kind::LinkEntry<T, P>: [
+                NodeStarted<kind::LinkEntry<T, P>> => ObserveLinkEntryStarted<T, P>,
+                NodeEnding<kind::LinkEntry<T, P>> => ObserveLinkEntryEnding<T, P>,
+            ],
             kind::Retention<T, P>: [
                 NodeStarted<kind::Retention<T, P>> => ObserveRetentionAbandon<T, P>,
             ],
             kind::PathEntry<T, P>: [
                 DestinationConnectionIdsChanged => ObserveDestinationIdsChanged<T, P>,
+                NodeEnding<kind::PathEntry<T, P>> => ObservePathEntryEnding<T, P>,
+            ],
+            kind::LocalAbandon<T, P>: [
+                NodeStarted<kind::LocalAbandon<T, P>> => ObserveLocalAbandon<T, P>,
             ],
             kind::LogicalPath<T, P>: [
                 NodeStarted<kind::LogicalPath<T, P>> => ObserveLogicalPathStarted<T, P>,

@@ -151,7 +151,11 @@ where
     /// keepalive/consent monitoring and clearing any failure backoff for its
     /// candidate address.
     pub fn on_path_validated(&mut self, path_id: PathId, now: I) {
-        let entity_addr = self.probing_paths.remove(&path_id);
+        let entity_addr = self.probing_paths.remove(&path_id).or_else(|| {
+            self.active_paths
+                .get(&path_id)
+                .and_then(|active| active.entity_addr)
+        });
         if let Some(addr) = entity_addr {
             self.backoffs.remove(&addr);
         }
@@ -166,13 +170,65 @@ where
     }
 
     /// Records arrival of a newly acknowledging packet on `path_id`, resetting
-    /// both keepalive and consent timers when `now >= last_new_ack_at`.
+    /// both keepalive and consent timers when `now > last_new_ack_at`.
     pub fn on_new_ack(&mut self, path_id: PathId, now: I) {
         if let Some(active) = self.active_paths.get_mut(&path_id)
-            && now >= active.last_new_ack_at
+            && now > active.last_new_ack_at
         {
             active.last_new_ack_at = now;
             active.last_ping_sent_at = None;
+        }
+    }
+
+    /// Records that `path_id` has retired, clearing any remaining probing or
+    /// active tracking without adding retry backoff.
+    pub fn on_path_retired(&mut self, path_id: PathId) {
+        self.probing_paths.remove(&path_id);
+        self.active_paths.remove(&path_id);
+    }
+
+    /// Records that starting a pair attempt toward `entity_addr` failed before
+    /// a path could be created, escalating exponential retry backoff so failed
+    /// starts do not tight-loop.
+    pub fn on_pair_start_failed<C>(&mut self, clock: &C, entity_addr: SocketAddr, now: I)
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.on_pair_start_failed_with(entity_addr, now, |at, by| clock.checked_add(at, by));
+    }
+
+    pub(crate) fn on_pair_start_failed_with(
+        &mut self,
+        entity_addr: SocketAddr,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
+        self.record_backoff_with(entity_addr, now, checked_add);
+    }
+
+    /// Records that executing a pair attempt was blocked by probe quota,
+    /// arming or tightening the quota refill wake deadline by `wait` from `now`.
+    ///
+    /// If `clock.checked_add` overflows, the deadline update is gracefully
+    /// omitted.
+    pub fn on_quota_blocked<C>(&mut self, clock: &C, now: I, wait: Duration)
+    where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.on_quota_blocked_with(now, wait, |at, by| clock.checked_add(at, by));
+    }
+
+    pub(crate) fn on_quota_blocked_with(
+        &mut self,
+        now: I,
+        wait: Duration,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
+        if let Some(deadline) = checked_add(now, wait) {
+            self.quota_wait_until = Some(match self.quota_wait_until {
+                Some(cur) => cur.min(deadline),
+                None => deadline,
+            });
         }
     }
 

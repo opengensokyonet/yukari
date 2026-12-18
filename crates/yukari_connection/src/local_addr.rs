@@ -14,6 +14,11 @@ pub trait LocalSocketAddr {
 }
 
 /// Constructs a link's local-endpoint type from a [`SocketAddr`].
+///
+/// The blanket `SumN` implementations always construct the first variant `V0`,
+/// which matches `sakuya_endpoint_v1` default single-link compositions; custom
+/// multi-branch link types should implement `FromSocketAddr` manually if another
+/// branch should be selected.
 pub trait FromSocketAddr {
     /// Wraps `addr` into this local-endpoint representation.
     fn from_socket_addr(addr: SocketAddr) -> Self;

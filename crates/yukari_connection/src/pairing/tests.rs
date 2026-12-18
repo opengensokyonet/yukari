@@ -838,3 +838,37 @@ fn peek_pending_frame_does_not_mark_in_flight() {
     assert_eq!(client.peek_pending_frame(), None);
     assert!(!client.has_pending_frames());
 }
+
+#[test]
+fn spurious_loss_followed_by_delayed_ack_clears_request_pairing_and_client_pair_path() {
+    let mut sender = RequestPairingSender::new();
+    sender.request(true);
+    let req_frame = sender.take_pending_frame().unwrap();
+    sender.on_frame_lost(req_frame);
+    assert_eq!(sender.peek_pending_frame(), Some(req_frame));
+    sender.on_frame_acked(req_frame);
+    assert_eq!(sender.peek_pending_frame(), None);
+
+    let clock = TestClock::default();
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
+    let mut client = ClientPairingCore::new();
+    let path_id = PathId::new(1);
+    client
+        .begin_pair(
+            path_id,
+            pair_addrs("198.51.100.1:5000", "5.5.5.5:1000"),
+            Reachability::Open,
+            VarInt::from(1u8),
+            &mut quota,
+            &clock,
+            TestInstant::ZERO,
+        )
+        .unwrap();
+    let pair_frame = client.take_pending_frame().unwrap();
+    assert_eq!(pair_frame.path_id().get(), path_id);
+    client.on_frame_lost(path_id);
+    assert!(client.has_pending_frames());
+    client.on_frame_acked(path_id);
+    assert!(!client.has_pending_frames());
+    assert_eq!(client.peek_pending_frame(), None);
+}

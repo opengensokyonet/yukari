@@ -542,10 +542,36 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
 
-            assert_eq!(server_stub.total_wait_calls(), 0);
-            assert_eq!(server_stub.total_visit_calls(), 0);
-            assert_eq!(client_stub.total_wait_calls(), 0);
-            assert_eq!(client_stub.total_visit_calls(), 0);
+            server_stub.assert_untouched();
+            client_stub.assert_untouched();
+            assert_eq!(
+                client_conn.lend_connection::<nitori_driver::need::Cap<
+                    yukari_connection::capabilities::YukariClientCap<
+                        StubClientChoices,
+                        BuiltinParts,
+                    >,
+                >, (), _>(|loan| match loan {
+                    sakuya_connection::v1::application_handles::entry::ConnectionLoan::Live(
+                        mut g,
+                    ) => g.negotiation(),
+                    _ => None,
+                }),
+                Some(NegotiationState::Disabled)
+            );
+            assert_eq!(
+                server_conn.lend_connection::<nitori_driver::need::Cap<
+                    yukari_connection::capabilities::YukariEntityCap<
+                        StubServerChoices,
+                        BuiltinParts,
+                    >,
+                >, (), _>(|loan| match loan {
+                    sakuya_connection::v1::application_handles::entry::ConnectionLoan::Live(g) => {
+                        g.negotiation()
+                    }
+                    _ => None,
+                }),
+                Some(NegotiationState::Disabled)
+            );
 
             client_conn.close(AppClose(0));
             let _ = within("client closed", client_conn.closed()).await;
@@ -686,10 +712,8 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             .await
             .unwrap();
 
-            assert_eq!(server_stub.total_wait_calls(), 0);
-            assert_eq!(server_stub.total_visit_calls(), 0);
-            assert_eq!(client_stub.total_wait_calls(), 0);
-            assert_eq!(client_stub.total_visit_calls(), 0);
+            server_stub.assert_untouched();
+            client_stub.assert_untouched();
 
             // Also verify negotiation really settled to Disabled.
             assert_eq!(

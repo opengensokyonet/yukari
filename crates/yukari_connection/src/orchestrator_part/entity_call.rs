@@ -136,28 +136,32 @@ where
     loop {
         let (desired, version) =
             collect_published_candidates::<AddressLinkOf<T>, LocalOf<T>>(&published);
-        let keep_running = host.with(|mut view| {
+        let seen_observer_epoch = host.with(|mut view| {
             let list_pat![closing, state, _sources, pending] = view.needs();
             if closing.is_written() {
-                return false;
+                return None;
             }
+            let seen_observer_epoch = state.observer_epoch();
             let Ok(control_pending) = sync_entity_desired(state, &desired) else {
-                return false;
+                return None;
             };
             if control_pending {
                 pending.defer();
             }
-            true
+            Some(seen_observer_epoch)
         });
-        if !keep_running {
+        let Some(seen_observer_epoch) = seen_observer_epoch else {
             return;
-        }
+        };
 
         let outcome = wait_entity_triggers::<AddressLinkOf<T>, _>(&published, version, |waker| {
             host.with(|mut view| {
                 let list_pat![closing, state, _sources, _pending] = view.needs();
                 if closing.is_written() || !state.is_enabled() {
                     return Poll::Ready(WaitOutcome::Stop);
+                }
+                if state.observer_epoch() != seen_observer_epoch {
+                    return Poll::Ready(WaitOutcome::Continue);
                 }
                 state.register_observer_waker(waker);
                 Poll::Pending

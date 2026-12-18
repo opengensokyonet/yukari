@@ -86,7 +86,10 @@ where
                 DatagramAcceptance,
                 List![Mut<PathTableOf<T>>, Ref<LogicalPathAdmissions<P>>],
             >,
-            Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+            List![
+                Mut<YukariStateOf<T>>,
+                Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+            ],
         ],
     >;
     type Plan = Declared<Self>;
@@ -139,7 +142,10 @@ where
                         DatagramAcceptance,
                         List![Mut<PathTableOf<T>>, Ref<LogicalPathAdmissions<P>>],
                     >,
-                    Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+                    List![
+                        Mut<YukariStateOf<T>>,
+                        Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
+                    ],
                 ],
             >,
         >,
@@ -186,50 +192,96 @@ where
             return;
         };
 
-        let connect_fut = host.with(|mut view| {
-            let (closed, next) = view
-                .needs()
-                .reborrow()
-                .next(|list_pat![closing, _]| closing.is_written());
-            if closed {
-                return None;
+        enum ConnectInit<F> {
+            Closed,
+            Cancelled,
+            Ready(F),
+        }
+
+        let connect_init = host.with(|mut view| {
+            let (abort, next) = view.needs().reborrow().next(|list_pat![closing, state]| {
+                if closing.is_written() {
+                    Some(ConnectInit::Closed)
+                } else if !state.is_entity_probe_still_relevant(probe.path_id) {
+                    Some(ConnectInit::Cancelled)
+                } else {
+                    None
+                }
+            });
+            if let Some(early) = abort {
+                return early;
             }
             next.next(|list_pat![connector, entries]| {
-                let beside = entries.iter().find_map(|(_, list_pat![id, entry])| {
+                let Some(beside) = entries.iter().find_map(|(_, list_pat![id, entry])| {
                     (id.local == probe.local
                         || matches!(
                             (id.local.as_socket_addr(), probe.local.as_socket_addr()),
                             (Some(a), Some(b)) if a == b
                         ))
                     .then_some(*entry)
-                })?;
-                Some(connector.connect_beside(beside, probe.client))
+                }) else {
+                    return ConnectInit::Cancelled;
+                };
+                ConnectInit::Ready(connector.connect_beside(beside, probe.client))
             })
             .0
         });
 
-        let Some(connect_fut) = connect_fut else {
-            continue;
+        let connect_fut = match connect_init {
+            ConnectInit::Closed => return,
+            ConnectInit::Cancelled => continue,
+            ConnectInit::Ready(fut) => fut,
         };
+
+        enum ConnectPoll<T> {
+            Closed,
+            Cancelled,
+            Finished(T),
+        }
 
         let mut connect_fut = pin!(connect_fut);
         let result = poll_fn(|cx| {
-            let closed = host.with(|mut view| {
-                view.needs()
-                    .reborrow()
-                    .next(|list_pat![closing, state]| {
-                        if closing.is_written() {
-                            state.clear_probe_waker();
-                            true
-                        } else {
-                            state.set_probe_waker(cx.waker());
-                            false
-                        }
-                    })
-                    .0
+            let status = host.with(|mut view| {
+                let (early, next) = view.needs().reborrow().next(|list_pat![closing, state]| {
+                    if closing.is_written() {
+                        state.clear_probe_waker();
+                        Some(ConnectPoll::Closed)
+                    } else if !state.is_entity_probe_still_relevant(probe.path_id) {
+                        state.clear_probe_waker();
+                        Some(ConnectPoll::Cancelled)
+                    } else {
+                        state.set_probe_waker(cx.waker());
+                        None
+                    }
+                });
+                if let Some(done) = early {
+                    return Some(done);
+                }
+                let (has_logical, next) = next
+                    .skip()
+                    .next(|logicals| logicals.get(&probe.path_id).is_some());
+                if !has_logical {
+                    return Some(ConnectPoll::Cancelled);
+                }
+                let (side_live, _) = next.next(|sides| {
+                    sides
+                        .get(&probe.path_id)
+                        .is_some_and(|migration| !migration.is_abandoned())
+                });
+                if !side_live {
+                    return Some(ConnectPoll::Cancelled);
+                }
+                None
             });
-            if closed {
-                return Poll::Ready(None);
+            if let Some(done) = status {
+                if matches!(done, ConnectPoll::Cancelled) {
+                    host.with(|mut view| {
+                        view.needs()
+                            .reborrow()
+                            .next(|list_pat![_, state]| state.clear_probe_waker());
+                    });
+                }
+                return Poll::Ready(done);
             }
             let polled = connect_fut.as_mut().poll(cx);
             if polled.is_ready() {
@@ -239,21 +291,22 @@ where
                         .next(|list_pat![_, state]| state.clear_probe_waker());
                 });
             }
-            polled.map(Some)
+            polled.map(ConnectPoll::Finished)
         })
         .await;
 
         match result {
-            None => return,
-            Some(Err(_)) => continue,
-            Some(Ok(link)) => {
+            ConnectPoll::Closed => return,
+            ConnectPoll::Cancelled | ConnectPoll::Finished(Err(_)) => continue,
+            ConnectPoll::Finished(Ok(link)) => {
                 host.with(|mut view| {
                     let link_id = link.id().clone();
-                    let (closed, next) = view
-                        .needs()
-                        .reborrow()
-                        .next(|list_pat![closing, _]| closing.is_written());
-                    if closed {
+                    let (abort, next) =
+                        view.needs().reborrow().next(|list_pat![closing, state]| {
+                            closing.is_written()
+                                || !state.is_entity_probe_still_relevant(probe.path_id)
+                        });
+                    if abort {
                         return;
                     }
                     let (has_logical, next) = next
@@ -285,7 +338,8 @@ where
                     if !claimed {
                         return;
                     }
-                    next.next(|requests| {
+                    next.next(|list_pat![state, requests]| {
+                        state.record_entity_active_probe_started(probe.path_id);
                         requests.push(NodeRequest::new(
                             KeyAddress::here(),
                             ConnectionRequest::AddLinkPath {

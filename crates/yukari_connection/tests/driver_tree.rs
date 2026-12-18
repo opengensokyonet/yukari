@@ -8,8 +8,10 @@
 mod driver_tree {
     #[macro_use]
     pub mod fixtures;
+    pub mod lifecycle_regressions;
     #[macro_use]
     pub mod rogue_part;
     pub mod scenarios;
+    pub mod security_regressions;
     pub mod support;
 }

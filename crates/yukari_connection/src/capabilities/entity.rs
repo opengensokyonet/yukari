@@ -88,6 +88,12 @@ where
         self.state.entity().map(|e| &e.request_pairing)
     }
 
+    /// Returns the monotonic observer wake epoch, incremented whenever Yukari
+    /// wakes registered observers.
+    pub fn observer_epoch(&mut self) -> u64 {
+        self.state.observer_epoch()
+    }
+
     /// Registers `waker` to be notified on future Yukari mechanism events or
     /// connection close.
     pub fn register_waker(&mut self, waker: &Waker) {

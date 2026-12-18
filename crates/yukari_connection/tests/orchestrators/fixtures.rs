@@ -251,6 +251,14 @@ impl CountingAddressStub {
         self.visit_external_calls.load(Ordering::SeqCst)
             + self.visit_published_calls.load(Ordering::SeqCst)
     }
+
+    pub fn assert_untouched(&self) {
+        assert_eq!(self.network_epoch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(self.observation_version_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(self.published_version_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(self.total_wait_calls(), 0);
+        assert_eq!(self.total_visit_calls(), 0);
+    }
 }
 
 impl LocalNetworkChanges for CountingAddressStub {

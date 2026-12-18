@@ -44,13 +44,16 @@ use crate::{
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
     orchestrator_bridge::{
-        candidate_link_options, commit_client_pair_started, deduplicate_socket_addrs,
-        precheck_client_pair_quota, step_client_orchestrator,
+        candidate_link_options, commit_client_pair_started_prechecked, deduplicate_socket_addrs,
+        step_client_orchestrator, validate_and_precheck_client_pair,
     },
-    pairing::{BeginPairError, ClientPairingCore, RequestPairingReceiver},
+    pairing::{ClientPairingCore, RequestPairingReceiver},
     policy::AddressFilterPolicy,
     quota::QuotaExhaustedError,
 };
+
+pub(crate) type TimedPairResult<T, P> =
+    Result<(PathId, InstantOf<T>), BeginPairAndProbeError<CloseCauseOf<T, P>>>;
 
 /// Position bounds required by [`YukariClientGuard`].
 #[doc(hidden)]
@@ -201,6 +204,12 @@ where
             .0
     }
 
+    /// Returns the monotonic observer wake epoch, incremented whenever Yukari
+    /// wakes registered observers.
+    pub fn observer_epoch(&mut self) -> u64 {
+        self.with_state(|state, _, _| state.observer_epoch())
+    }
+
     /// Registers `waker` to be notified on future Yukari mechanism events or
     /// connection close.
     pub fn register_waker(&mut self, waker: &Waker) {
@@ -262,8 +271,21 @@ where
     }
 
     /// Requests a keepalive `PING` on the active link path of `path`.
-    pub fn ping_path(&mut self, path: PathId) {
-        self.with_state(|_, _, mut ping| ping.ping::<Part>(YUKARI_AUTH, path));
+    ///
+    /// Returns `true` if `path` is a tracked additional path and the ping was
+    /// queued, or `false` for `PathId::ZERO`, untracked paths, or disabled
+    /// Yukari state.
+    pub fn ping_path(&mut self, path: PathId) -> bool {
+        self.with_state(|state, _, mut ping| {
+            let tracked = state
+                .client()
+                .is_some_and(|c| path != PathId::ZERO && c.tracked_paths.contains(&path));
+            if !tracked {
+                return false;
+            }
+            ping.ping::<Part>(YUKARI_AUTH, path);
+            true
+        })
     }
 
     /// Notifies `orchestrator` of a verified local network change using the
@@ -320,6 +342,38 @@ pub enum BeginPairAndProbeError<C> {
     /// Yukari is not negotiated and enabled as a client on this connection.
     #[snafu(display("yukari client state is not enabled"))]
     NotEnabled,
+    /// Target entity address is not present in the client's candidate table.
+    #[snafu(display("candidate address {address} not found in candidate table"))]
+    CandidateNotFound {
+        /// Entity address that was not found.
+        address: SocketAddr,
+    },
+    /// Target entity candidate's reachability or generation did not match.
+    #[snafu(display("candidate {address} reachability or generation mismatch"))]
+    CandidateMismatch {
+        /// Entity address with mismatched metadata.
+        address: SocketAddr,
+    },
+    /// Target entity address is blocked as withdrawn at `generation`.
+    #[snafu(display("candidate address {address} is blocked as withdrawn"))]
+    CandidateWithdrawnBlocked {
+        /// Blocked entity address.
+        address: SocketAddr,
+        /// Blocked candidate generation.
+        generation: VarInt,
+    },
+    /// An endpoint address failed the client's address filter policy.
+    #[snafu(display("address {address} rejected by address filter"))]
+    AddressFiltered {
+        /// Rejected endpoint address.
+        address: SocketAddr,
+    },
+    /// The supplied link's peer address does not match `addresses.entity()`.
+    #[snafu(display("link peer address does not match expected entity address {expected}"))]
+    LinkPeerMismatch {
+        /// Expected entity address from `PAIR_PATH`.
+        expected: SocketAddr,
+    },
     /// Client probe quota could not cover the probe prepayment and reserve floor.
     #[snafu(display("insufficient client probe quota to start pairing"))]
     QuotaExhausted {
@@ -331,12 +385,6 @@ pub enum BeginPairAndProbeError<C> {
     ClaimAndAdd {
         /// Underlying multipath claim-and-add error.
         source: ClaimNextAndAddError<C>,
-    },
-    /// Recording the pairing state in [`ClientPairingCore`] failed.
-    #[snafu(display("failed to record client pairing state"))]
-    BeginPair {
-        /// Underlying pairing core error.
-        source: BeginPairError,
     },
 }
 
@@ -378,7 +426,12 @@ pub struct YukariClientPairGuard<
 
 impl<T, P, I> YukariClientPairGuard<'_, T, P, I>
 where
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<
+            Side: ClientSideTypes,
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Peer: LocalSocketAddr>,
+        >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -387,15 +440,16 @@ where
         + 'static,
     I: Pos<Inner: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>,
 {
-    /// Atomically pre-checks client probe quota, claims the next prepared path
-    /// and queues `link` as an unvalidated candidate, debits quota, queues
-    /// `PAIR_PATH`, and schedules control frame transmission.
+    /// Atomically validates candidate/policy/link invariants, pre-checks client
+    /// probe quota, claims the next prepared path and queues `link` as an
+    /// unvalidated candidate, debits quota, queues `PAIR_PATH`, and schedules
+    /// control frame transmission.
     ///
     /// # Errors
     ///
     /// Returns [`BeginPairAndProbeError`] without debiting quota or queuing any
-    /// `PAIR_PATH` frame if Yukari is not enabled, quota is exhausted, or
-    /// claiming/adding the link path fails.
+    /// `PAIR_PATH` frame if Yukari is not enabled, candidate/filter/link checks
+    /// fail, quota is exhausted, or claiming/adding the link path fails.
     pub fn begin_pair_and_probe(
         self,
         link: T::Link,
@@ -403,12 +457,30 @@ where
         reachability: Reachability,
         generation: VarInt,
     ) -> Result<PathId, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
-        let (prepaid, next) = self.steps.next(|list_pat![state, clock]| {
-            precheck_client_pair_quota(state, clock.now(), reachability, |at, by| {
-                clock.checked_add(at, by)
-            })
+        self.begin_pair_and_probe_timed(link, addresses, reachability, generation)
+            .map(|(path_id, _)| path_id)
+    }
+
+    pub(crate) fn begin_pair_and_probe_timed(
+        self,
+        link: T::Link,
+        addresses: PairAddresses,
+        reachability: Reachability,
+        generation: VarInt,
+    ) -> TimedPairResult<T, P> {
+        let link_peer_addr = link.id().peer.as_socket_addr();
+        let (prechecked, next) = self.steps.next(|list_pat![state, clock]| {
+            validate_and_precheck_client_pair(
+                state,
+                link_peer_addr,
+                addresses,
+                reachability,
+                generation,
+                clock.now(),
+                |at, by| clock.checked_add(at, by),
+            )
         });
-        let prepaid = prepaid?;
+        let (prepaid, now) = prechecked?;
 
         let (claimed, next) = next.next(|claim| {
             claim
@@ -418,19 +490,19 @@ where
         let path_id = claimed?;
 
         next.next(|list_pat![state, clock, mut wake]| {
-            commit_client_pair_started(
+            commit_client_pair_started_prechecked(
                 state,
                 path_id,
                 addresses,
                 reachability,
                 generation,
-                clock.now(),
+                now,
                 |at, by| clock.checked_add(at, by),
-            )?;
+            );
             if let Some(waker) = state.mark_control_pending() {
                 wake.wake::<Part>(YUKARI_AUTH, &waker);
             }
-            Ok(path_id)
+            Ok((path_id, now))
         })
         .0
     }

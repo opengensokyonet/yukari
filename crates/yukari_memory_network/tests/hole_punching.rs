@@ -11,6 +11,7 @@ mod hole_punching {
     mod endpoint;
     #[macro_use]
     mod harness;
+    mod ceiling_policy;
     mod lifecycle;
     mod nat_matrix;
     mod rigs;

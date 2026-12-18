@@ -17,23 +17,48 @@ use sakuya_connection::{
     start::{ConnectionStartOf, PartStarts},
     v1::{Choices, path_validation::PathValidationOutcome},
 };
+use sakuya_connection_multipath::paths::{PathIdStatus, Paths, State as PathState};
 use sakuya_link::Link;
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::{role::Role, transport_error::TransportErrorCode};
 use yukari_wire::{
-    frame::request_pairing::RequestPairingFrame, transport_parameter::MaxCandidateAddresses,
+    frame::{pair_path::PairPathFrame, request_pairing::RequestPairingFrame},
+    transport_parameter::MaxCandidateAddresses,
 };
 
 use crate::{
     YukariArgs, YukariAuth,
     candidate_table::CandidateTable,
     negotiation::NegotiationState,
-    pairing::{ClientPairingCore, EntityPairingCore, RequestPairingReceiver, RequestPairingSender},
+    pairing::{
+        ClientPairingCore, EntityPairAction, EntityPairingCore, EntityPathStatus,
+        RequestPairingReceiver, RequestPairingSender,
+    },
     policy::AddressFilterPolicy,
     publish_table::{OutboundCandidateFrame, PublishTable},
     quota::{ProbePrepayment, ProbeTokenBucket},
     sending::{YukariControlIntent, YukariControlSummary},
 };
+
+pub(crate) const MAX_PENDING_READY_PAIRS: usize = 64;
+pub(crate) const MAX_PENDING_ABANDONS: usize = 64;
+pub(crate) const MAX_PENDING_PROBES: usize = 16;
+
+pub(crate) fn entity_path_status<F>(paths: &Paths<F>, path_id: PathId) -> EntityPathStatus {
+    if path_id > paths.local_limit() {
+        EntityPathStatus::ExceedsLocalLimit
+    } else {
+        match paths.target(path_id) {
+            PathIdStatus::Held | PathIdStatus::Ended => EntityPathStatus::Abandoned,
+            PathIdStatus::Unused | PathIdStatus::Live(PathState::Prepared) => {
+                EntityPathStatus::UnusedOrPrepared
+            }
+            PathIdStatus::Live(PathState::Claimed | PathState::Open) => {
+                EntityPathStatus::OpenedByClientPacket
+            }
+        }
+    }
+}
 
 /// Local endpoint type for links in connection choices `T`.
 pub type LocalOf<T> = <<T as ConnectionChoices>::Link as Link>::Local;
@@ -102,6 +127,13 @@ pub(crate) struct ClientMechanismState<I> {
     pub(crate) validated_paths: BTreeSet<PathId>,
 }
 
+/// Buffered `PAIR_PATH` frame that arrived before `NodeStarted<LogicalPath>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingReadyPair<I> {
+    pub(crate) frame: PairPathFrame,
+    pub(crate) received_at: I,
+}
+
 /// Entity-side protocol state active once Yukari is negotiated on a server.
 #[derive(Debug)]
 pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
@@ -112,8 +144,29 @@ pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
     pub(crate) quota: ProbeTokenBucket<I>,
     pub(crate) address_filter: AddressFilterPolicy,
     pub(crate) pending_abandons: BTreeMap<PathId, TransportErrorCode>,
+    pub(crate) pending_ready_pairs: BTreeMap<PathId, PendingReadyPair<I>>,
     pub(crate) pending_probes: VecDeque<EntityActiveProbe<Local>>,
+    pub(crate) active_probe_paths: BTreeSet<PathId>,
     pub(crate) started_paths: BTreeSet<PathId>,
+}
+
+impl<I, Local> EntityMechanismState<I, Local> {
+    pub(crate) fn insert_pending_abandon(&mut self, path_id: PathId, error: TransportErrorCode) {
+        if !self.pending_abandons.contains_key(&path_id)
+            && self.pending_abandons.len() >= MAX_PENDING_ABANDONS
+        {
+            self.pending_abandons.pop_first();
+        }
+        self.pending_abandons.insert(path_id, error);
+    }
+
+    fn clear_path(&mut self, path_id: PathId) {
+        self.started_paths.remove(&path_id);
+        self.pending_abandons.remove(&path_id);
+        self.pending_ready_pairs.remove(&path_id);
+        self.active_probe_paths.remove(&path_id);
+        self.pending_probes.retain(|probe| probe.path_id != path_id);
+    }
 }
 
 pub(crate) enum MechanismPhase<I, Local = SocketAddr> {
@@ -132,6 +185,7 @@ pub struct YukariState<I, Local = SocketAddr> {
     pub(crate) control_pending: bool,
     pub(crate) pairing_required_close: bool,
     pub(crate) observer_wakers: Vec<Waker>,
+    pub(crate) observer_epoch: u64,
     pub(crate) probe_waker: Option<Waker>,
 }
 
@@ -156,7 +210,7 @@ impl<I, Local> Drop for YukariState<I, Local> {
 }
 
 impl<I, Local> YukariState<I, Local> {
-    fn new(args: YukariArgs) -> Self {
+    pub(crate) fn new(args: YukariArgs) -> Self {
         Self {
             phase: MechanismPhase::Negotiating { args },
             events: VecDeque::new(),
@@ -164,6 +218,7 @@ impl<I, Local> YukariState<I, Local> {
             control_pending: false,
             pairing_required_close: false,
             observer_wakers: Vec::new(),
+            observer_epoch: 0,
             probe_waker: None,
         }
     }
@@ -264,7 +319,9 @@ impl<I, Local> YukariState<I, Local> {
                             quota: ProbeTokenBucket::new(args.quota(), now),
                             address_filter: args.address_filter(),
                             pending_abandons: BTreeMap::new(),
+                            pending_ready_pairs: BTreeMap::new(),
                             pending_probes: VecDeque::new(),
+                            active_probe_paths: BTreeSet::new(),
                             started_paths: BTreeSet::new(),
                         });
                     }
@@ -292,7 +349,18 @@ impl<I, Local> YukariState<I, Local> {
             .any(|existing| existing.will_wake(waker))
     }
 
+    pub(crate) fn fail_local_configuration(&mut self) {
+        self.phase = MechanismPhase::Disabled;
+        self.wake_observers();
+        self.wake_probe();
+    }
+
+    pub(crate) const fn observer_epoch(&self) -> u64 {
+        self.observer_epoch
+    }
+
     pub(crate) fn wake_observers(&mut self) {
+        self.observer_epoch = self.observer_epoch.wrapping_add(1);
         for waker in self.observer_wakers.drain(..) {
             waker.wake();
         }
@@ -329,6 +397,47 @@ impl<I, Local> YukariState<I, Local> {
         self.entity_mut()?.pending_probes.pop_front()
     }
 
+    pub(crate) fn is_entity_probe_still_relevant(&self, path_id: PathId) -> bool {
+        self.entity()
+            .is_some_and(|entity| entity.started_paths.contains(&path_id))
+    }
+
+    pub(crate) fn record_entity_active_probe_started(&mut self, path_id: PathId) {
+        if let Some(entity) = self.entity_mut() {
+            entity.active_probe_paths.insert(path_id);
+        }
+    }
+
+    pub(crate) fn prune_ended_entity_paths(
+        &mut self,
+        mut status_of: impl FnMut(PathId) -> PathIdStatus,
+    ) {
+        let Some(entity) = self.entity_mut() else {
+            return;
+        };
+        entity
+            .pairing
+            .retain_paths(|&path_id| status_of(path_id) != PathIdStatus::Ended);
+        entity
+            .started_paths
+            .retain(|&path_id| status_of(path_id) != PathIdStatus::Ended);
+        entity
+            .active_probe_paths
+            .retain(|&path_id| status_of(path_id) != PathIdStatus::Ended);
+        entity.pending_abandons.retain(|&path_id, _| {
+            !matches!(status_of(path_id), PathIdStatus::Held | PathIdStatus::Ended)
+        });
+        entity.pending_ready_pairs.retain(|&path_id, _| {
+            !matches!(status_of(path_id), PathIdStatus::Held | PathIdStatus::Ended)
+        });
+        entity.pending_probes.retain(|probe| {
+            !matches!(
+                status_of(probe.path_id),
+                PathIdStatus::Held | PathIdStatus::Ended
+            )
+        });
+    }
+
     pub(crate) fn mark_control_pending(&mut self) -> Option<ComponentWaker> {
         self.control_pending = true;
         self.actor_waker
@@ -359,7 +468,7 @@ impl<I, Local> YukariState<I, Local> {
         let mut intents = Vec::new();
         match &self.phase {
             MechanismPhase::Client(client) => {
-                if let Some(frame) = client.pairing.peek_pending_frame() {
+                for frame in client.pairing.peek_all_pending_frames() {
                     intents.push(YukariControlIntent::PairPath(frame));
                 }
             }
@@ -367,7 +476,7 @@ impl<I, Local> YukariState<I, Local> {
                 if let Some(frame) = entity.request_pairing.peek_pending_frame() {
                     intents.push(YukariControlIntent::RequestPairing(frame));
                 }
-                if let Some(outbound) = entity.publish_table.peek_pending_frame() {
+                for outbound in entity.publish_table.peek_all_pending_frames() {
                     intents.push(match outbound {
                         OutboundCandidateFrame::Candidate(frame) => {
                             YukariControlIntent::CandidateAddress(frame)
@@ -455,21 +564,56 @@ impl<I, Local> YukariState<I, Local> {
                 .pairing
                 .on_path_abandoned(path_id, code, current_max_generation);
         }
-        client.tracked_paths.remove(&path_id);
+        let was_tracked = client.tracked_paths.remove(&path_id);
         client.validated_paths.remove(&path_id);
-        self.push_event(YukariMechanismEvent::PathAbandoned { path_id, error });
+        if was_tracked {
+            self.push_event(YukariMechanismEvent::PathAbandoned { path_id, error });
+        }
+    }
+
+    pub(crate) fn on_local_path_abandoned(&mut self, path_id: PathId) {
+        if path_id == PathId::ZERO {
+            return;
+        }
+        match &mut self.phase {
+            MechanismPhase::Client(client) => {
+                let was_tracked = client.tracked_paths.remove(&path_id);
+                client.validated_paths.remove(&path_id);
+                if !client.pairing.is_abandoned(path_id) {
+                    client
+                        .pairing
+                        .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
+                }
+                if was_tracked {
+                    self.push_event(YukariMechanismEvent::PathAbandoned {
+                        path_id,
+                        error: None,
+                    });
+                }
+            }
+            MechanismPhase::Entity(entity) => {
+                entity.clear_path(path_id);
+                self.wake_probe();
+            }
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+        }
     }
 
     pub(crate) fn on_path_validated(&mut self, path_id: PathId) {
         if path_id == PathId::ZERO {
             return;
         }
-        let Some(client) = self.client_mut() else {
-            return;
-        };
-        if client.tracked_paths.contains(&path_id) {
-            client.validated_paths.insert(path_id);
-            self.push_event(YukariMechanismEvent::PathValidated { path_id });
+        match &mut self.phase {
+            MechanismPhase::Client(client) => {
+                if client.tracked_paths.contains(&path_id) && client.validated_paths.insert(path_id)
+                {
+                    self.push_event(YukariMechanismEvent::PathValidated { path_id });
+                }
+            }
+            MechanismPhase::Entity(entity) => {
+                entity.active_probe_paths.remove(&path_id);
+            }
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }
     }
 
@@ -501,27 +645,80 @@ impl<I, Local> YukariState<I, Local> {
         if path_id == PathId::ZERO {
             return false;
         }
-        let Some(client) = self.client_mut() else {
-            return false;
-        };
-        if !client.tracked_paths.contains(&path_id) || client.validated_paths.contains(&path_id) {
-            return false;
+        match &mut self.phase {
+            MechanismPhase::Client(client) => {
+                if !client.tracked_paths.contains(&path_id)
+                    || client.validated_paths.contains(&path_id)
+                {
+                    return false;
+                }
+                client.tracked_paths.remove(&path_id);
+                self.on_path_validation_failed(path_id, PathValidationOutcome::AddressFailed);
+                true
+            }
+            MechanismPhase::Entity(entity) => entity.active_probe_paths.remove(&path_id),
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => false,
         }
-        client.tracked_paths.remove(&path_id);
-        self.on_path_validation_failed(path_id, PathValidationOutcome::AddressFailed);
-        true
     }
 
     pub(crate) fn on_logical_path_started(
         &mut self,
         path_id: PathId,
-    ) -> Option<TransportErrorCode> {
+        current_status: EntityPathStatus,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Option<TransportErrorCode>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+        Local: Clone,
+    {
         if path_id == PathId::ZERO {
             return None;
         }
         let entity = self.entity_mut()?;
         entity.started_paths.insert(path_id);
-        entity.pending_abandons.remove(&path_id)
+        if let Some(error) = entity.pending_abandons.remove(&path_id) {
+            entity.pending_ready_pairs.remove(&path_id);
+            return Some(error);
+        }
+        let pending = entity.pending_ready_pairs.remove(&path_id)?;
+        let action = if entity.pending_probes.len() >= MAX_PENDING_PROBES {
+            entity.pairing.record_pair_without_active_probe(
+                &pending.frame,
+                current_status,
+                &entity.publish_table,
+            )
+        } else {
+            entity.pairing.on_pair_path_with(
+                &pending.frame,
+                current_status,
+                &entity.publish_table,
+                &mut entity.quota,
+                &entity.address_filter,
+                now,
+                checked_add,
+            )
+        };
+        match action {
+            Ok(EntityPairAction::AbandonPath { error, .. }) => Some(error),
+            Ok(EntityPairAction::ActiveProbe {
+                path_id,
+                local,
+                client,
+                prepayment,
+            }) => {
+                entity.pending_probes.push_back(EntityActiveProbe {
+                    path_id,
+                    local,
+                    client,
+                    prepayment,
+                });
+                self.wake_probe();
+                None
+            }
+            Ok(EntityPairAction::Ignore | EntityPairAction::AcceptWithoutActiveProbe { .. })
+            | Err(_) => None,
+        }
     }
 
     pub(crate) fn on_path_retired(&mut self, path_id: PathId) {
@@ -538,11 +735,29 @@ impl<I, Local> YukariState<I, Local> {
             }
             MechanismPhase::Entity(entity) => {
                 entity.pairing.on_path_retired(path_id);
-                entity.started_paths.remove(&path_id);
-                entity.pending_abandons.remove(&path_id);
-                entity
-                    .pending_probes
-                    .retain(|probe| probe.path_id != path_id);
+                entity.clear_path(path_id);
+                self.wake_probe();
+            }
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+        }
+    }
+
+    pub(crate) fn on_path_entry_ended(&mut self, path_id: PathId) {
+        if path_id == PathId::ZERO {
+            return;
+        }
+        match &mut self.phase {
+            MechanismPhase::Client(client) => {
+                if client.path_entities.contains_key(&path_id)
+                    || client.tracked_paths.contains(&path_id)
+                {
+                    self.on_path_retired(path_id);
+                }
+            }
+            MechanismPhase::Entity(entity) => {
+                entity.pairing.on_path_retired(path_id);
+                entity.clear_path(path_id);
+                self.wake_probe();
             }
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }

@@ -16,7 +16,7 @@ use yukari_wire::frame::request_pairing::RequestPairingFrame;
 use yukari_wire::reachability::Reachability;
 
 use crate::policy::AddressFilterPolicy;
-use crate::publish_table::PublishTable;
+use crate::publish_table::{PublishTable, PublishedCandidate};
 use crate::quota::{ProbePrepayment, ProbeTokenBucket, QuotaExhaustedError};
 
 /// Default upper bound on per-address `CANDIDATE_ADDRESS_WITHDRAWN` block
@@ -98,14 +98,16 @@ impl RequestPairingSender {
         Some(frame)
     }
 
-    /// Marks `frame` acknowledged if it matches the currently in-flight level.
+    /// Marks `frame` acknowledged if it matches the currently in-flight or
+    /// re-queued pending level (tolerating spurious loss reordering).
     pub fn on_frame_acked(&mut self, frame: RequestPairingFrame) {
         let current_required = self.level == PairingRequestLevel::Required;
-        if self.transmission
-            == (RequestTransmission::InFlight {
-                required: frame.is_required(),
-            })
-            && frame.is_required() == current_required
+        if frame.is_required() == current_required
+            && (self.transmission
+                == RequestTransmission::InFlight {
+                    required: frame.is_required(),
+                }
+                || self.transmission == RequestTransmission::PendingSend)
         {
             self.transmission = RequestTransmission::Idle;
         }
@@ -324,20 +326,22 @@ impl<Local> EntityPairingCore<Local> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn on_pair_path_with<I>(
+    /// Returns the recorded addresses for `path_id`, if already seen.
+    pub(crate) fn seen_addresses(&self, path_id: PathId) -> Option<PairAddresses> {
+        self.seen_pairs.get(&path_id).copied()
+    }
+
+    /// Retains only tracked `seen_pairs` entries satisfying `keep`.
+    pub(crate) fn retain_paths(&mut self, mut keep: impl FnMut(&PathId) -> bool) {
+        self.seen_pairs.retain(|path_id, _| keep(path_id));
+    }
+
+    fn validate_and_record_pair<'p>(
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
-        published: &PublishTable<Local>,
-        quota: &mut ProbeTokenBucket<I>,
-        filter: &AddressFilterPolicy,
-        now: I,
-        checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
-    where
-        Local: Clone,
-        I: Ord + Copy + Sub<Output = Duration>,
+        published: &'p PublishTable<Local>,
+    ) -> Result<Result<&'p PublishedCandidate<Local>, EntityPairAction<Local>>, PairPathProtocolError>
     {
         let path_id = frame.path_id().get();
         if path_id == PathId::ZERO {
@@ -354,25 +358,69 @@ impl<Local> EntityPairingCore<Local> {
             if previous != addresses {
                 return Err(PairPathProtocolError::ConflictingPairPath { path_id });
             }
-            return Ok(EntityPairAction::Ignore);
+            return Ok(Err(EntityPairAction::Ignore));
         }
 
         self.seen_pairs.insert(path_id, addresses);
 
         if path_status == EntityPathStatus::Abandoned {
-            return Ok(EntityPairAction::Ignore);
+            return Ok(Err(EntityPairAction::Ignore));
         }
 
         let Some(candidate) = published.lookup_current(addresses.entity()) else {
-            return Ok(EntityPairAction::AbandonPath {
+            return Ok(Err(EntityPairAction::AbandonPath {
                 path_id,
                 error: CANDIDATE_ADDRESS_WITHDRAWN,
-            });
+            }));
         };
 
         if path_status == EntityPathStatus::OpenedByClientPacket {
-            return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
+            return Ok(Err(EntityPairAction::AcceptWithoutActiveProbe { path_id }));
         }
+
+        Ok(Ok(candidate))
+    }
+
+    /// Validates and records an incoming `PAIR_PATH` frame without debiting the
+    /// probe quota bucket or requesting an active entity probe.
+    ///
+    /// Used when queuing is degraded (e.g., pending ready or probe queues are
+    /// full) or when a candidate was already withdrawn.
+    pub(crate) fn record_pair_without_active_probe(
+        &mut self,
+        frame: &PairPathFrame,
+        path_status: EntityPathStatus,
+        published: &PublishTable<Local>,
+    ) -> Result<EntityPairAction<Local>, PairPathProtocolError> {
+        match self.validate_and_record_pair(frame, path_status, published)? {
+            Ok(_) => Ok(EntityPairAction::AcceptWithoutActiveProbe {
+                path_id: frame.path_id().get(),
+            }),
+            Err(action) => Ok(action),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_pair_path_with<I>(
+        &mut self,
+        frame: &PairPathFrame,
+        path_status: EntityPathStatus,
+        published: &PublishTable<Local>,
+        quota: &mut ProbeTokenBucket<I>,
+        filter: &AddressFilterPolicy,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
+    where
+        Local: Clone,
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let candidate = match self.validate_and_record_pair(frame, path_status, published)? {
+            Ok(candidate) => candidate,
+            Err(action) => return Ok(action),
+        };
+        let path_id = frame.path_id().get();
+        let addresses = frame.addresses();
 
         match candidate.reachability {
             Reachability::Relay | Reachability::Open => {
@@ -582,11 +630,50 @@ impl ClientPairingCore {
         ))
     }
 
+    /// Peeks at all pending `PAIR_PATH` frames in ascending `PathId` order
+    /// without marking them in flight.
+    pub(crate) fn peek_all_pending_frames(&self) -> Vec<PairPathFrame> {
+        self.records
+            .iter()
+            .filter(|(_, rec)| rec.state == PairFrameState::PendingSend)
+            .map(|(&path_id, rec)| {
+                PairPathFrame::new(VarIntField::shortest(path_id), rec.addresses)
+            })
+            .collect()
+    }
+
+    /// Returns `true` if `expected` is currently pending for its `path_id`.
+    pub(crate) fn has_pending_frame(&self, expected: PairPathFrame) -> bool {
+        let path_id = expected.path_id().get();
+        self.records
+            .get(&path_id)
+            .filter(|rec| rec.state == PairFrameState::PendingSend)
+            .map(|rec| PairPathFrame::new(VarIntField::shortest(path_id), rec.addresses))
+            == Some(expected)
+    }
+
+    /// Marks `path_id` in flight only if it is currently pending send.
+    pub(crate) fn mark_frame_in_flight(&mut self, path_id: PathId) -> bool {
+        let Some(record) = self.records.get_mut(&path_id) else {
+            return false;
+        };
+        if record.state == PairFrameState::PendingSend {
+            record.state = PairFrameState::InFlight;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Marks the `PAIR_PATH` frame for `path_id` as acknowledged if it is
-    /// currently in flight.
+    /// currently in flight or re-queued pending send (tolerating spurious loss
+    /// reordering).
     pub fn on_frame_acked(&mut self, path_id: PathId) {
         if let Some(record) = self.records.get_mut(&path_id)
-            && record.state == PairFrameState::InFlight
+            && matches!(
+                record.state,
+                PairFrameState::InFlight | PairFrameState::PendingSend
+            )
         {
             record.state = PairFrameState::Acked;
         }
@@ -640,6 +727,10 @@ impl ClientPairingCore {
         };
         record.state = PairFrameState::Abandoned;
         if error == CANDIDATE_ADDRESS_WITHDRAWN {
+            // `CANDIDATE_ADDRESS_WITHDRAWN` carries no generation on the wire,
+            // so block retries at `record.candidate_generation.max(current_max_generation)`
+            // to suppress same-generation retries; the entity must use a
+            // strictly larger generation if it later re-publishes the address.
             let entity_addr = record.addresses.entity();
             let blocked_gen = record
                 .candidate_generation

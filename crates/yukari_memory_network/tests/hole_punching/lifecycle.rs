@@ -119,8 +119,29 @@ fn withdrawn_candidate_stops_retry_until_higher_generation() {
         })
         .await;
 
-        // Withdraw before PAIR_PATH arrives at the entity.
+        // Drop the initial WITHDRAW packet at server_fwd_lan so c_dir (gen 1)
+        // remains in client's CandidateTable when PATH_ABANDON(CANDIDATE_ADDRESS_WITHDRAWN)
+        // arrives, proving withdrawn_blocked independently suppresses retries.
+        lab.net
+            .set_connected(
+                Attachment::Host {
+                    host: server_host,
+                    realm: server_fwd_lan,
+                },
+                false,
+            )
+            .unwrap();
         rig.server_table.writer.set_local_punch_addresses([]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        lab.net
+            .set_connected(
+                Attachment::Host {
+                    host: server_host,
+                    realm: server_fwd_lan,
+                },
+                true,
+            )
+            .unwrap();
 
         wait_until("client captures withdrawn block for gen 1", || {
             rig.lend_client(|g| {
@@ -131,6 +152,26 @@ fn withdrawn_candidate_stops_retry_until_higher_generation() {
             })
         })
         .await;
+        assert!(
+            rig.lend_client(|g| g.candidates().is_some_and(|c| c
+                .effective_candidates()
+                .iter()
+                .any(|e| { e.address == c_dir && e.generation == VarInt::from(1u8) }))),
+            "c_dir gen 1 must still be in CandidateTable to prove independent withdrawn_blocked gate"
+        );
+
+        let early_mark = lab.net.fates().len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.client_path_state(PathId::new(2)),
+            Some(PathState::Prepared)
+        );
+        assert!(
+            !lab.net.fates()[early_mark..]
+                .iter()
+                .any(|f| f.destination == c_dir),
+            "client retried while c_dir remained in table and withdrawn-blocked"
+        );
 
         lab.net
             .set_impairment(

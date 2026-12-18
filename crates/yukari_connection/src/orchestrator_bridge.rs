@@ -132,11 +132,13 @@ where
                     &mut checked_add,
                 );
             }
+            YukariMechanismEvent::PathRetired { path_id } => {
+                orchestrator.on_path_retired(path_id);
+            }
             YukariMechanismEvent::Enabled { .. }
             | YukariMechanismEvent::Disabled
             | YukariMechanismEvent::CandidatesChanged
-            | YukariMechanismEvent::PairingRequested { .. }
-            | YukariMechanismEvent::PathRetired { .. } => {}
+            | YukariMechanismEvent::PairingRequested { .. } => {}
         }
     }
     for (path_id, ack_at) in active_ack_times {
@@ -154,23 +156,68 @@ where
     )
 }
 
-/// Pre-checks client probe quota without debiting the bucket.
-pub(crate) fn precheck_client_pair_quota<I, Local, C>(
+/// Validates candidate, address-filter, withdrawn-block, and link-peer
+/// invariants and pre-checks client probe quota without debiting the bucket.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_precheck_client_pair<I, Local, C>(
     state: &mut YukariState<I, Local>,
-    now: I,
+    link_peer_addr: Option<SocketAddr>,
+    addresses: PairAddresses,
     reachability: Reachability,
+    generation: VarInt,
+    now: I,
     checked_add: impl FnMut(I, Duration) -> Option<I>,
-) -> Result<u64, BeginPairAndProbeError<C>>
+) -> Result<(u64, I), BeginPairAndProbeError<C>>
 where
     I: Ord + Copy + Sub<Output = Duration>,
 {
     let Some(client) = state.client_mut() else {
         return Err(BeginPairAndProbeError::NotEnabled);
     };
-    client
+    if link_peer_addr != Some(addresses.entity()) {
+        return Err(BeginPairAndProbeError::LinkPeerMismatch {
+            expected: addresses.entity(),
+        });
+    }
+    if !client.address_filter.is_allowed(addresses.entity()) {
+        return Err(BeginPairAndProbeError::AddressFiltered {
+            address: addresses.entity(),
+        });
+    }
+    if !client.address_filter.is_allowed(addresses.client()) {
+        return Err(BeginPairAndProbeError::AddressFiltered {
+            address: addresses.client(),
+        });
+    }
+    let Some(entry) = client
+        .candidates
+        .effective_candidates()
+        .into_iter()
+        .find(|entry| entry.address == addresses.entity())
+    else {
+        return Err(BeginPairAndProbeError::CandidateNotFound {
+            address: addresses.entity(),
+        });
+    };
+    if entry.reachability != reachability || entry.generation != generation {
+        return Err(BeginPairAndProbeError::CandidateMismatch {
+            address: addresses.entity(),
+        });
+    }
+    if client
+        .pairing
+        .is_withdrawn_blocked(addresses.entity(), generation)
+    {
+        return Err(BeginPairAndProbeError::CandidateWithdrawnBlocked {
+            address: addresses.entity(),
+            generation,
+        });
+    }
+    let prepaid = client
         .quota
         .check_charge_client_with(now, reachability, checked_add)
-        .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)
+        .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)?;
+    Ok((prepaid, now))
 }
 
 /// Link-path start options used for client candidate pairing probes.
@@ -184,9 +231,9 @@ pub(crate) const fn candidate_link_options(amplification_prepayment: u64) -> Can
     }
 }
 
-/// Commits client pairing state, quota debit, and path tracking after a
-/// candidate link path was claimed and added.
-pub(crate) fn commit_client_pair_started<I, Local, C>(
+/// Commits prechecked client pairing state, quota debit, and path tracking
+/// after a candidate link path was claimed and added.
+pub(crate) fn commit_client_pair_started_prechecked<I, Local>(
     state: &mut YukariState<I, Local>,
     path_id: PathId,
     addresses: PairAddresses,
@@ -194,27 +241,29 @@ pub(crate) fn commit_client_pair_started<I, Local, C>(
     generation: VarInt,
     now: I,
     checked_add: impl FnMut(I, Duration) -> Option<I>,
-) -> Result<(), BeginPairAndProbeError<C>>
-where
+) where
     I: Ord + Copy + Sub<Output = Duration>,
 {
     let Some(client) = state.client_mut() else {
-        return Err(BeginPairAndProbeError::NotEnabled);
+        debug_assert!(false, "prechecked client pair state must remain enabled");
+        return;
     };
-    client
-        .pairing
-        .begin_pair_with(
-            path_id,
-            addresses,
-            reachability,
-            generation,
-            &mut client.quota,
-            now,
-            checked_add,
-        )
-        .context(begin_pair_and_probe_error::BeginPairSnafu)?;
-    state.record_client_pair_started(path_id, addresses.entity());
-    Ok(())
+    let result = client.pairing.begin_pair_with(
+        path_id,
+        addresses,
+        reachability,
+        generation,
+        &mut client.quota,
+        now,
+        checked_add,
+    );
+    debug_assert!(
+        result.is_ok(),
+        "prechecked client pair invariants must hold"
+    );
+    if result.is_ok() {
+        state.record_client_pair_started(path_id, addresses.entity());
+    }
 }
 
 /// Synchronizes the entity publish table toward `desired` and returns whether
@@ -261,7 +310,7 @@ pub(crate) async fn wait_client_triggers<AL, N, E, Sleep>(
     external_lookup: &E,
     ext_versions: &[(SocketAddr, u64)],
     sleep: Option<Sleep>,
-    mut poll_connection: impl FnMut(&Waker, bool) -> Poll<WaitOutcome>,
+    mut poll_connection: impl FnMut(&Waker) -> Poll<WaitOutcome>,
 ) -> WaitOutcome
 where
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
@@ -275,13 +324,11 @@ where
         .map(|(local, ver)| Some(Box::pin(external_lookup.wait_external_change(local, *ver))))
         .collect();
     let mut sleep_fut = pin!(sleep);
-    let mut registered = false;
 
     poll_fn(|cx| {
-        if let Poll::Ready(outcome) = poll_connection(cx.waker(), registered) {
+        if let Poll::Ready(outcome) = poll_connection(cx.waker()) {
             return Poll::Ready(outcome);
         }
-        registered = true;
 
         if let Some(fut) = net_fut.as_mut().as_pin_mut()
             && let Poll::Ready(changed) = fut.poll(cx)

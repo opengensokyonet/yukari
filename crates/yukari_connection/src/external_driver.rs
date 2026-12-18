@@ -5,6 +5,7 @@ use core::{
     future::{Future, poll_fn},
     net::SocketAddr,
     task::{Poll, Waker},
+    time::Duration,
 };
 
 use nitori_driver::{
@@ -33,7 +34,7 @@ use sakuya_connection::{
 use sakuya_connection_multipath::{
     MultipathChoices, Part as MultipathPart,
     application::{AbandonPaths, PathAccess},
-    paths::{ClaimNextAndAddError, ClaimPathPosition, PathAdmissions},
+    paths::{ClaimNextAndAddError, ClaimPathPosition, PathAdmissions, claim::OpenPathError},
 };
 use sakuya_link::Link;
 use sakuya_var_int::VarInt;
@@ -87,6 +88,9 @@ pub type EntityCheckNeeds<T, P> = List![
     Cap<YukariEntityCap<T, P>>,
 ];
 
+type TimedPairResult<T, P> =
+    Result<(PathId, InstantOf<T>), BeginPairAndProbeError<CloseCauseOf<T, P>>>;
+
 type Head<Q> = <Q as Pos>::Head;
 type Tail<Q> = <Q as Pos>::Tail;
 type Inner<Q> = <Q as Pos>::Inner;
@@ -105,7 +109,12 @@ pub trait YukariClientOperations<T, P>:
     + Lend<kind::Connection<T, P>, Cap<YukariClientPairCap<T, P>>>
     + Lend<kind::Connection<T, P>, Clock<<T as ConnectionChoices>::Clock>>
 where
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<
+            Side: ClientSideTypes,
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Peer: LocalSocketAddr>,
+        >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -122,10 +131,9 @@ where
         waker: &Waker,
     );
 
-    fn client_is_waker_registered(
+    fn client_observer_epoch(
         guard: &mut YukariClientGuard<'_, T, P, ClientGuardPos<Self, T, P>>,
-        waker: &Waker,
-    ) -> bool;
+    ) -> u64;
 
     fn client_has_events(
         guard: &mut YukariClientGuard<'_, T, P, ClientGuardPos<Self, T, P>>,
@@ -151,12 +159,17 @@ where
         addresses: PairAddresses,
         reachability: Reachability,
         generation: VarInt,
-    ) -> Result<PathId, BeginPairAndProbeError<CloseCauseOf<T, P>>>;
+    ) -> TimedPairResult<T, P>;
 }
 
 impl<Q, T, P> YukariClientOperations<T, P> for Q
 where
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<
+            Side: ClientSideTypes,
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Peer: LocalSocketAddr>,
+        >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -184,11 +197,10 @@ where
         guard.register_waker(waker);
     }
 
-    fn client_is_waker_registered(
+    fn client_observer_epoch(
         guard: &mut YukariClientGuard<'_, T, P, ClientGuardPos<Self, T, P>>,
-        waker: &Waker,
-    ) -> bool {
-        guard.is_waker_registered(waker)
+    ) -> u64 {
+        guard.observer_epoch()
     }
 
     fn client_has_events(
@@ -231,8 +243,8 @@ where
         addresses: PairAddresses,
         reachability: Reachability,
         generation: VarInt,
-    ) -> Result<PathId, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
-        guard.begin_pair_and_probe(link, addresses, reachability, generation)
+    ) -> TimedPairResult<T, P> {
+        guard.begin_pair_and_probe_timed(link, addresses, reachability, generation)
     }
 }
 
@@ -247,7 +259,7 @@ pub trait YukariClientAccess:
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
         Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                       + PartStarts<Self::Choices, Self::Protocol>
@@ -266,7 +278,7 @@ impl<C> YukariClientAccess for C where
                 Side: ClientSideTypes,
                 Host: MultipathChoices,
                 Clock: 'static,
-                Link: Link<Local: LocalSocketAddr>,
+                Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
             >,
             Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                           + PartStarts<Self::Choices, Self::Protocol>
@@ -320,11 +332,33 @@ impl<C> YukariEntityAccess for C where
 {
 }
 
-enum PairOutcome {
-    Started(PathId),
+enum PairOutcome<I> {
+    Started(PathId, I),
+    QuotaBlocked(Duration),
     Blocked,
+    Skipped,
     Failed,
     Closed,
+}
+
+fn with_client_clock<S>(
+    handle: &ConnectionHandle<S>,
+    f: impl FnOnce(
+        &nitori_driver::need::LentClock<ClockOf<S>>,
+        <ClockOf<S> as nitori_clock::MonotonicClock>::Instant,
+    ),
+) -> bool
+where
+    S: SharedConnection<Composition: YukariClientAccess>,
+{
+    handle.lend_connection::<Clock<ClockOf<S>>, (), _>(|loan| match loan {
+        ConnectionLoan::Live(clock) => {
+            let now = clock.now();
+            f(clock, now);
+            true
+        }
+        ConnectionLoan::Ended(_) => false,
+    })
 }
 
 fn lend_client_open<S, R>(
@@ -425,15 +459,14 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
         let network_changed = seen_epoch != last_network_epoch;
         last_network_epoch = seen_epoch;
 
-        let Some(Some(local_addrs)) = lend_client_open(&handle, |guard| {
+        let Some(Some((local_addrs, seen_observer_epoch))) = lend_client_open(&handle, |guard| {
             if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled()) {
                 return None;
             }
-            Some(DriverOf::<S>::client_prepare_local(
-                guard,
-                &mut orchestrator,
-                network_changed,
-            ))
+            let seen_observer_epoch = DriverOf::<S>::client_observer_epoch(guard);
+            let local_addrs =
+                DriverOf::<S>::client_prepare_local(guard, &mut orchestrator, network_changed);
+            Some((local_addrs, seen_observer_epoch))
         }) else {
             return;
         };
@@ -487,6 +520,13 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                 return;
             };
             let Ok(link) = link_result else {
+                if !with_client_clock(&handle, |clock, now| {
+                    orchestrator.on_pair_start_failed_with(addresses.entity(), now, |at, by| {
+                        clock.checked_add(at, by)
+                    });
+                }) {
+                    return;
+                }
                 continue;
             };
 
@@ -502,15 +542,40 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                                 reachability,
                                 generation,
                             ) {
-                                Ok(path_id) => PairOutcome::Started(path_id),
+                                Ok((path_id, now)) => PairOutcome::Started(path_id, now),
                                 Err(BeginPairAndProbeError::NotEnabled) => PairOutcome::Closed,
+                                Err(BeginPairAndProbeError::QuotaExhausted { source }) => {
+                                    PairOutcome::QuotaBlocked(source.retry_after())
+                                }
                                 Err(BeginPairAndProbeError::ClaimAndAdd {
                                     source: ClaimNextAndAddError::ConnectionClosed { .. },
                                 }) => PairOutcome::Closed,
                                 Err(BeginPairAndProbeError::ClaimAndAdd {
-                                    source: ClaimNextAndAddError::Claim { .. },
+                                    source:
+                                        ClaimNextAndAddError::Claim {
+                                            source: OpenPathError::NotNegotiated,
+                                        },
+                                }) => PairOutcome::Closed,
+                                Err(BeginPairAndProbeError::ClaimAndAdd {
+                                    source:
+                                        ClaimNextAndAddError::Claim {
+                                            source: OpenPathError::Blocked { .. },
+                                        },
                                 }) => PairOutcome::Blocked,
-                                Err(_) => PairOutcome::Failed,
+                                Err(BeginPairAndProbeError::ClaimAndAdd {
+                                    source:
+                                        ClaimNextAndAddError::Claim {
+                                            source: OpenPathError::ConnectionIdsExhausted,
+                                        }
+                                        | ClaimNextAndAddError::AddLink { .. },
+                                }) => PairOutcome::Failed,
+                                Err(
+                                    BeginPairAndProbeError::CandidateNotFound { .. }
+                                    | BeginPairAndProbeError::CandidateMismatch { .. }
+                                    | BeginPairAndProbeError::CandidateWithdrawnBlocked { .. }
+                                    | BeginPairAndProbeError::AddressFiltered { .. }
+                                    | BeginPairAndProbeError::LinkPeerMismatch { .. },
+                                ) => PairOutcome::Skipped,
                             }
                         }
                     },
@@ -518,19 +583,31 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 
             match outcome {
                 PairOutcome::Closed => return,
-                PairOutcome::Started(path_id) => {
-                    let Some(now) =
-                        handle.lend_connection::<Clock<ClockOf<S>>, (), _>(|loan| match loan {
-                            ConnectionLoan::Live(clock) => Some(clock.now()),
-                            ConnectionLoan::Ended(_) => None,
-                        })
-                    else {
-                        return;
-                    };
+                PairOutcome::Started(path_id, now) => {
                     orchestrator.on_pair_started(path_id, addresses.entity(), now);
                 }
+                PairOutcome::QuotaBlocked(wait) => {
+                    if !with_client_clock(&handle, |clock, now| {
+                        orchestrator
+                            .on_quota_blocked_with(now, wait, |at, by| clock.checked_add(at, by));
+                    }) {
+                        return;
+                    }
+                    break;
+                }
                 PairOutcome::Blocked => break,
-                PairOutcome::Failed => {}
+                PairOutcome::Failed => {
+                    if !with_client_clock(&handle, |clock, now| {
+                        orchestrator.on_pair_start_failed_with(
+                            addresses.entity(),
+                            now,
+                            |at, by| clock.checked_add(at, by),
+                        );
+                    }) {
+                        return;
+                    }
+                }
+                PairOutcome::Skipped => {}
             }
         }
 
@@ -551,13 +628,13 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
             &external_lookup,
             &collected.versions,
             sleep,
-            |waker, registered| {
+            |waker| {
                 let Some(poll) = lend_client_open(&handle, |guard| {
                     if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled()) {
                         return Poll::Ready(WaitOutcome::Stop);
                     }
                     if DriverOf::<S>::client_has_events(guard)
-                        || (registered && !DriverOf::<S>::client_is_waker_registered(guard, waker))
+                        || DriverOf::<S>::client_observer_epoch(guard) != seen_observer_epoch
                     {
                         return Poll::Ready(WaitOutcome::Continue);
                     }
@@ -612,16 +689,24 @@ where
         let (desired, version) =
             collect_published_candidates::<AL, LocalOf<ChoicesOf<S>>>(&published_addresses);
 
-        let keep_running = lend_entity_open(&handle, |guard| guard.sync_desired(&desired).is_ok())
-            .unwrap_or(false);
-        if !keep_running {
+        let Some(seen_observer_epoch) = lend_entity_open(&handle, |guard| {
+            let seen_observer_epoch = guard.observer_epoch();
+            guard
+                .sync_desired(&desired)
+                .ok()
+                .map(|()| seen_observer_epoch)
+        })
+        .flatten() else {
             return;
-        }
+        };
 
         let outcome = wait_entity_triggers::<AL, _>(&published_addresses, version, |waker| {
             let Some(poll) = lend_entity_open(&handle, |guard| {
                 if !guard.negotiation().is_some_and(|n| n.is_enabled()) {
                     return Poll::Ready(WaitOutcome::Stop);
+                }
+                if guard.observer_epoch() != seen_observer_epoch {
+                    return Poll::Ready(WaitOutcome::Continue);
                 }
                 guard.register_waker(waker);
                 Poll::Pending
@@ -636,10 +721,4 @@ where
             return;
         }
     }
-}
-
-#[allow(dead_code)]
-fn _assert_instant_type<S: SharedConnection<Composition: ConnectionAccess>>(
-    _: InstantOf<ChoicesOf<S>>,
-) {
 }

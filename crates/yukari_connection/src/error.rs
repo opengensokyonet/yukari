@@ -98,7 +98,7 @@ impl TransportClose for ConnectionError {
             Self::ParameterValue { .. } => TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
             Self::Negotiation { source } => source
                 .transport_error_code()
-                .unwrap_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR),
+                .unwrap_or(TransportErrorCode::INTERNAL_ERROR),
             Self::ReadFrameFields { source } => source.transport_error_code(),
             Self::SlotIndexOutOfRange { source, .. } => source.transport_error_code(),
             Self::PairPathProtocol { source, .. } => source.transport_error_code(),
