@@ -108,14 +108,7 @@ where
     where
         LocalOf<T>: Clone + PartialEq,
     {
-        let entity = self
-            .state
-            .entity_mut()
-            .ok_or(EntityMutationError::NotEnabled)?;
-        entity
-            .publish_table
-            .sync_desired(desired)
-            .context(entity_mutation_error::PublishSnafu)?;
+        crate::orchestrator_bridge::sync_entity_desired(self.state, desired)?;
         self.wake_if_pending();
         Ok(())
     }

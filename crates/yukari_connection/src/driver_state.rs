@@ -279,13 +279,15 @@ impl<I, Local> YukariState<I, Local> {
     }
 
     pub(crate) fn register_observer_waker(&mut self, waker: &Waker) {
-        if !self
-            .observer_wakers
-            .iter()
-            .any(|existing| existing.will_wake(waker))
-        {
+        if !self.has_observer_waker(waker) {
             self.observer_wakers.push(waker.clone());
         }
+    }
+
+    pub(crate) fn has_observer_waker(&self, waker: &Waker) -> bool {
+        self.observer_wakers
+            .iter()
+            .any(|existing| existing.will_wake(waker))
     }
 
     pub(crate) fn wake_observers(&mut self) {
@@ -297,6 +299,10 @@ impl<I, Local> YukariState<I, Local> {
     pub(crate) fn push_event(&mut self, event: YukariMechanismEvent) {
         self.events.push_back(event);
         self.wake_observers();
+    }
+
+    pub(crate) fn has_events(&self) -> bool {
+        !self.events.is_empty()
     }
 
     pub(crate) fn drain_events(&mut self) -> Vec<YukariMechanismEvent> {

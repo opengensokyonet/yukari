@@ -12,9 +12,10 @@
 //! - [`policy`]: address filtering, client external address selection, and configuration;
 //! - [`orchestrator`]: client-side pairing, debounce, backoff, keepalive, and consent state machine;
 //! - [`capabilities`]: symmetric atomic capabilities for inspecting and driving Yukari state;
+//! - [`external_driver`]: optional external async drivers for client orchestration and entity publishing;
 //! - [`error`]: connection-level protocol errors for the Yukari extension.
 
-#![feature(impl_trait_in_assoc_type)]
+#![feature(associated_type_defaults, impl_trait_in_assoc_type)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -27,10 +28,14 @@ mod driver_part;
 pub(crate) mod driver_state;
 mod entity_probe_call;
 pub mod error;
+pub mod external_driver;
 mod feedback;
+mod local_addr;
 pub mod negotiation;
 mod negotiation_driver;
 pub mod orchestrator;
+mod orchestrator_bridge;
+mod orchestrator_part;
 pub mod pairing;
 mod part;
 pub mod path_limit;
@@ -44,9 +49,15 @@ mod sending;
 mod test_support;
 
 pub use driver_state::YukariMechanismEvent;
+pub use orchestrator_part::{
+    AddressLinkOf, ExternalAddressLookupOf, LocalNetworkChangesOf, NoAddressLink, OrchestratorPart,
+    PublishedCandidateAddressesOf, YukariOrchestratorArgs, YukariOrchestratorChoices,
+};
 pub(crate) use part::YUKARI_AUTH;
 pub use part::{Part, YukariArgs, YukariAuth};
 
+#[doc(hidden)]
+pub use crate::__yukari_orchestrator_part_entry as OrchestratorPart;
 #[doc(hidden)]
 pub use crate::__yukari_part_entry as Part;
 
@@ -71,9 +82,9 @@ pub mod driver_declarations {
     pub use crate::negotiation_driver::{NegotiateYukari, ScheduleYukariNegotiation};
     #[nitori_driver::reexport_declarations(Reaction)]
     pub use crate::retention_driver::{
-        KeepYukariActorWaker, ObserveLogicalPathEnding, ObserveLogicalPathStarted,
-        ObserveRetentionAbandon, ObserveValidationFailed, ObserveValidationOutcome,
-        WakeYukariOnClose,
+        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLogicalPathEnding,
+        ObserveLogicalPathStarted, ObserveRetentionAbandon, ObserveValidationFailed,
+        ObserveValidationOutcome, WakeYukariOnClose,
     };
     #[nitori_driver::reexport_declarations(Build, Component)]
     pub use crate::retention_driver::{RetentionAbandonError, YukariCloseActor};
@@ -81,4 +92,18 @@ pub mod driver_declarations {
     #[nitori_driver::reexport_declarations(Contribute)]
     pub use crate::sending::{GatherYukariControl, WriteYukariControl};
     pub use sakuya_connection::v1::parameters::UseConfiguredParameters;
+}
+
+/// Native declarations contributed by the optional [`OrchestratorPart`].
+#[doc(hidden)]
+pub mod orchestrator_declarations {
+    pub use crate::orchestrator_part::OrchestratorSources;
+    #[nitori_driver::reexport_declarations(Build, Component)]
+    pub use crate::orchestrator_part::OrchestratorSourcesOf;
+    #[nitori_driver::reexport_declarations(part)]
+    pub use crate::orchestrator_part::YukariOrchestratorDriverPart;
+    #[nitori_driver::reexport_declarations(CallKind)]
+    pub use crate::orchestrator_part::{
+        ClientOrchestratorCallWithNeeds, EntityPublisherCallWithNeeds,
+    };
 }

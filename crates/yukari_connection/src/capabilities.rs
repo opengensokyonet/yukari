@@ -57,9 +57,11 @@
 mod client;
 mod entity;
 
+pub use crate::local_addr::{FromSocketAddr, LocalSocketAddr};
+pub(crate) use client::begin_pair_and_probe_error;
 pub use client::{
-    BeginPairAndProbeError, LocalSocketAddr, YukariClientCap, YukariClientCapNeeds,
-    YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard,
-    YukariClientPosition,
+    BeginPairAndProbeError, YukariClientCap, YukariClientCapNeeds, YukariClientGuard,
+    YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard, YukariClientPosition,
 };
+pub(crate) use entity::entity_mutation_error;
 pub use entity::{EntityMutationError, YukariEntityCap, YukariEntityGuard};

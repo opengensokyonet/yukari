@@ -426,6 +426,13 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
+        self.next_deadline_with(|at, by| clock.checked_add(at, by))
+    }
+
+    pub(crate) fn next_deadline_with(
+        &self,
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> Option<I> {
         let mut earliest = self.debounce_until;
         if let Some(refill_at) = self.quota_wait_until {
             earliest = min_opt(earliest, refill_at);
@@ -450,15 +457,14 @@ where
         }
 
         for active in self.active_paths.values() {
-            let consent_at =
-                clock.checked_add(active.last_new_ack_at, self.config.consent_timeout());
+            let consent_at = checked_add(active.last_new_ack_at, self.config.consent_timeout());
             let ack_keepalive =
-                clock.checked_add(active.last_new_ack_at, self.config.keepalive_interval());
+                checked_add(active.last_new_ack_at, self.config.keepalive_interval());
             let ping_at = match active.last_ping_sent_at {
                 None => ack_keepalive,
                 Some(last_ping) => match (
                     ack_keepalive,
-                    clock.checked_add(last_ping, self.config.keepalive_interval()),
+                    checked_add(last_ping, self.config.keepalive_interval()),
                 ) {
                     (Some(ack_next), Some(ping_next)) => Some(ack_next.max(ping_next)),
                     _ => None,

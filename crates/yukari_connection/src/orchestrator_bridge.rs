@@ -1,0 +1,344 @@
+//! Shared orchestration and wait helpers reused by both the built-in
+//! `OrchestratorPart` and the external async drivers.
+
+use core::{
+    future::{Future, poll_fn},
+    net::SocketAddr,
+    ops::Sub,
+    pin::{Pin, pin},
+    task::{Poll, Waker},
+    time::Duration,
+};
+
+use sakuya_connection::v1::{
+    amplification::AddressValidation, application_handles::atomic_caps::CandidateLinkOptions,
+};
+use sakuya_link::Link;
+use sakuya_var_int::VarInt;
+use sakuya_wire_multipath::path_id::PathId;
+use snafu::ResultExt as _;
+use yukari_address::{
+    external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges,
+    published::PublishedCandidateAddresses,
+};
+use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
+
+use crate::{
+    capabilities::{
+        BeginPairAndProbeError, EntityMutationError, begin_pair_and_probe_error,
+        entity_mutation_error,
+    },
+    driver_state::{YukariMechanismEvent, YukariState},
+    local_addr::FromSocketAddr,
+    orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
+    publish_table::{PublishedCandidate, reachability_from_candidate_kind},
+};
+
+/// Outcome of polling wait triggers in an orchestrator or publisher loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Continue,
+    Stop,
+}
+
+/// Snapshot of per-local external address observations and their versions.
+pub(crate) struct CollectedExternalAddresses {
+    pub(crate) locals: Vec<LocalSocketInfo>,
+    pub(crate) versions: Vec<(SocketAddr, u64)>,
+}
+
+/// Collects desired [`PublishedCandidate`] entries from `published` along with
+/// the snapshot version.
+pub(crate) fn collect_published_candidates<AL, Local>(
+    published: &impl PublishedCandidateAddresses<AL>,
+) -> (Vec<PublishedCandidate<Local>>, u64)
+where
+    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
+    Local: FromSocketAddr,
+{
+    let mut desired = Vec::new();
+    let version = published.visit_published_candidates(|candidate| {
+        desired.push(PublishedCandidate {
+            address: *candidate.address(),
+            local: candidate.local().copied().map(Local::from_socket_addr),
+            reachability: reachability_from_candidate_kind(candidate.kind()),
+        });
+    });
+    (desired, version)
+}
+
+/// Collects external observations and snapshot versions for each address in
+/// `local_addrs`.
+pub(crate) fn collect_external_addresses<AL>(
+    lookup: &impl ExternalAddressLookup<AL>,
+    local_addrs: &[SocketAddr],
+) -> CollectedExternalAddresses
+where
+    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
+{
+    let mut locals = Vec::with_capacity(local_addrs.len());
+    let mut versions = Vec::with_capacity(local_addrs.len());
+    for &local in local_addrs {
+        let mut observations = Vec::new();
+        let version = lookup.visit_external_addresses(&local, |peer| {
+            observations.push(*peer);
+        });
+        locals.push(LocalSocketInfo::new(local, observations));
+        versions.push((local, version));
+    }
+    CollectedExternalAddresses { locals, versions }
+}
+
+/// Deduplicates socket addresses while preserving first-seen order.
+pub(crate) fn deduplicate_socket_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for addr in addrs {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
+}
+
+/// Atomically drains pending events from `state`, feeds active-path ACK times,
+/// and polls `orchestrator` for new actions.
+pub(crate) fn step_client_orchestrator<I, Local>(
+    state: &mut YukariState<I, Local>,
+    orchestrator: &mut ClientOrchestrator<I>,
+    locals: &[LocalSocketInfo],
+    active_ack_times: impl IntoIterator<Item = (PathId, I)>,
+    now: I,
+    mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+) -> Vec<ClientOrchestratorAction>
+where
+    I: Ord + Copy + Sub<Output = Duration>,
+{
+    let events = state.drain_events();
+    let Some(client) = state.client_mut() else {
+        return Vec::new();
+    };
+    for event in events {
+        match event {
+            YukariMechanismEvent::PathValidated { path_id } => {
+                orchestrator.on_path_validated(path_id, now);
+            }
+            YukariMechanismEvent::PathAbandoned { path_id, error } => {
+                orchestrator.on_path_failed_or_abandoned_with(
+                    path_id,
+                    error,
+                    now,
+                    &mut checked_add,
+                );
+            }
+            YukariMechanismEvent::Enabled { .. }
+            | YukariMechanismEvent::Disabled
+            | YukariMechanismEvent::CandidatesChanged
+            | YukariMechanismEvent::PairingRequested { .. }
+            | YukariMechanismEvent::PathRetired { .. } => {}
+        }
+    }
+    for (path_id, ack_at) in active_ack_times {
+        if client.tracked_paths.contains(&path_id) {
+            orchestrator.on_new_ack(path_id, ack_at);
+        }
+    }
+    orchestrator.poll_actions_with(
+        now,
+        &client.candidates,
+        &client.pairing,
+        &mut client.quota,
+        locals,
+        checked_add,
+    )
+}
+
+/// Pre-checks client probe quota without debiting the bucket.
+pub(crate) fn precheck_client_pair_quota<I, Local, C>(
+    state: &mut YukariState<I, Local>,
+    now: I,
+    reachability: Reachability,
+    checked_add: impl FnMut(I, Duration) -> Option<I>,
+) -> Result<u64, BeginPairAndProbeError<C>>
+where
+    I: Ord + Copy + Sub<Output = Duration>,
+{
+    let Some(client) = state.client_mut() else {
+        return Err(BeginPairAndProbeError::NotEnabled);
+    };
+    client
+        .quota
+        .check_charge_client_with(now, reachability, checked_add)
+        .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)
+}
+
+/// Link-path start options used for client candidate pairing probes.
+pub(crate) const fn candidate_link_options(amplification_prepayment: u64) -> CandidateLinkOptions {
+    CandidateLinkOptions {
+        amplification_prepayment,
+        validation: Some(AddressValidation::NotValidated),
+        peer_address_may_change: true,
+        peer_switched_local_id: false,
+        activate_on_validation: true,
+    }
+}
+
+/// Commits client pairing state, quota debit, and path tracking after a
+/// candidate link path was claimed and added.
+pub(crate) fn commit_client_pair_started<I, Local, C>(
+    state: &mut YukariState<I, Local>,
+    path_id: PathId,
+    addresses: PairAddresses,
+    reachability: Reachability,
+    generation: VarInt,
+    now: I,
+    checked_add: impl FnMut(I, Duration) -> Option<I>,
+) -> Result<(), BeginPairAndProbeError<C>>
+where
+    I: Ord + Copy + Sub<Output = Duration>,
+{
+    let Some(client) = state.client_mut() else {
+        return Err(BeginPairAndProbeError::NotEnabled);
+    };
+    client
+        .pairing
+        .begin_pair_with(
+            path_id,
+            addresses,
+            reachability,
+            generation,
+            &mut client.quota,
+            now,
+            checked_add,
+        )
+        .context(begin_pair_and_probe_error::BeginPairSnafu)?;
+    state.record_client_pair_started(path_id, addresses.entity());
+    Ok(())
+}
+
+/// Synchronizes the entity publish table toward `desired` and returns whether
+/// outbound Yukari control frames are now pending.
+pub(crate) fn sync_entity_desired<I, Local>(
+    state: &mut YukariState<I, Local>,
+    desired: &[PublishedCandidate<Local>],
+) -> Result<bool, EntityMutationError>
+where
+    Local: Clone + PartialEq,
+{
+    let entity = state.entity_mut().ok_or(EntityMutationError::NotEnabled)?;
+    entity
+        .publish_table
+        .sync_desired(desired)
+        .context(entity_mutation_error::PublishSnafu)?;
+    Ok(state.has_pending_control())
+}
+
+/// Awaits `fut` until completion or until `poll_not_closed` reports that the
+/// connection is closing/closed.
+pub(crate) async fn await_with_close_watch<F>(
+    fut: F,
+    mut poll_not_closed: impl FnMut(&Waker) -> bool,
+) -> Option<F::Output>
+where
+    F: Future,
+{
+    let mut fut = pin!(fut);
+    poll_fn(|cx| {
+        if !poll_not_closed(cx.waker()) {
+            return Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Waits for any client orchestrator wakeup source: connection close/event/waker,
+/// local network epoch advance, external observation change, or timer deadline.
+pub(crate) async fn wait_client_triggers<AL, N, E, Sleep>(
+    network_changes: &N,
+    seen_epoch: u64,
+    external_lookup: &E,
+    ext_versions: &[(SocketAddr, u64)],
+    sleep: Option<Sleep>,
+    mut poll_connection: impl FnMut(&Waker, bool) -> Poll<WaitOutcome>,
+) -> WaitOutcome
+where
+    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
+    N: LocalNetworkChanges,
+    E: ExternalAddressLookup<AL>,
+    Sleep: Future<Output = ()>,
+{
+    let mut net_fut = pin!(Some(network_changes.wait_network_change(seen_epoch)));
+    let mut ext_futs: Vec<Option<Pin<Box<E::WaitChange<'_>>>>> = ext_versions
+        .iter()
+        .map(|(local, ver)| Some(Box::pin(external_lookup.wait_external_change(local, *ver))))
+        .collect();
+    let mut sleep_fut = pin!(sleep);
+    let mut registered = false;
+
+    poll_fn(|cx| {
+        if let Poll::Ready(outcome) = poll_connection(cx.waker(), registered) {
+            return Poll::Ready(outcome);
+        }
+        registered = true;
+
+        if let Some(fut) = net_fut.as_mut().as_pin_mut()
+            && let Poll::Ready(changed) = fut.poll(cx)
+        {
+            net_fut.set(None);
+            if changed.is_some() {
+                return Poll::Ready(WaitOutcome::Continue);
+            }
+        }
+
+        for slot in &mut ext_futs {
+            if let Some(fut) = slot.as_mut()
+                && let Poll::Ready(changed) = fut.as_mut().poll(cx)
+            {
+                *slot = None;
+                if changed.is_some() {
+                    return Poll::Ready(WaitOutcome::Continue);
+                }
+            }
+        }
+
+        if let Some(fut) = sleep_fut.as_mut().as_pin_mut()
+            && fut.poll(cx).is_ready()
+        {
+            sleep_fut.set(None);
+            return Poll::Ready(WaitOutcome::Continue);
+        }
+
+        Poll::Pending
+    })
+    .await
+}
+
+/// Waits for either connection close or a published candidate set change.
+pub(crate) async fn wait_entity_triggers<AL, P>(
+    published: &P,
+    seen_version: u64,
+    mut poll_connection: impl FnMut(&Waker) -> Poll<WaitOutcome>,
+) -> WaitOutcome
+where
+    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
+    P: PublishedCandidateAddresses<AL>,
+{
+    let mut pub_fut = pin!(Some(published.wait_published_change(seen_version)));
+    poll_fn(|cx| {
+        if let Poll::Ready(outcome) = poll_connection(cx.waker()) {
+            return Poll::Ready(outcome);
+        }
+        if let Some(fut) = pub_fut.as_mut().as_pin_mut()
+            && let Poll::Ready(changed) = fut.poll(cx)
+        {
+            pub_fut.set(None);
+            if changed.is_some() {
+                return Poll::Ready(WaitOutcome::Continue);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}

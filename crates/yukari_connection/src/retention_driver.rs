@@ -147,7 +147,8 @@ where
 }
 
 /// Observes logical path startup to flush any deferred entity `AbandonPath`
-/// decision queued before the path node started.
+/// decision queued before the path node started, and wakes client observers
+/// waiting for a prepared path.
 pub struct ObserveLogicalPathStarted<T, P>(PhantomData<fn() -> (T, P)>);
 
 #[nitori_driver::export_needs(export)]
@@ -168,6 +169,27 @@ where
                 KeyAddress::here(),
                 ConnectionRequest::AbandonPath { path: key.0, error },
             ));
+        }
+        state.wake_observers();
+    }
+}
+
+/// Wakes Yukari observers when a peer destination connection ID becomes
+/// available for an additional path.
+pub struct ObserveDestinationIdsChanged<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<sakuya_connection::v1::component_events::DestinationConnectionIdsChanged>
+    for ObserveDestinationIdsChanged<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys<Key = PathId> + 'static,
+{
+    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+
+    fn run<I: Pos>(list_pat![key, state]: View<'_, Self::Needs, I>, (): ()) {
+        if key.0 != PathId::ZERO {
+            state.wake_observers();
         }
     }
 }

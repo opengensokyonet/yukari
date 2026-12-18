@@ -8,10 +8,7 @@ use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
     need::{Cap, Clock, Keyed, Mut, Pos, Ref, SequentialNeeds, Under, View},
-    nitori_hetero::{
-        List, for_sum_shapes, list, list_pat,
-        sum::{FullSum, Sum0},
-    },
+    nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf, LinkIdOf},
@@ -22,8 +19,7 @@ use sakuya_connection::{
     start::PartStarts,
     v1::{
         Choices, CloseCauseOf,
-        amplification::AddressValidation,
-        application_handles::atomic_caps::{CandidateLinkOptions, PingPathCap, WakeNormalCap},
+        application_handles::atomic_caps::{PingPathCap, WakeNormalCap},
         close_request::DatagramAcceptance,
         common_choices::ClientSideTypes,
         link::LinkClone,
@@ -44,50 +40,17 @@ use crate::{
     Part, YUKARI_AUTH,
     candidate_table::CandidateTable,
     driver_state::{YukariMechanismEvent, YukariStateOf},
+    local_addr::LocalSocketAddr,
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
+    orchestrator_bridge::{
+        candidate_link_options, commit_client_pair_started, deduplicate_socket_addrs,
+        precheck_client_pair_quota, step_client_orchestrator,
+    },
     pairing::{BeginPairError, ClientPairingCore, RequestPairingReceiver},
     policy::AddressFilterPolicy,
     quota::QuotaExhaustedError,
 };
-
-/// Extracts a [`SocketAddr`] from a link's local-endpoint type.
-pub trait LocalSocketAddr {
-    /// Returns the underlying [`SocketAddr`], if this endpoint carries one.
-    fn as_socket_addr(&self) -> Option<SocketAddr>;
-}
-
-impl LocalSocketAddr for SocketAddr {
-    fn as_socket_addr(&self) -> Option<SocketAddr> {
-        Some(*self)
-    }
-}
-
-impl LocalSocketAddr for Sum0 {
-    fn as_socket_addr(&self) -> Option<SocketAddr> {
-        match *self {}
-    }
-}
-
-macro_rules! local_socket_addr_sum {
-    (empty $empty:path) => {};
-    (segment $krate:ident::sum::$sum:ident; $r:ident Next;
-     ($first:ident $first_value:ident $first_variant:ident) $(($member:ident $value:ident $variant:ident))*) => {
-        impl<$first: LocalSocketAddr, $($member: LocalSocketAddr,)* $r: FullSum + LocalSocketAddr>
-            LocalSocketAddr for $krate::sum::$sum<$first, $($member,)* $r>
-        {
-            fn as_socket_addr(&self) -> Option<SocketAddr> {
-                match self {
-                    Self::$first_variant(inner) => inner.as_socket_addr(),
-                    $(Self::$variant(inner) => inner.as_socket_addr(),)*
-                    Self::Next(tail) => tail.as_socket_addr(),
-                }
-            }
-        }
-    };
-}
-
-for_sum_shapes!(local_socket_addr_sum);
 
 /// Position bounds required by [`YukariClientGuard`].
 #[doc(hidden)]
@@ -229,15 +192,11 @@ where
         self.steps
             .reborrow()
             .next(|links| {
-                let mut addrs = Vec::new();
-                for (_, link) in links.iter() {
-                    if let Some(local) = link.id().local.as_socket_addr()
-                        && !addrs.contains(&local)
-                    {
-                        addrs.push(local);
-                    }
-                }
-                addrs
+                deduplicate_socket_addrs(
+                    links
+                        .iter()
+                        .filter_map(|(_, link)| link.id().local.as_socket_addr()),
+                )
             })
             .0
     }
@@ -246,6 +205,18 @@ where
     /// connection close.
     pub fn register_waker(&mut self, waker: &Waker) {
         self.with_state(|state, _, _| state.register_observer_waker(waker));
+    }
+
+    /// Returns `true` if `waker` (or an equivalent waker) is currently
+    /// registered in the Yukari observer waker list.
+    pub fn is_waker_registered(&mut self, waker: &Waker) -> bool {
+        self.with_state(|state, _, _| state.has_observer_waker(waker))
+    }
+
+    /// Returns `true` if any buffered [`YukariMechanismEvent`] is waiting to be
+    /// drained.
+    pub fn has_events(&mut self) -> bool {
+        self.with_state(|state, _, _| state.has_events())
     }
 
     /// Drains all buffered [`YukariMechanismEvent`]s in FIFO order.
@@ -283,43 +254,9 @@ where
 
         rest.next(|list_pat![state, clock, _]| {
             let now = clock.now();
-            let events = state.drain_events();
-            let Some(client) = state.client_mut() else {
-                return Vec::new();
-            };
-            for event in events {
-                match event {
-                    YukariMechanismEvent::PathValidated { path_id } => {
-                        orchestrator.on_path_validated(path_id, now);
-                    }
-                    YukariMechanismEvent::PathAbandoned { path_id, error } => {
-                        orchestrator.on_path_failed_or_abandoned_with(
-                            path_id,
-                            error,
-                            now,
-                            |at, by| clock.checked_add(at, by),
-                        );
-                    }
-                    YukariMechanismEvent::Enabled { .. }
-                    | YukariMechanismEvent::Disabled
-                    | YukariMechanismEvent::CandidatesChanged
-                    | YukariMechanismEvent::PairingRequested { .. }
-                    | YukariMechanismEvent::PathRetired { .. } => {}
-                }
-            }
-            for (path_id, ack_at) in ack_times {
-                if client.tracked_paths.contains(&path_id) {
-                    orchestrator.on_new_ack(path_id, ack_at);
-                }
-            }
-            orchestrator.poll_actions_with(
-                now,
-                &client.candidates,
-                &client.pairing,
-                &mut client.quota,
-                locals,
-                |at, by| clock.checked_add(at, by),
-            )
+            step_client_orchestrator(state, orchestrator, locals, ack_times, now, |at, by| {
+                clock.checked_add(at, by)
+            })
         })
         .0
     }
@@ -467,52 +404,29 @@ where
         generation: VarInt,
     ) -> Result<PathId, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
         let (prepaid, next) = self.steps.next(|list_pat![state, clock]| {
-            let now = clock.now();
-            let Some(client) = state.client_mut() else {
-                return Err(BeginPairAndProbeError::NotEnabled);
-            };
-            client
-                .quota
-                .check_charge_client_with(now, reachability, |at, by| clock.checked_add(at, by))
-                .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)
+            precheck_client_pair_quota(state, clock.now(), reachability, |at, by| {
+                clock.checked_add(at, by)
+            })
         });
         let prepaid = prepaid?;
 
         let (claimed, next) = next.next(|claim| {
             claim
-                .claim_next_and_add::<Part>(
-                    YUKARI_AUTH,
-                    link,
-                    CandidateLinkOptions {
-                        amplification_prepayment: prepaid,
-                        validation: Some(AddressValidation::NotValidated),
-                        peer_address_may_change: true,
-                        peer_switched_local_id: false,
-                        activate_on_validation: true,
-                    },
-                )
+                .claim_next_and_add::<Part>(YUKARI_AUTH, link, candidate_link_options(prepaid))
                 .context(begin_pair_and_probe_error::ClaimAndAddSnafu)
         });
         let path_id = claimed?;
 
         next.next(|list_pat![state, clock, mut wake]| {
-            let now = clock.now();
-            let Some(client) = state.client_mut() else {
-                return Err(BeginPairAndProbeError::NotEnabled);
-            };
-            client
-                .pairing
-                .begin_pair_with(
-                    path_id,
-                    addresses,
-                    reachability,
-                    generation,
-                    &mut client.quota,
-                    now,
-                    |at, by| clock.checked_add(at, by),
-                )
-                .context(begin_pair_and_probe_error::BeginPairSnafu)?;
-            state.record_client_pair_started(path_id, addresses.entity());
+            commit_client_pair_started(
+                state,
+                path_id,
+                addresses,
+                reachability,
+                generation,
+                clock.now(),
+                |at, by| clock.checked_add(at, by),
+            )?;
             if let Some(waker) = state.mark_control_pending() {
                 wake.wake::<Part>(YUKARI_AUTH, &waker);
             }

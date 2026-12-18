@@ -23,8 +23,8 @@ use sakuya_connection::{
         Choices,
         close_request::DatagramAcceptance,
         component_events::{
-            CloseReasonWritten, HandshakeConfirmed, LocalTransportParametersSent,
-            PeerTransportParametersKnown,
+            CloseReasonWritten, DestinationConnectionIdsChanged, HandshakeConfirmed,
+            LocalTransportParametersSent, PeerTransportParametersKnown,
         },
         driver_declarations::WakeLinkPlanners,
         parameters::{
@@ -38,6 +38,7 @@ use sakuya_connection::{
     },
 };
 use sakuya_connection_multipath::{MultipathChoices, paths::PathAdmissions};
+use sakuya_link::Link;
 use sakuya_wire::parts::{Alternative, Lookup};
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::{
@@ -53,11 +54,12 @@ use crate::{
     entity_probe_call::EntityActiveProbeCallWithNeeds,
     error::ConnectionError,
     feedback::ReturnYukariControl,
+    local_addr::LocalSocketAddr,
     negotiation_driver::{NegotiateYukari, ScheduleYukariNegotiation, YukariNegotiationCheck},
     retention_driver::{
-        KeepYukariActorWaker, ObserveLogicalPathEnding, ObserveLogicalPathStarted,
-        ObserveRetentionAbandon, ObserveValidationFailed, ObserveValidationOutcome,
-        RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
+        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLogicalPathEnding,
+        ObserveLogicalPathStarted, ObserveRetentionAbandon, ObserveValidationFailed,
+        ObserveValidationOutcome, RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
     },
     sending::{GatherYukariControl, WriteYukariControl, YukariControlPending},
 };
@@ -72,7 +74,7 @@ impl<T, P> Numbered for YukariDriverPart<T, P> {
 nitori_driver::part! {
     pub impl<T, P, L> DriverPart<L> for YukariDriverPart<T, P>
     where
-        T: Choices<Host: MultipathChoices, Clock: 'static>,
+        T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
         T::SocketLinkConnector: SocketLinkConnector<T::Link>,
         P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
             + PartStarts<T, P>
@@ -128,6 +130,9 @@ nitori_driver::part! {
             ],
             kind::Retention<T, P>: [
                 NodeStarted<kind::Retention<T, P>> => ObserveRetentionAbandon<T, P>,
+            ],
+            kind::PathEntry<T, P>: [
+                DestinationConnectionIdsChanged => ObserveDestinationIdsChanged<T, P>,
             ],
             kind::LogicalPath<T, P>: [
                 NodeStarted<kind::LogicalPath<T, P>> => ObserveLogicalPathStarted<T, P>,

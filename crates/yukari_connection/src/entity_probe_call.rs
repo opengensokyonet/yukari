@@ -38,11 +38,11 @@ use sakuya_connection::{
 use sakuya_connection_multipath::{
     MultipathChoices, paths::PathAdmissions, preparation::PathTableOf,
 };
-use sakuya_link::Link as _;
+use sakuya_link::Link;
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::role::Role;
 
-use crate::driver_state::YukariStateOf;
+use crate::{driver_state::YukariStateOf, local_addr::LocalSocketAddr};
 
 /// Connection-node call driving entity-side active probes requested by
 /// incoming `PAIR_PATH` frames.
@@ -56,7 +56,7 @@ pub struct EntityActiveProbeCallWithNeeds<T, P>(PhantomData<fn() -> (T, P)>);
 impl<Q, T, P> CallKind<Q, kind::Connection<T, P>> for EntityActiveProbeCallWithNeeds<T, P>
 where
     Q: Composition<Clock = T::Clock, Priority = ConnectionPriority>,
-    T: Choices<Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -102,7 +102,7 @@ where
 #[call]
 pub async fn run_entity_active_probe<T, P, W>(host: &mut impl LentAccess<Family = W>)
 where
-    T: Choices<Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -196,7 +196,12 @@ where
             }
             next.next(|list_pat![connector, entries]| {
                 let beside = entries.iter().find_map(|(_, list_pat![id, entry])| {
-                    (id.local == probe.local).then_some(*entry)
+                    (id.local == probe.local
+                        || matches!(
+                            (id.local.as_socket_addr(), probe.local.as_socket_addr()),
+                            (Some(a), Some(b)) if a == b
+                        ))
+                    .then_some(*entry)
                 })?;
                 Some(connector.connect_beside(beside, probe.client))
             })
