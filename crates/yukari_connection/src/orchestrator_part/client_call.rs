@@ -107,6 +107,7 @@ where
 
 enum PairStartOutcome {
     Started,
+    QuotaBlocked,
     Blocked,
     Skipped,
     Failed,
@@ -587,7 +588,7 @@ where
                                         source.retry_after(),
                                         |at, by| clock.checked_add(at, by),
                                     );
-                                    return PairStartOutcome::Blocked;
+                                    return PairStartOutcome::QuotaBlocked;
                                 }
                                 Err(
                                     BeginPairAndProbeError::CandidateNotFound { .. }
@@ -661,6 +662,7 @@ where
                 PairStartOutcome::Closed => return,
                 PairStartOutcome::Blocked => break,
                 PairStartOutcome::Started
+                | PairStartOutcome::QuotaBlocked
                 | PairStartOutcome::Skipped
                 | PairStartOutcome::Failed => {}
             }

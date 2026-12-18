@@ -593,7 +593,6 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                     }) {
                         return;
                     }
-                    break;
                 }
                 PairOutcome::Blocked => break,
                 PairOutcome::Failed => {

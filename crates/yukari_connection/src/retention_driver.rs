@@ -159,6 +159,23 @@ where
     }
 }
 
+/// Wakes entity active-probe tasks when a link path starts so probes for paths
+/// that have left `Prepared` cancel without head-of-line blocking.
+pub struct ObserveLinkPathStarted<T, P>(PhantomData<fn() -> (T, P)>);
+
+#[nitori_driver::export_needs(export)]
+impl<T, P> Reaction<NodeStarted<kind::LinkPath<T, P>>> for ObserveLinkPathStarted<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys + PartStarts<T, P> + 'static,
+{
+    type Needs = Mut<YukariStateOf<T>>;
+
+    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
+        state.on_link_path_started();
+    }
+}
+
 /// Observes link path teardown to abandon an opening candidate logical path
 /// once its last candidate link path ends without ever validating.
 pub struct ObserveLinkPathEnding<T, P>(PhantomData<fn() -> (T, P)>);

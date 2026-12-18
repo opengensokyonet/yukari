@@ -1,32 +1,507 @@
-use core::time::Duration;
+use core::{
+    future::Future,
+    num::NonZeroU64,
+    task::{Context, Poll},
+    time::Duration,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use nitori_driver::need::Cap;
-use nitori_hetero::sum::Sum1;
-use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
-use sakuya_connection_multipath::{application::AbandonPaths as _, paths::State as PathState};
-use sakuya_endpoint_v1::config::BindingDeclarations;
-use sakuya_recovery_v1::loss::{LossThresholds, PacketThreshold, RECOMMENDED_TIME_THRESHOLD};
-use sakuya_test_support::network::Direction;
-use sakuya_var_int::VarInt;
-use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
-use sakuya_wire_v1::transport_error::TransportErrorCode;
+use bytes::Bytes;
+use futures_core::Stream as _;
+use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
+use nitori_clock_tokio::TokioClock;
+use nitori_crypto_aws_lc::AwsLcBackend;
+use nitori_driver::{driver::ViewField, need::Cap};
+use nitori_hetero::{list::list, sum::Sum1};
+use sakuya_connection::{
+    clock::{ConnectionChoices, InstantOf},
+    connection_driver::ConnectionDriver,
+    feedback::{FeedbackSummaryOf, InjectSummary as _},
+    kind::{Connection, LogicalPath, Open},
+    prelude::*,
+    protocol::{OneRttKeyOf, VersionOf},
+    share::LogicalPathKeys,
+    shared::SharedConnectionDriver,
+    v1::{
+        application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
+        connection_ids::PathLocalConnectionIdsOf,
+        driver_declarations::{KeyAddress, PacketNumbers, PathSendJournalsOf},
+        keys::{OneRttKeys, OneRttProtection},
+        retry::ContinueOnRetry,
+    },
+    write::PaddingSummary,
+};
+use sakuya_connection_multipath::{
+    MultipathConnectionArgs,
+    application::AbandonPaths as _,
+    paths::{
+        PathIdStatus, State as PathState,
+        budget::{OnePathAtATime, PathBudget},
+    },
+    preparation::PathTableOf,
+};
+use sakuya_endpoint_v1::{
+    config::{
+        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConfig,
+        ServerCryptoReceiveCapacities,
+    },
+    endpoint::Endpoint,
+    incoming::Incoming,
+    retry::LoadStatelessRetryPolicy,
+    role::{NoClient, NoServer},
+};
+use sakuya_link::{EcnMarking, Link as _, OutgoingDatagram};
+use sakuya_recovery_v1::{
+    loss::{LossThresholds, PacketThreshold, RECOMMENDED_TIME_THRESHOLD},
+    packet_number_space::PacketNumberSpaceKind,
+    send_journals::{PacketSendAttempt as _, SendJournals as _},
+};
+use sakuya_test_support::network::{Direction, Impairments, MemoryNetwork};
+use sakuya_var_int::{VarInt, VarIntField};
+use sakuya_wire_multipath::{
+    error::PATH_UNSTABLE_OR_POOR,
+    frame::path_abandon::{PathAbandonFrame, codec::write_path_abandon_frame},
+    path_id::PathId,
+    transport_parameter::InitialMaxPathId,
+};
+use sakuya_wire_v1::{
+    connection_id::ConnectionId,
+    frame::write::DelimitedFrame as _,
+    header::{ShortPacketHeader, codec::write_short_packet_header},
+    packet_number::{PacketNumber, PacketNumberLength},
+    transport_error::TransportErrorCode,
+};
 use yukari_connection::{
     YukariMechanismEvent,
     capabilities::{YukariClientCap, YukariClientPairCap, YukariEntityCap},
     publish_table::PublishedCandidate,
 };
-use yukari_wire::reachability::Reachability;
+use yukari_wire::{frame::pair_path::PairPathFrame, reachability::Reachability};
 
 use super::{
     fixtures::{
-        ClientChoices, Parts, ServerChoices, addr, run, standard_client_yukari,
-        standard_entity_yukari, target, wait_until, within,
+        AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, InMemory,
+        Parts, Server, ServerChoices, ServerComposition, ServerStarts, addr, aead_tokens,
+        endpoint_config, run, standard_client_yukari, standard_entity_yukari, target, thresholds,
+        wait_until, within,
     },
     support::{CustomEndpoints, Harness, pair_addrs},
 };
 
+fn seal_and_send_on_path_zero(
+    client_state: &RefCell<ConnectionDriver<ClientComposition>>,
+    server_state: &RefCell<ConnectionDriver<ServerComposition>>,
+    link_0: &<ClientChoices as ConnectionChoices>::Link,
+    write_payload: impl FnOnce(&mut bytes::BytesMut),
+) -> PacketNumber {
+    type ClientKeys = OneRttKeys<
+        AwsLcBackend,
+        InstantOf<ClientChoices>,
+        VersionOf<Parts>,
+        OneRttKeyOf<AwsLcBackend, Parts>,
+    >;
+    type ClientRoot = Connection<ClientChoices, Parts>;
+
+    let server_cid: ConnectionId = server_state
+        .borrow_mut()
+        .operate(
+            &LogicalPath::<ServerChoices, Parts>::at(PathId::ZERO),
+            |view| {
+                ViewField::<PathLocalConnectionIdsOf<ServerChoices>>::field(&view)
+                    .local_strategy()
+                    .active()
+                    .next()
+                    .map(|(_, id)| id.get())
+            },
+        )
+        .unwrap()
+        .flatten()
+        .expect("server active local CID on path 0");
+
+    let link_id = link_0.id().clone();
+    let link_path = <Parts as LogicalPathKeys>::link_path_identifier(&PathId::ZERO, &link_id);
+    let mut client = client_state.borrow_mut();
+    let number = client
+        .operate(
+            &LogicalPath::<ClientChoices, Parts>::at(PathId::ZERO),
+            |view| {
+                let journals =
+                    ViewField::<PathSendJournalsOf<ClientChoices, Parts>>::into_field(view)
+                        .journals_mut()
+                        .get_mut(PacketNumberSpaceKind::ApplicationData)
+                        .expect("client 1-RTT send journals");
+                let number = journals.next_packet_number();
+                let mut attempt = journals.start_attempt(link_path.clone());
+                attempt.record_frame(
+                    FeedbackSummaryOf::<ClientChoices, Parts>::inject_summary(PaddingSummary),
+                    false,
+                    false,
+                );
+                attempt
+                    .seal(1200, false, EcnMarking::NotEct)
+                    .expect("padding summary seals");
+                journals.take_link_path(&link_path).for_each(drop);
+                number
+            },
+        )
+        .unwrap()
+        .expect("client logical path 0");
+
+    let datagram = client
+        .operate(&KeyAddress::<ClientRoot, _>::here(), |view| {
+            let keys = ViewField::<ClientKeys>::field(&view).send().unwrap();
+            let header = ShortPacketHeader::new(
+                false,
+                keys.key_phase(),
+                PacketNumberLength::Four,
+                server_cid,
+            );
+            let mut packet = Vec::with_capacity(256);
+            write_short_packet_header(&mut packet, header);
+            let raw_pn = u32::try_from(number.get()).expect("small packet number");
+            packet.extend_from_slice(&raw_pn.to_be_bytes());
+            let header_len = packet.len();
+            let mut body = bytes::BytesMut::new();
+            write_payload(&mut body);
+            packet.extend_from_slice(&body);
+            // Ensure minimum ciphertext sample size (20 bytes past header) + 16-byte AEAD tag.
+            while packet.len() < header_len + 16 {
+                packet.push(0);
+            }
+            packet.resize(packet.len() + 16, 0);
+            keys.packet()
+                .seal(&PathId::ZERO, number, &mut packet, header_len)
+                .unwrap();
+            keys.header()
+                .apply(&mut packet, header.packet_number_offset())
+                .unwrap();
+            Bytes::from(packet)
+        })
+        .unwrap()
+        .unwrap();
+    drop(client);
+
+    let sent_link = link_0.clone();
+    let batch = [OutgoingDatagram {
+        payload: &datagram,
+        ecn: EcnMarking::NotEct,
+    }];
+    // MemoryLink::send returns Ready.
+    let waker = core::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = core::pin::pin!(sent_link.send(&batch));
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    number
+}
+
 #[test]
 fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() {
+    run(async {
+        let server_addr = addr("198.51.100.1:443");
+        let client_addr = addr("192.0.2.1:50000");
+        let net = MemoryNetwork::new(TokioClock, 11, server_addr, Impairments::default());
+
+        let server_cfg = ServerConfig::new(
+            ServerStarts,
+            ServerCryptoReceiveCapacities {
+                initial: 16 * 1024 + 4,
+                handshake: 4096,
+            },
+            thresholds(),
+            list![
+                v1_config!(ServerChoices, Parts),
+                MultipathConnectionArgs {
+                    budget: Some(PathBudget::new(NonZeroU64::new(4).unwrap(), None).unwrap()),
+                    policy: OnePathAtATime,
+                },
+                standard_entity_yukari(),
+            ],
+            aead_tokens(),
+            LoadStatelessRetryPolicy::new(
+                sakuya_endpoint_v1::retry::CapacityFraction::new(
+                    1,
+                    core::num::NonZeroU32::new(2).unwrap(),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        let (server_endpoint, server_reflow) = Endpoint::<InMemory, Server, NoClient>::new(
+            endpoint_config(0x5e5e_1100_0000_0000, server_cfg, ()),
+        )
+        .unwrap();
+        let (_, server_binding_driver) = server_endpoint
+            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .unwrap();
+        let mut incoming = server_endpoint.incoming();
+
+        // Client advertises initial_max_path_id = 0 so server PathId(1) remains truly Unused.
+        let client_cfg = ClientConfig::new(
+            ClientStarts {
+                tickets: Arc::new(TakeOnceTicketMap::new(
+                    SystemClock,
+                    Duration::from_secs(86_400),
+                    4,
+                )),
+            },
+            ClientCryptoReceiveCapacities {
+                initial: 16 * 1024 + 4,
+                handshake: 64 * 1024 + 4,
+                one_rtt: 16 * 1024 + 4,
+            },
+            thresholds(),
+            list![
+                v1_config!(ClientChoices, Parts),
+                MultipathConnectionArgs {
+                    budget: Some(
+                        PathBudget::new(
+                            NonZeroU64::new(4).unwrap(),
+                            Some(InitialMaxPathId::new(PathId::ZERO)),
+                        )
+                        .unwrap(),
+                    ),
+                    policy: OnePathAtATime,
+                },
+                standard_client_yukari(8),
+            ],
+            ClientTokens::new(),
+            ContinueOnRetry,
+        )
+        .unwrap();
+        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
+            endpoint_config(0xc11e_1100_0000_0000, (), client_cfg),
+        )
+        .unwrap();
+        let (client_handle, client_binding_driver) = client_endpoint
+            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .unwrap();
+
+        let mut tasks = vec![
+            tokio::task::spawn_local(server_reflow),
+            tokio::task::spawn_local(server_binding_driver),
+            tokio::task::spawn_local(client_reflow),
+            tokio::task::spawn_local(client_binding_driver),
+        ];
+
+        let outgoing = within(
+            "client takes initial link",
+            client_handle.connect(server_addr, target()),
+        )
+        .await
+        .unwrap();
+        let client_link_0 = outgoing.link().clone();
+        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let client_conn = ConnectionHandle::new(client_state.clone());
+        tasks.push(tokio::task::spawn_local({
+            let client_state = client_state.clone();
+            async move {
+                let _ = SharedConnectionDriver::new(client_state).await;
+            }
+        }));
+
+        let Some(Incoming::Terminable(half)) = within(
+            "incoming connection",
+            core::future::poll_fn(|cx| core::pin::Pin::new(&mut incoming).poll_next(cx)),
+        )
+        .await
+        else {
+            panic!("server stopped accepting");
+        };
+        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let server_conn = ConnectionHandle::new(server_state.clone());
+        tasks.push(tokio::task::spawn_local({
+            let server_state = server_state.clone();
+            async move {
+                let _ = SharedConnectionDriver::new(server_state).await;
+            }
+        }));
+
+        within("client handshake", client_conn.handshake_completed())
+            .await
+            .unwrap();
+        within("server handshake", server_conn.handshake_completed())
+            .await
+            .unwrap();
+        wait_until("yukari enabled on both ends", || {
+            client_conn.lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|l| {
+                match l {
+                    ConnectionLoan::Live(mut g) => g.negotiation().is_some(),
+                    _ => false,
+                }
+            }) && server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(
+                |l| match l {
+                    ConnectionLoan::Live(g) => g.negotiation().is_some(),
+                    _ => false,
+                },
+            )
+        })
+        .await;
+
+        let candidate = PublishedCandidate {
+            address: server_addr,
+            local: Some(Sum1::V0(server_addr)),
+            reachability: Reachability::Open,
+        };
+        server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            let ConnectionLoan::Live(mut g) = l else {
+                panic!("server ended");
+            };
+            g.sync_desired(&[candidate]).unwrap();
+        });
+        wait_until("client receives candidate", || {
+            client_conn.lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|l| {
+                match l {
+                    ConnectionLoan::Live(mut g) => g
+                        .candidates()
+                        .is_some_and(|c| c.effective_candidates().len() == 1),
+                    _ => false,
+                }
+            })
+        })
+        .await;
+
+        let server_target = |path: PathId| {
+            server_state
+                .borrow_mut()
+                .operate(&Open::<ServerChoices, Parts>::at(), |view| {
+                    ViewField::<PathTableOf<ServerChoices>>::field(&view)
+                        .paths()
+                        .map(|paths| paths.target(path))
+                })
+                .unwrap()
+                .flatten()
+        };
+        let server_local_limit = || {
+            server_state
+                .borrow_mut()
+                .operate(&Open::<ServerChoices, Parts>::at(), |view| {
+                    ViewField::<PathTableOf<ServerChoices>>::field(&view)
+                        .paths()
+                        .map(|paths| paths.local_limit())
+                })
+                .unwrap()
+                .flatten()
+        };
+        let server_has_logical = |path: PathId| {
+            server_state
+                .borrow_mut()
+                .operate(&LogicalPath::<ServerChoices, Parts>::at(path), |_| ())
+                .unwrap()
+                .is_some()
+        };
+        let client_largest_acked_zero = || {
+            client_state
+                .borrow_mut()
+                .operate(
+                    &LogicalPath::<ClientChoices, Parts>::at(PathId::ZERO),
+                    |view| {
+                        ViewField::<PacketNumbers>::field(&view)
+                            .0
+                            .get(PacketNumberSpaceKind::ApplicationData)
+                            .and_then(|space| space.largest_acked())
+                    },
+                )
+                .unwrap()
+                .flatten()
+        };
+
+        // 1. PathId(1) is genuinely Unused on the server (no LogicalPath(1), target == Unused).
+        let p1 = PathId::new(1);
+        assert_eq!(server_target(p1), Some(PathIdStatus::Unused));
+        assert!(!server_has_logical(p1));
+        assert_eq!(server_local_limit(), Some(PathId::new(3)));
+
+        // 2. Deliver PAIR_PATH(path_id=1, addresses=A) while PathId(1) is Unused.
+        let addr_a = pair_addrs(server_addr, client_addr);
+        let pn1 = seal_and_send_on_path_zero(&client_state, &server_state, &client_link_0, |buf| {
+            PairPathFrame::new(VarIntField::shortest(p1), addr_a).write_to(buf);
+        });
+        wait_until("server acks PAIR_PATH(1, A)", || {
+            client_largest_acked_zero() >= Some(pn1)
+        })
+        .await;
+        assert_eq!(server_target(p1), Some(PathIdStatus::Unused));
+        assert!(!server_has_logical(p1));
+
+        // 3. Deliver PATH_ABANDON(path_id=1) -> AnswerAbandon without creating LogicalPath(1).
+        let pn2 = seal_and_send_on_path_zero(&client_state, &server_state, &client_link_0, |buf| {
+            write_path_abandon_frame(
+                buf,
+                PathAbandonFrame::new(
+                    VarIntField::shortest(p1),
+                    VarIntField::shortest(TransportErrorCode::NO_ERROR),
+                ),
+            );
+        });
+        wait_until("server acks PATH_ABANDON(1)", || {
+            client_largest_acked_zero() >= Some(pn2)
+        })
+        .await;
+        assert!(!server_has_logical(p1));
+
+        // 4. Client had initial_max_path_id = 0, so server's AnswerAbandon waits for
+        // MAX_PATH_ID >= 1 before transmitting PATH_ABANDON(1). Trigger a client open hint
+        // so client advertises MAX_PATH_ID(1), letting server send PATH_ABANDON(1) and
+        // retire PathId(1) through 3*PTO retention without ever creating LogicalPath(1).
+        let client_addr_2 = addr("192.0.2.2:50001");
+        let (handle_2, driver_2) = client_endpoint
+            .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
+            .unwrap();
+        tasks.push(tokio::task::spawn_local(driver_2));
+        let link_2 = within("link 2", handle_2.connect(server_addr, target()))
+            .await
+            .unwrap()
+            .link()
+            .clone();
+        let blocked_res = client_conn
+            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+                let ConnectionLoan::Live(g) = l else {
+                    panic!("client ended");
+                };
+                g.begin_pair_and_probe(
+                    link_2,
+                    pair_addrs(server_addr, client_addr_2),
+                    Reachability::Open,
+                    VarInt::from(1u8),
+                )
+            });
+        assert!(blocked_res.is_err());
+
+        // Advance time until server PathTable::target(1) == Ended (ObservePathEntryEnding ran).
+        wait_until("server path 1 reaches Ended", || {
+            server_target(p1) == Some(PathIdStatus::Ended)
+        })
+        .await;
+        assert!(!server_has_logical(p1));
+        assert_eq!(server_local_limit(), Some(PathId::new(4)));
+
+        // 5. Deliver conflicting PAIR_PATH(path_id=1, addresses=B != A).
+        // If seen_pairs leaked, server would close with PROTOCOL_VIOLATION (ConflictingPairPath);
+        // with ObservePathEntryEnding cleanup, server ignores it as Abandoned and stays healthy.
+        let addr_b = pair_addrs(server_addr, addr("192.0.2.99:50099"));
+        let pn3 = seal_and_send_on_path_zero(&client_state, &server_state, &client_link_0, |buf| {
+            PairPathFrame::new(VarIntField::shortest(p1), addr_b).write_to(buf);
+        });
+        wait_until(
+            "server acks conflicting PAIR_PATH(1, B) and stays healthy",
+            || client_largest_acked_zero() >= Some(pn3),
+        )
+        .await;
+        assert_eq!(server_target(p1), Some(PathIdStatus::Ended));
+
+        client_conn.close(AppClose(0));
+        let _ = within("client closed on shutdown", client_conn.closed()).await;
+        drop((incoming, client_handle));
+        server_endpoint.close();
+        client_endpoint.close();
+        for task in tasks {
+            within("driver task ended", task).await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget() {
     run(async {
         let mut h = Harness::connect_enabled().await;
         let candidate = PublishedCandidate {

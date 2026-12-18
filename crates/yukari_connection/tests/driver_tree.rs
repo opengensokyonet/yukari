@@ -9,6 +9,7 @@ mod driver_tree {
     #[macro_use]
     pub mod fixtures;
     pub mod lifecycle_regressions;
+    pub mod probe_cancellation;
     #[macro_use]
     pub mod rogue_part;
     pub mod scenarios;

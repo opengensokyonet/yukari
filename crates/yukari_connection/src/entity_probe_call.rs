@@ -36,7 +36,9 @@ use sakuya_connection::{
     },
 };
 use sakuya_connection_multipath::{
-    MultipathChoices, paths::PathAdmissions, preparation::PathTableOf,
+    MultipathChoices,
+    paths::{PathAdmissions, State as PathState},
+    preparation::PathTableOf,
 };
 use sakuya_link::Link;
 use sakuya_wire_multipath::path_id::PathId;
@@ -263,12 +265,26 @@ where
                 if !has_logical {
                     return Some(ConnectPoll::Cancelled);
                 }
-                let (side_live, _) = next.next(|sides| {
+                let (side_live, next) = next.next(|sides| {
                     sides
                         .get(&probe.path_id)
                         .is_some_and(|migration| !migration.is_abandoned())
                 });
                 if !side_live {
+                    return Some(ConnectPoll::Cancelled);
+                }
+                let still_prepared = next
+                    .skip()
+                    .next(|open_nodes| {
+                        open_nodes
+                            .iter()
+                            .next()
+                            .and_then(|(_, list_pat![table, _])| table.paths())
+                            .and_then(|paths| paths.state(probe.path_id))
+                            == Some(PathState::Prepared)
+                    })
+                    .0;
+                if !still_prepared {
                     return Some(ConnectPoll::Cancelled);
                 }
                 None

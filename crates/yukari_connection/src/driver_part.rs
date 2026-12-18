@@ -61,10 +61,10 @@ use crate::{
     },
     retention_driver::{
         KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkEntryEnding,
-        ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLocalAbandon,
-        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObservePathEntryEnding,
-        ObserveRetentionAbandon, ObserveValidationFailed, ObserveValidationOutcome,
-        RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
+        ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLinkPathStarted,
+        ObserveLocalAbandon, ObserveLogicalPathEnding, ObserveLogicalPathStarted,
+        ObservePathEntryEnding, ObserveRetentionAbandon, ObserveValidationFailed,
+        ObserveValidationOutcome, RetentionAbandonError, WakeYukariOnClose, YukariCloseActor,
     },
     sending::{GatherYukariControl, WriteYukariControl, YukariControlPending},
 };
@@ -155,6 +155,7 @@ nitori_driver::part! {
                 NodeEnding<kind::LogicalPath<T, P>> => ObserveLogicalPathEnding<T, P>,
             ],
             kind::LinkPath<T, P>: [
+                NodeStarted<kind::LinkPath<T, P>> => ObserveLinkPathStarted<T, P>,
                 ValidationOutcomeReached => ObserveValidationOutcome<T, P>,
                 AdditionalPathValidationFailed => ObserveValidationFailed<T, P>,
                 NodeEnding<kind::LinkPath<T, P>> => ObserveLinkPathEnding<T, P>,

@@ -90,7 +90,7 @@ where
 
     /// Returns the monotonic observer wake epoch, incremented whenever Yukari
     /// wakes registered observers.
-    pub fn observer_epoch(&mut self) -> u64 {
+    pub fn observer_epoch(&self) -> u64 {
         self.state.observer_epoch()
     }
 

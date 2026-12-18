@@ -85,10 +85,10 @@ pub mod driver_declarations {
     #[nitori_driver::reexport_declarations(Reaction)]
     pub use crate::retention_driver::{
         KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkEntryEnding,
-        ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLocalAbandon,
-        ObserveLogicalPathEnding, ObserveLogicalPathStarted, ObservePathEntryEnding,
-        ObserveRetentionAbandon, ObserveValidationFailed, ObserveValidationOutcome,
-        WakeYukariOnClose,
+        ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLinkPathStarted,
+        ObserveLocalAbandon, ObserveLogicalPathEnding, ObserveLogicalPathStarted,
+        ObservePathEntryEnding, ObserveRetentionAbandon, ObserveValidationFailed,
+        ObserveValidationOutcome, WakeYukariOnClose,
     };
     #[nitori_driver::reexport_declarations(Build, Component)]
     pub use crate::retention_driver::{RetentionAbandonError, YukariCloseActor};

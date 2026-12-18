@@ -22,6 +22,7 @@ use sakuya_link::Link;
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::{role::Role, transport_error::TransportErrorCode};
 use yukari_wire::{
+    error::CANDIDATE_ADDRESS_WITHDRAWN,
     frame::{pair_path::PairPathFrame, request_pairing::RequestPairingFrame},
     transport_parameter::MaxCandidateAddresses,
 };
@@ -41,7 +42,6 @@ use crate::{
 };
 
 pub(crate) const MAX_PENDING_READY_PAIRS: usize = 64;
-pub(crate) const MAX_PENDING_ABANDONS: usize = 64;
 pub(crate) const MAX_PENDING_PROBES: usize = 16;
 
 pub(crate) fn entity_path_status<F>(paths: &Paths<F>, path_id: PathId) -> EntityPathStatus {
@@ -127,13 +127,6 @@ pub(crate) struct ClientMechanismState<I> {
     pub(crate) validated_paths: BTreeSet<PathId>,
 }
 
-/// Buffered `PAIR_PATH` frame that arrived before `NodeStarted<LogicalPath>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PendingReadyPair<I> {
-    pub(crate) frame: PairPathFrame,
-    pub(crate) received_at: I,
-}
-
 /// Entity-side protocol state active once Yukari is negotiated on a server.
 #[derive(Debug)]
 pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
@@ -144,7 +137,7 @@ pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
     pub(crate) quota: ProbeTokenBucket<I>,
     pub(crate) address_filter: AddressFilterPolicy,
     pub(crate) pending_abandons: BTreeMap<PathId, TransportErrorCode>,
-    pub(crate) pending_ready_pairs: BTreeMap<PathId, PendingReadyPair<I>>,
+    pub(crate) pending_ready_pairs: BTreeMap<PathId, PairPathFrame>,
     pub(crate) pending_probes: VecDeque<EntityActiveProbe<Local>>,
     pub(crate) active_probe_paths: BTreeSet<PathId>,
     pub(crate) started_paths: BTreeSet<PathId>,
@@ -152,11 +145,6 @@ pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
 
 impl<I, Local> EntityMechanismState<I, Local> {
     pub(crate) fn insert_pending_abandon(&mut self, path_id: PathId, error: TransportErrorCode) {
-        if !self.pending_abandons.contains_key(&path_id)
-            && self.pending_abandons.len() >= MAX_PENDING_ABANDONS
-        {
-            self.pending_abandons.pop_first();
-        }
         self.pending_abandons.insert(path_id, error);
     }
 
@@ -612,8 +600,15 @@ impl<I, Local> YukariState<I, Local> {
             }
             MechanismPhase::Entity(entity) => {
                 entity.active_probe_paths.remove(&path_id);
+                self.wake_probe();
             }
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+        }
+    }
+
+    pub(crate) fn on_link_path_started(&mut self) {
+        if self.entity().is_some() {
+            self.wake_probe();
         }
     }
 
@@ -681,16 +676,26 @@ impl<I, Local> YukariState<I, Local> {
             entity.pending_ready_pairs.remove(&path_id);
             return Some(error);
         }
-        let pending = entity.pending_ready_pairs.remove(&path_id)?;
+        let Some(pending) = entity.pending_ready_pairs.remove(&path_id) else {
+            if let Some(addrs) = entity.pairing.seen_addresses(path_id)
+                && entity
+                    .publish_table
+                    .lookup_current(addrs.entity())
+                    .is_none()
+            {
+                return Some(CANDIDATE_ADDRESS_WITHDRAWN);
+            }
+            return None;
+        };
         let action = if entity.pending_probes.len() >= MAX_PENDING_PROBES {
             entity.pairing.record_pair_without_active_probe(
-                &pending.frame,
+                &pending,
                 current_status,
                 &entity.publish_table,
             )
         } else {
             entity.pairing.on_pair_path_with(
-                &pending.frame,
+                &pending,
                 current_status,
                 &entity.publish_table,
                 &mut entity.quota,

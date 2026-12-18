@@ -28,8 +28,8 @@ use crate::{
     Part,
     candidate_table::TableUpdate,
     driver_state::{
-        EntityActiveProbe, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, PendingReadyPair,
-        YukariMechanismEvent, YukariStateOf, entity_path_status,
+        EntityActiveProbe, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, YukariMechanismEvent,
+        YukariStateOf, entity_path_status,
     },
     error::ConnectionError,
     pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
@@ -172,7 +172,7 @@ where
                     return Ok(());
                 }
                 if let Some(pending) = entity.pending_ready_pairs.get(&path_id) {
-                    if pending.frame.addresses() != f.addresses() {
+                    if pending.addresses() != f.addresses() {
                         return Err(map_protocol_err(
                             PairPathProtocolError::ConflictingPairPath { path_id },
                         ));
@@ -200,13 +200,7 @@ where
                             entity.insert_pending_abandon(path_id, error);
                         }
                     } else if entity.pending_ready_pairs.len() < MAX_PENDING_READY_PAIRS {
-                        entity.pending_ready_pairs.insert(
-                            path_id,
-                            PendingReadyPair {
-                                frame: f,
-                                received_at: packet.at(),
-                            },
-                        );
+                        entity.pending_ready_pairs.insert(path_id, f);
                     } else {
                         let _ = entity
                             .pairing

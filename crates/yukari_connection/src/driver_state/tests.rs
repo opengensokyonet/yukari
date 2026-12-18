@@ -350,13 +350,11 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     let p1 = PathId::new(1);
     let p2 = PathId::new(2);
     let frame1 = PairPathFrame::new(VarIntField::shortest(p1), addrs);
-    entity.entity_mut().unwrap().pending_ready_pairs.insert(
-        p1,
-        super::PendingReadyPair {
-            frame: frame1,
-            received_at: TestInstant::ZERO,
-        },
-    );
+    entity
+        .entity_mut()
+        .unwrap()
+        .pending_ready_pairs
+        .insert(p1, frame1);
     assert_eq!(
         entity.on_logical_path_started(
             p1,
@@ -384,13 +382,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         ent.started_paths.insert(p2);
         ent.active_probe_paths.insert(p2);
         ent.insert_pending_abandon(p2, CANDIDATE_ADDRESS_WITHDRAWN);
-        ent.pending_ready_pairs.insert(
-            p2,
-            super::PendingReadyPair {
-                frame: frame2,
-                received_at: TestInstant::ZERO,
-            },
-        );
+        ent.pending_ready_pairs.insert(p2, frame2);
     }
     entity.on_local_path_abandoned(p2);
     assert!(!entity.is_entity_probe_still_relevant(p2));
@@ -428,13 +420,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
             .record_pair_without_active_probe(&frame3, status, &ent.publish_table)
             .unwrap();
         ent.insert_pending_abandon(p3, CANDIDATE_ADDRESS_WITHDRAWN);
-        ent.pending_ready_pairs.insert(
-            p3,
-            super::PendingReadyPair {
-                frame: frame3,
-                received_at: TestInstant::ZERO,
-            },
-        );
+        ent.pending_ready_pairs.insert(p3, frame3);
     }
     assert!(
         entity
@@ -505,4 +491,115 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     // Idempotent on subsequent local abandon.
     client.on_local_path_abandoned(p1);
     assert!(client.drain_events().is_empty());
+}
+
+#[test]
+fn pending_abandons_never_evict_withdrawn_pairs_across_70_unprepared_paths() {
+    use crate::{pairing::EntityPairAction, publish_table::PublishedCandidate};
+    use yukari_wire::frame::pair_path::PairPathFrame;
+
+    let clock = TestClock::default();
+    let withdrawn_addr: SocketAddr = "198.51.100.10:443".parse().unwrap();
+    let active_addr: SocketAddr = "198.51.100.11:443".parse().unwrap();
+    let client_addr: SocketAddr = "203.0.113.5:5000".parse().unwrap();
+    let to_v4 = |addr: SocketAddr| match addr {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let withdrawn_addrs = PairAddresses::V4 {
+        entity: to_v4(withdrawn_addr),
+        client: to_v4(client_addr),
+    };
+    let active_addrs = PairAddresses::V4 {
+        entity: to_v4(active_addr),
+        client: to_v4(client_addr),
+    };
+
+    let mut entity: YukariState<TestInstant> = YukariState::new(YukariArgs::entity(
+        ProbeQuotaConfig::standard(),
+        AddressFilterPolicy::default(),
+    ));
+    entity.finish_negotiation(
+        Role::Server,
+        NegotiationState::Enabled {
+            max_candidate_addresses: limit(8),
+        },
+        TestInstant::ZERO,
+    );
+    entity
+        .entity_mut()
+        .unwrap()
+        .publish_table
+        .set_slot(
+            VarInt::ZERO,
+            PublishedCandidate {
+                address: active_addr,
+                local: Some(active_addr),
+                reachability: Reachability::Open,
+            },
+        )
+        .unwrap();
+
+    // Receive 70 PAIR_PATH frames for a withdrawn candidate on unprepared paths 1..=70.
+    {
+        let ent = entity.entity_mut().unwrap();
+        for raw_id in 1..=70u32 {
+            let pid = PathId::new(raw_id);
+            let frame = PairPathFrame::new(VarIntField::shortest(pid), withdrawn_addrs);
+            let action = ent
+                .pairing
+                .record_pair_without_active_probe(
+                    &frame,
+                    EntityPathStatus::UnusedOrPrepared,
+                    &ent.publish_table,
+                )
+                .unwrap();
+            let EntityPairAction::AbandonPath { path_id, error } = action else {
+                panic!("expected AbandonPath for withdrawn candidate on {pid:?}, got {action:?}");
+            };
+            ent.insert_pending_abandon(path_id, error);
+        }
+        assert_eq!(ent.pending_abandons.len(), 70);
+    }
+
+    // Starting PathId(1) must still return CANDIDATE_ADDRESS_WITHDRAWN without eviction bypass.
+    assert_eq!(
+        entity.on_logical_path_started(
+            PathId::new(1),
+            EntityPathStatus::UnusedOrPrepared,
+            TestInstant::ZERO,
+            |at, by| clock.checked_add(at, by),
+        ),
+        Some(CANDIDATE_ADDRESS_WITHDRAWN)
+    );
+
+    // Double-insurance: if seen_addresses recorded a candidate that was later withdrawn while
+    // pending_abandons and pending_ready_pairs are empty, starting the path still abandons it.
+    let pid_71 = PathId::new(71);
+    let frame_71 = PairPathFrame::new(VarIntField::shortest(pid_71), active_addrs);
+    {
+        let ent = entity.entity_mut().unwrap();
+        let action = ent
+            .pairing
+            .record_pair_without_active_probe(
+                &frame_71,
+                EntityPathStatus::UnusedOrPrepared,
+                &ent.publish_table,
+            )
+            .unwrap();
+        assert_eq!(
+            action,
+            EntityPairAction::AcceptWithoutActiveProbe { path_id: pid_71 }
+        );
+        ent.publish_table.withdraw_slot(VarInt::ZERO).unwrap();
+    }
+    assert_eq!(
+        entity.on_logical_path_started(
+            pid_71,
+            EntityPathStatus::UnusedOrPrepared,
+            TestInstant::ZERO,
+            |at, by| clock.checked_add(at, by),
+        ),
+        Some(CANDIDATE_ADDRESS_WITHDRAWN)
+    );
 }
