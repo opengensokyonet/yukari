@@ -194,17 +194,21 @@ type ClientChoices =
 
 type Parts = List![v1::Part];
 
+struct ServerComposition;
+struct ClientComposition;
+
 type Server = AcceptingServer<
-    Mine,
+    ServerComposition,
     Parts,
     ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
     LoadStatelessRetryPolicy,
 >;
 type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
-type Client = ConnectingClient<Mine, Parts, ClientStarts, ClientTokens, ContinueOnRetry>;
-sakuya_connection::composition!(impl for Mine: ServerChoices => sakuya_v1_test_server);
-sakuya_connection::composition!(impl for Mine: ClientChoices => sakuya_v1_test_client);
+type Client =
+    ConnectingClient<ClientComposition, Parts, ClientStarts, ClientTokens, ContinueOnRetry>;
+sakuya_connection::composition!(impl for ServerComposition: ServerChoices => sakuya_v1_test_server);
+sakuya_connection::composition!(impl for ClientComposition: ClientChoices => sakuya_v1_test_client);
 
 // ---- the handshakes ----
 
@@ -723,7 +727,9 @@ impl Endpoints {
         .unwrap();
         let client = Rc::new(RefCell::new(outgoing.start().unwrap()));
         let client_handle = ConnectionHandle::new(client.clone());
-        let client_driver = tokio::task::spawn_local(SharedConnectionDriver::new(client));
+        let client_driver = tokio::task::spawn_local(async move {
+            let _ = SharedConnectionDriver::new(client).await;
+        });
 
         let Some(Incoming::Terminable(half)) = within(
             "an incoming connection",
@@ -735,7 +741,9 @@ impl Endpoints {
         };
         let server = Rc::new(RefCell::new(half.accept().unwrap()));
         let server_handle = ConnectionHandle::new(server.clone());
-        let server_driver = tokio::task::spawn_local(SharedConnectionDriver::new(server));
+        let server_driver = tokio::task::spawn_local(async move {
+            let _ = SharedConnectionDriver::new(server).await;
+        });
 
         within(
             "the client's handshake completes",
