@@ -1223,6 +1223,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "yukari_hole_punching"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "kasen_handshake",
+ "nitori_clock",
+ "nitori_clock_tokio",
+ "nitori_crypto",
+ "nitori_crypto_aws_lc",
+ "nitori_driver",
+ "nitori_hetero",
+ "nitori_sync",
+ "sakuya_connection",
+ "sakuya_connection_multipath",
+ "sakuya_datagram_routing_v1",
+ "sakuya_endpoint_v1",
+ "sakuya_link",
+ "sakuya_recovery_v1",
+ "sakuya_test_support",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_multipath",
+ "sakuya_wire_v1",
+ "tokio",
+ "yukari_address",
+ "yukari_connection",
+ "yukari_wire",
+]
+
+[[package]]
 name = "yukari_memory_network"
 version = "0.0.0"
 dependencies = [
@@ -1255,6 +1286,7 @@ dependencies = [
  "tokio",
  "yukari_address",
  "yukari_connection",
+ "yukari_hole_punching",
  "yukari_wire",
 ]
 

@@ -1,5 +1,4 @@
-//! Optional external async drivers for Yukari client orchestration and entity
-//! candidate publishing over a standard [`ConnectionHandle`].
+//! Client orchestration and connection access for external Yukari drivers.
 
 use core::{
     future::{Future, poll_fn},
@@ -13,7 +12,7 @@ use core::{
 use nitori_driver::{
     driver::Lend,
     need::{Cap, Clock, Pos, Ref, SequentialNeeds},
-    nitori_hetero::{List, list_pat},
+    nitori_hetero::List,
 };
 use nitori_hetero::sum::Sum;
 use sakuya_connection::{
@@ -42,10 +41,7 @@ use sakuya_connection_multipath::{
 use sakuya_link::Link;
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
-use yukari_address::{
-    external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges,
-    published::PublishedCandidateAddresses,
-};
+use yukari_address::{external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges};
 use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 
 use crate::{
@@ -53,15 +49,11 @@ use crate::{
     capabilities::{
         BeginPairAndProbeError, LocalSocketAddr, YukariClientCap, YukariClientCapNeeds,
         YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard,
-        YukariClientPosition, YukariEntityCap, YukariEntityGuard,
+        YukariClientPosition, YukariEntityCap,
     },
-    driver_state::LocalOf,
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
-    orchestrator_bridge::{
-        WaitOutcome, collect_external_addresses, collect_published_candidates,
-        wait_client_triggers, wait_entity_triggers,
-    },
+    orchestrator_bridge::{WaitOutcome, collect_external_addresses, wait_client_triggers},
     policy::OrchestratorConfig,
 };
 
@@ -294,7 +286,9 @@ impl<C> YukariClientAccess for C where
 {
 }
 
-/// Composition access bound required by [`drive_entity_publisher`].
+/// Composition access for entity candidate publishing through a [`ConnectionHandle`].
+///
+/// Used by `yukari_hole_punching::external_driver::drive_entity_publisher`.
 ///
 /// Automatically implemented for every server composition containing
 /// `v1::Part`, `sakuya_connection_multipath::Part`, and
@@ -415,26 +409,6 @@ where
                     return None;
                 }
                 next.next(|mut guard| Some(op(&mut guard))).0
-            }
-        },
-    )
-}
-
-fn lend_entity_open<S, R>(
-    handle: &ConnectionHandle<S>,
-    op: impl for<'a> FnOnce(&mut YukariEntityGuard<'a, ChoicesOf<S>, ProtocolOf<S>>) -> R,
-) -> Option<R>
-where
-    S: SharedConnection<Composition: YukariEntityAccess>,
-{
-    handle.lend_connection::<EntityCheckNeeds<ChoicesOf<S>, ProtocolOf<S>>, (), _>(
-        |loan| match loan {
-            ConnectionLoan::Ended(_) => None,
-            ConnectionLoan::Live(list_pat![closing, mut guard]) => {
-                if closing.is_written() {
-                    return None;
-                }
-                Some(op(&mut guard))
             }
         },
     )
@@ -702,75 +676,6 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                 }
                 PairOutcome::Skipped => {}
             }
-        }
-    }
-}
-
-/// Externally synchronizes the entity's [`PublishTable`](crate::publish_table::PublishTable)
-/// with `published_addresses` through `handle`.
-///
-/// Does not subscribe to `published_addresses` until Yukari negotiation settles
-/// as `Enabled`; if Yukari is `Disabled` or the connection closes, returns
-/// cleanly without touching `published_addresses`.
-pub async fn drive_entity_publisher<S, AL, P>(handle: ConnectionHandle<S>, published_addresses: P)
-where
-    S: SharedConnection<Composition: YukariEntityAccess>,
-    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
-    P: PublishedCandidateAddresses<AL>,
-{
-    let enabled = poll_fn(|cx| {
-        let Some(res) = lend_entity_open(&handle, |guard| match guard.negotiation() {
-            Some(NegotiationState::Enabled { .. }) => Poll::Ready(true),
-            Some(NegotiationState::Disabled) => Poll::Ready(false),
-            None => {
-                guard.register_waker(cx.waker());
-                Poll::Pending
-            }
-        }) else {
-            return Poll::Ready(false);
-        };
-        res
-    })
-    .await;
-
-    if !enabled {
-        return;
-    }
-
-    loop {
-        let (desired, version) =
-            collect_published_candidates::<AL, LocalOf<ChoicesOf<S>>>(&published_addresses);
-
-        let Some(seen_observer_epoch) = lend_entity_open(&handle, |guard| {
-            let seen_observer_epoch = guard.observer_epoch();
-            guard
-                .sync_desired(&desired)
-                .ok()
-                .map(|()| seen_observer_epoch)
-        })
-        .flatten() else {
-            return;
-        };
-
-        let outcome = wait_entity_triggers::<AL, _>(&published_addresses, version, |waker| {
-            let Some(poll) = lend_entity_open(&handle, |guard| {
-                if !guard.negotiation().is_some_and(|n| n.is_enabled()) {
-                    return Poll::Ready(WaitOutcome::Stop);
-                }
-                if guard.observer_epoch() != seen_observer_epoch {
-                    return Poll::Ready(WaitOutcome::Continue);
-                }
-                guard.register_waker(waker);
-                Poll::Pending
-            }) else {
-                return Poll::Ready(WaitOutcome::Stop);
-            };
-            poll
-        })
-        .await;
-
-        if outcome == WaitOutcome::Stop {
-            return;
         }
     }
 }

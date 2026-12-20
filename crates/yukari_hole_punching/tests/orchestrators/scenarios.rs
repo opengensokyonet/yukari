@@ -25,11 +25,10 @@ use sakuya_test_support::network::{Impairments, MemoryLink, MemoryNetwork};
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_address::shared::{LocalPunchAddress, shared_address_table};
 use yukari_connection::{
-    NoAddressLink, YukariOrchestratorArgs,
-    external_driver::{drive_client_orchestrator, drive_entity_publisher},
-    negotiation::NegotiationState,
-    policy::OrchestratorConfig,
+    NoAddressLink, YukariOrchestratorArgs, external_driver::drive_client_orchestrator,
+    negotiation::NegotiationState, policy::OrchestratorConfig,
 };
+use yukari_hole_punching::external_driver::drive_entity_publisher;
 
 use super::fixtures::{
     AppClose, BaseClient, BaseClientChoices, BaseParts, BaseServer, BaseServerChoices,

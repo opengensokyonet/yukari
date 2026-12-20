@@ -12,7 +12,7 @@
 //! - [`policy`]: address filtering, client external address selection, and configuration;
 //! - [`orchestrator`]: client-side pairing, debounce, backoff, keepalive, and consent state machine;
 //! - [`capabilities`]: symmetric atomic capabilities for inspecting and driving Yukari state;
-//! - [`external_driver`]: optional external async drivers for client orchestration and entity publishing;
+//! - [`external_driver`]: client orchestration and connection access for external drivers;
 //! - [`error`]: connection-level protocol errors for the Yukari extension.
 
 #![feature(associated_type_defaults, impl_trait_in_assoc_type)]

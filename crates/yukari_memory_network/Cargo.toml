@@ -38,4 +38,5 @@ sakuya_wire_multipath.workspace = true
 sakuya_wire_v1.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 yukari_connection.workspace = true
+yukari_hole_punching.workspace = true
 yukari_wire.workspace = true

@@ -35,10 +35,11 @@ use yukari_address::{
 use yukari_connection::{
     YukariArgs, YukariOrchestratorArgs,
     capabilities::{YukariClientCap, YukariClientGuard, YukariEntityCap, YukariEntityGuard},
-    external_driver::{drive_client_orchestrator, drive_entity_publisher},
+    external_driver::drive_client_orchestrator,
     path_limit::CeilingPathLimitPolicy,
     policy::AddressFilterPolicy,
 };
+use yukari_hole_punching::external_driver::drive_entity_publisher;
 use yukari_memory_network::SocketLink;
 
 use super::{
