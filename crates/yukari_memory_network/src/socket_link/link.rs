@@ -18,21 +18,23 @@ use sakuya_link::{
 };
 use snafu::Snafu;
 
-use super::{BindingShared, LinkShared, SOCKET_LINK_MAX_DATAGRAM_SIZE, lock};
-use crate::{
-    socket::{AddressRemovedError, RecvError, SendError},
-    wait::DueSleep,
+use super::{
+    BindingEndedError, BindingShared, LinkShared, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLinkEnded,
+    lock,
 };
+use crate::{socket::SendError, wait::DueSleep};
 
 /// A link of a [`SocketLinkBinding`](super::SocketLinkBinding): the
 /// datagrams between its socket and one peer address. A clone is another
 /// handle to the same link; dropping every clone ends the link for the
 /// binding, which then gives a new one to a datagram from the peer.
 ///
-/// It ends only when the host's address of the socket is removed: from then
-/// on [`recv`](Link::recv) and [`send`](Link::send) fail and
-/// [`ended`](Link::ended) is ready, with [`RecvError::AddressRemoved`], on
-/// every clone. The datagrams that the link held and nobody had received
+/// It ends only when its binding ends, because the host's address of the
+/// socket was removed or its holder ended it
+/// ([`end`](sakuya_link::LinkBinding::end)): from then on
+/// [`recv`](Link::recv) and [`send`](Link::send) fail and
+/// [`ended`](Link::ended) is ready, with the binding's
+/// [`BindingEndedError`], on every clone. The datagrams that the link held and nobody had received
 /// are gone with the address, as the socket's own queue is. It reports a limit of
 /// [`SOCKET_LINK_MAX_DATAGRAM_SIZE`] bytes that does not change, marks and
 /// reads no ECN, and reports instants of the network's clock.
@@ -66,11 +68,11 @@ impl<C: MonotonicClock + 'static> core::fmt::Debug for SocketLink<C> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum SocketLinkSendError {
-    /// The host's address of the socket was removed.
+    /// The link has ended, because its binding has.
     #[snafu(display("cannot send on the link"))]
-    AddressRemoved {
-        /// Why.
-        source: AddressRemovedError,
+    Ended {
+        /// Why the binding ended.
+        source: BindingEndedError,
     },
     /// The datagram is larger than the link's limit.
     #[snafu(display("a datagram of {size} bytes is over the limit of {limit}"))]
@@ -90,7 +92,7 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
     where
         Self: 'a;
     type Instant = C::Instant;
-    type RecvError = RecvError;
+    type RecvError = BindingEndedError;
     type Recv<'a>
         = SocketLinkRecv<'a, C>
     where
@@ -100,6 +102,7 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
     type SendError = SocketLinkSendError;
     type Send<'a> = Ready<Result<SendAcceptance<C::Instant>, SocketLinkSendError>>;
     type MaxDatagramSizeChanged = Pending<()>;
+    type ConnectBeside = Ready<Result<Self, Self::ConnectBesideError>>;
 
     fn id(&self) -> &LinkId<SocketAddr, SocketAddr> {
         &self.shared.id
@@ -127,8 +130,23 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
         }
     }
 
+    /// The link from this link's socket to `peer`, ready at once: the live
+    /// one when there is one, made when there is none, with the datagrams of
+    /// `peer` that came before taken first, as
+    /// [`connect`](sakuya_link::ConnectingLinkBinding::connect) of the
+    /// binding gives it. None once the binding has ended, and for a peer of
+    /// another IP version than the socket's realm, which this link cannot
+    /// reach: getting it never fails otherwise.
+    fn connect_beside(&self, peer: SocketAddr) -> Option<Self::ConnectBeside> {
+        let link = self.binding.connect(peer).ok()?;
+        Some(core::future::ready(Ok(link)))
+    }
+
     fn send<'a>(&self, batch: &'a [OutgoingDatagram<'a>]) -> Self::Send<'a> {
         let peer = self.shared.id.peer;
+        if let Some(source) = self.binding.end_reason(None) {
+            return core::future::ready(Err(SocketLinkSendError::Ended { source }));
+        }
         let mut count = 0_usize;
         for datagram in batch {
             let size = datagram.payload.len();
@@ -142,9 +160,9 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
                     .socket
                     .send_to(datagram.payload, peer)
                     .map_err(|error| match error {
-                        SendError::AddressRemoved { source } => {
-                            SocketLinkSendError::AddressRemoved { source }
-                        }
+                        SendError::AddressRemoved { .. } => SocketLinkSendError::Ended {
+                            source: self.binding.address_removed(),
+                        },
                         // the peer of a link is of its socket's IP version
                         SendError::DestinationVersionMismatch { .. } => {
                             unreachable!("a link's peer is of its socket's IP version")
@@ -192,7 +210,7 @@ pub struct SocketLinkRecv<'a, C: MonotonicClock + 'static> {
 }
 
 impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
-    type Output = Result<ReceivedDatagram<BytesMut, SocketLink<C>>, RecvError>;
+    type Output = Result<ReceivedDatagram<BytesMut, SocketLink<C>>, BindingEndedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -221,23 +239,6 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
             {
                 return Poll::Pending;
             }
-        }
-    }
-}
-
-/// The future of [`SocketLink::ended`](Link::ended): ready when the host's
-/// address of the socket was removed.
-pub struct SocketLinkEnded<C: MonotonicClock + 'static> {
-    binding: Arc<BindingShared<C>>,
-}
-
-impl<C: MonotonicClock + 'static> Future for SocketLinkEnded<C> {
-    type Output = RecvError;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RecvError> {
-        match self.binding.socket.poll_listening(cx.waker()) {
-            Ok(()) => Poll::Pending,
-            Err(error) => Poll::Ready(error),
         }
     }
 }

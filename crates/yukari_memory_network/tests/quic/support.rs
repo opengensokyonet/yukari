@@ -708,9 +708,9 @@ impl Endpoints {
             client_handle,
             drivers: vec![
                 tokio::task::spawn_local(server_reflow),
-                tokio::task::spawn_local(server_driver),
+                spawn_binding_driver(server_driver),
                 tokio::task::spawn_local(client_reflow),
-                tokio::task::spawn_local(client_driver),
+                spawn_binding_driver(client_driver),
             ],
         }
     }
@@ -788,4 +788,15 @@ impl Endpoints {
             within("an endpoint driver ends", driver).await.unwrap();
         }
     }
+}
+
+/// Runs a binding's driver on the local set until it stops; why it stopped is
+/// not what the tests that use this look at.
+pub fn spawn_binding_driver<D>(driver: D) -> tokio::task::JoinHandle<()>
+where
+    D: Future + 'static,
+{
+    tokio::task::spawn_local(async move {
+        let _ = driver.await;
+    })
 }

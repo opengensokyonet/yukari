@@ -56,7 +56,7 @@ use sakuya_link::{
     LinkId, OutgoingDatagram, ReceivedDatagram,
 };
 use sakuya_test_support::network::{
-    Impairments, MemoryBinding, MemoryLink, MemoryNetwork, UnreachablePeerError,
+    ConnectError, Impairments, MemoryBinding, MemoryLink, MemoryNetwork,
 };
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
@@ -72,8 +72,8 @@ use super::{
     fixtures::{
         AppClose, ClientChoices, ClientStarts, ClientTokens, CountingConnectionIds, Host, InMemory,
         InMemorySynchronization, Parts, ServerStarts, addr, aead_tokens, endpoint_config,
-        multipath_args, run, standard_client_yukari, standard_entity_yukari, target, thresholds,
-        wait_until, within,
+        multipath_args, run, spawn_binding_driver, standard_client_yukari, standard_entity_yukari,
+        target, thresholds, wait_until, within,
     },
     support::pair_addrs,
 };
@@ -105,10 +105,21 @@ impl PeerRecvGate {
     }
 }
 
+/// The peer that a link of the binding never gets a link beside it to: the
+/// future of getting it stays pending, and tells when it was polled and when
+/// it was dropped.
+#[derive(Clone, Debug)]
+struct BlockedConnectBeside {
+    peer: SocketAddr,
+    polled: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Debug)]
 struct GatedLink {
     inner: MemoryLink<TokioClock>,
     gate: Arc<PeerRecvGate>,
+    blocked: BlockedConnectBeside,
 }
 
 struct GatedRecv<'a> {
@@ -162,9 +173,25 @@ impl Link for GatedLink {
     where
         Self: 'a;
     type MaxDatagramSizeChanged = <MemoryLink<TokioClock> as Link>::MaxDatagramSizeChanged;
+    type ConnectBesideError = <MemoryLink<TokioClock> as Link>::ConnectBesideError;
+    type ConnectBeside = PendOrReady;
 
     fn id(&self) -> &LinkId<Self::Local, Self::Peer> {
         self.inner.id()
+    }
+
+    fn connect_beside(&self, peer: SocketAddr) -> Option<Self::ConnectBeside> {
+        if peer == self.blocked.peer {
+            return Some(PendOrReady::Pending {
+                polled: Arc::clone(&self.blocked.polled),
+                dropped: Arc::clone(&self.blocked.dropped),
+            });
+        }
+        Some(PendOrReady::Ready {
+            fut: self.inner.connect_beside(peer)?,
+            gate: Arc::clone(&self.gate),
+            blocked: self.blocked.clone(),
+        })
     }
 
     fn may_mark_ecn(&self) -> bool {
@@ -209,15 +236,14 @@ impl Link for GatedLink {
 
 struct PendOnPeerBinding {
     inner: MemoryBinding<TokioClock>,
-    blocked_peer: SocketAddr,
-    polled: Arc<AtomicBool>,
-    dropped: Arc<AtomicBool>,
+    blocked: BlockedConnectBeside,
     gate: Arc<PeerRecvGate>,
 }
 
 struct GatedAccept<'a> {
     inner: <MemoryBinding<TokioClock> as AcceptingLinkBinding>::Accept<'a>,
     gate: Arc<PeerRecvGate>,
+    blocked: BlockedConnectBeside,
 }
 
 impl Future for GatedAccept<'_> {
@@ -231,24 +257,25 @@ impl Future for GatedAccept<'_> {
             .map_ok(|inner| GatedLink {
                 inner,
                 gate: Arc::clone(&this.gate),
+                blocked: this.blocked.clone(),
             })
     }
 }
 
-enum PendOrReady<'a> {
+enum PendOrReady {
     Pending {
         polled: Arc<AtomicBool>,
         dropped: Arc<AtomicBool>,
     },
     Ready {
-        fut: Ready<Result<MemoryLink<TokioClock>, UnreachablePeerError>>,
+        fut: <MemoryLink<TokioClock> as Link>::ConnectBeside,
         gate: Arc<PeerRecvGate>,
+        blocked: BlockedConnectBeside,
     },
-    _Lifetime(&'a ()),
 }
 
-impl Future for PendOrReady<'_> {
-    type Output = Result<GatedLink, UnreachablePeerError>;
+impl Future for PendOrReady {
+    type Output = Result<GatedLink, <MemoryLink<TokioClock> as Link>::ConnectBesideError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.get_mut() {
@@ -257,16 +284,18 @@ impl Future for PendOrReady<'_> {
                 let _ = cx.waker();
                 Poll::Pending
             }
-            Self::Ready { fut, gate } => Pin::new(fut).poll(cx).map_ok(|inner| GatedLink {
-                inner,
-                gate: Arc::clone(gate),
-            }),
-            Self::_Lifetime(_) => unreachable!(),
+            Self::Ready { fut, gate, blocked } => {
+                Pin::new(fut).poll(cx).map_ok(|inner| GatedLink {
+                    inner,
+                    gate: Arc::clone(gate),
+                    blocked: blocked.clone(),
+                })
+            }
         }
     }
 }
 
-impl Drop for PendOrReady<'_> {
+impl Drop for PendOrReady {
     fn drop(&mut self) {
         if let Self::Pending { dropped, .. } = self {
             dropped.store(true, Ordering::Release);
@@ -276,13 +305,19 @@ impl Drop for PendOrReady<'_> {
 
 impl LinkBinding for PendOnPeerBinding {
     type Link = GatedLink;
+    type EndReason = <MemoryBinding<TokioClock> as LinkBinding>::EndReason;
+    type Ended = <MemoryBinding<TokioClock> as LinkBinding>::Ended;
 
     fn id(&self) -> &BindingId {
         self.inner.id()
     }
 
-    fn local(&self) -> &SocketAddr {
-        self.inner.local()
+    fn ended(&self) -> Self::Ended {
+        self.inner.ended()
+    }
+
+    fn end(&self) {
+        self.inner.end();
     }
 }
 
@@ -297,30 +332,46 @@ impl AcceptingLinkBinding for PendOnPeerBinding {
         GatedAccept {
             inner: self.inner.accept(),
             gate: Arc::clone(&self.gate),
+            blocked: self.blocked.clone(),
         }
     }
 }
 
 impl ConnectingLinkBinding for PendOnPeerBinding {
     type Remote = SocketAddr;
-    type ConnectError = UnreachablePeerError;
+    type ConnectError = ConnectError;
     type Connect<'a>
-        = PendOrReady<'a>
+        = GatedConnect
     where
         Self: 'a;
 
     fn connect(&self, remote: SocketAddr) -> Self::Connect<'_> {
-        if remote == self.blocked_peer {
-            PendOrReady::Pending {
-                polled: Arc::clone(&self.polled),
-                dropped: Arc::clone(&self.dropped),
-            }
-        } else {
-            PendOrReady::Ready {
-                fut: self.inner.connect(remote),
-                gate: Arc::clone(&self.gate),
-            }
+        GatedConnect {
+            inner: self.inner.connect(remote),
+            gate: Arc::clone(&self.gate),
+            blocked: self.blocked.clone(),
         }
+    }
+}
+
+struct GatedConnect {
+    inner: Ready<Result<MemoryLink<TokioClock>, ConnectError>>,
+    gate: Arc<PeerRecvGate>,
+    blocked: BlockedConnectBeside,
+}
+
+impl Future for GatedConnect {
+    type Output = Result<GatedLink, ConnectError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner)
+            .poll(cx)
+            .map_ok(|inner| GatedLink {
+                inner,
+                gate: Arc::clone(&this.gate),
+                blocked: this.blocked.clone(),
+            })
     }
 }
 
@@ -379,9 +430,11 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
 
         let server_binding = PendOnPeerBinding {
             inner: net.bind(server_addr),
-            blocked_peer: client_addr_2,
-            polled: Arc::clone(&blocked_polled),
-            dropped: Arc::clone(&blocked_dropped),
+            blocked: BlockedConnectBeside {
+                peer: client_addr_2,
+                polled: Arc::clone(&blocked_polled),
+                dropped: Arc::clone(&blocked_dropped),
+            },
             gate: Arc::clone(&gate),
         };
 
@@ -462,9 +515,9 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver),
+            spawn_binding_driver(server_binding_driver),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
@@ -549,7 +602,7 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
         let (handle_2, driver_2) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
-        tasks.push(tokio::task::spawn_local(driver_2));
+        tasks.push(spawn_binding_driver(driver_2));
         let link_2 = within("link 2", handle_2.connect(server_addr, target()))
             .await
             .unwrap()
@@ -559,7 +612,7 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
         let (handle_3, driver_3) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr_3), BindingDeclarations::default())
             .unwrap();
-        tasks.push(tokio::task::spawn_local(driver_3));
+        tasks.push(spawn_binding_driver(driver_3));
         let link_3 = within("link 3", handle_3.connect(server_addr, target()))
             .await
             .unwrap()

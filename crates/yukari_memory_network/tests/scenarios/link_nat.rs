@@ -16,7 +16,7 @@ async fn a_client_behind_a_nat_and_a_server_talk_over_links() {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
     let to_server = client
-        .connect(*server.local())
+        .connect(server.local)
         .await
         .expect("a link to the server");
     send_on(&to_server, b"hello").await;
@@ -41,7 +41,7 @@ async fn a_nat_that_filters_keeps_out_a_peer_the_client_did_not_send_to() {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let stranger = lab.socket(lab.internet, "198.51.100.2:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
-    let to_server = client.connect(*server.local()).await.expect("a link");
+    let to_server = client.connect(server.local).await.expect("a link");
     send_on(&to_server, b"out").await;
     stranger
         .send_to(b"in", addr("203.0.113.7:40000"))
@@ -66,7 +66,7 @@ async fn a_nat_that_does_not_filter_lets_a_new_peer_in_as_a_new_link() {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let stranger = lab.socket(lab.internet, "198.51.100.2:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
-    let to_server = client.connect(*server.local()).await.expect("a link");
+    let to_server = client.connect(server.local).await.expect("a link");
     send_on(&to_server, b"out").await;
     stranger
         .send_to(b"in", addr("203.0.113.7:40000"))
@@ -84,7 +84,7 @@ async fn the_link_of_a_peer_follows_its_address_across_an_expired_mapping() {
     let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
-    let to_server = client.connect(*server.local()).await.expect("a link");
+    let to_server = client.connect(server.local).await.expect("a link");
     send_on(&to_server, b"one").await;
     let at_server = accepted(&server);
     assert_eq!(received_on(&at_server).await, b"one");
@@ -111,7 +111,7 @@ async fn a_new_external_port_is_a_new_peer_and_so_a_new_link() {
     let (gateway, home) = lab.nat_behind(lab.internet, "203.0.113.7", renumbering);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
-    let to_server = client.connect(*server.local()).await.expect("a link");
+    let to_server = client.connect(server.local).await.expect("a link");
     send_on(&to_server, b"one").await;
     let first = accepted(&server);
     assert_eq!(first.id().peer, addr("203.0.113.7:1024"));
@@ -131,11 +131,11 @@ async fn a_datagram_is_received_once_the_delay_of_the_connections_has_passed() {
     let server_host = lab.host(lab.internet, "198.51.100.1");
     let server = lab
         .bind(server_host, lab.internet, "198.51.100.1:1000")
-        .into_link_binding();
+        .into_bound();
     let client_host = lab.host(home, "192.168.1.10");
     let client = lab
         .bind(client_host, home, "192.168.1.10:40000")
-        .into_link_binding();
+        .into_bound();
     lab.net
         .set_impairment(
             Attachment::Host {
@@ -149,7 +149,7 @@ async fn a_datagram_is_received_once_the_delay_of_the_connections_has_passed() {
             },
         )
         .expect("a connection");
-    let to_server = client.connect(*server.local()).await.expect("a link");
+    let to_server = client.connect(server.local).await.expect("a link");
     let sent_at = tokio::time::Instant::now();
     send_on(&to_server, b"slow").await;
     let at_server = tokio::time::timeout(QUIET, server.accept())

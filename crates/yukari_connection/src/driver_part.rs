@@ -9,6 +9,7 @@ use nitori_driver::{
     nitori_hetero::List,
     react::{NodeEnding, NodeStarted},
 };
+use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     connection_driver::FindPartRetained,
     dispatch::FrameReceivers,
@@ -34,7 +35,6 @@ use sakuya_connection::{
         },
         path_validation::{AdditionalPathValidationFailed, ValidationOutcomeReached},
         send::pending_driver::DriverContents,
-        socket_link_connector::SocketLinkConnector,
     },
 };
 use sakuya_connection_multipath::{MultipathChoices, paths::PathAdmissions};
@@ -79,8 +79,11 @@ impl<T, P> Numbered for YukariDriverPart<T, P> {
 nitori_driver::part! {
     pub impl<T, P, L> DriverPart<L> for YukariDriverPart<T, P>
     where
-        T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
-        T::SocketLinkConnector: SocketLinkConnector<T::Link>,
+        T: Choices<
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Local: LocalSocketAddr, Peer: Sum + 'static>,
+        >,
         P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
             + PartStarts<T, P>
             + ConnectionErrorsOf

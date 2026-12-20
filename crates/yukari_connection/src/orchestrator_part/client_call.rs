@@ -13,7 +13,7 @@ use nitori_driver::{
     request::NodeRequest,
     structure::KeyAddress,
 };
-use nitori_hetero::{List, list, list_pat};
+use nitori_hetero::{List, list, list_pat, sum::Sum};
 use sakuya_connection::{
     clock::{ConnectionChoices, LinkIdOf},
     error::ConnectionErrorsOf,
@@ -22,7 +22,7 @@ use sakuya_connection::{
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
     v1::{
-        Choices, CloseCauseOf, MakerChoices,
+        Choices, CloseCauseOf,
         amplification::AddressValidation,
         close::CloseReasonRecord,
         close_request::DatagramAcceptance,
@@ -31,7 +31,6 @@ use sakuya_connection::{
         driver_declarations::PacketNumbers,
         link::LinkClone,
         migration::rules::{ConnectionMigrationOf, LinkPathMigrationOf},
-        socket_link_connector::{ConnectionSocketLinkConnector, SocketLinkConnector},
     },
 };
 use sakuya_connection_multipath::{
@@ -128,9 +127,8 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
         >,
-    T::SocketLinkConnector: SocketLinkConnector<T::Link>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -145,16 +143,13 @@ where
                 Clock<<T as ConnectionChoices>::Clock>,
                 Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
             ],
-            List![
-                Mut<ConnectionSocketLinkConnector<<T as MakerChoices>::SocketLinkConnector>>,
-                Under<
-                    DatagramAcceptance,
-                    List![
-                        OwnKey<LinkIdOf<T>>,
-                        Ref<LinkClone<<T as ConnectionChoices>::Link>>,
-                    ],
-                >,
-            ],
+            Under<
+                DatagramAcceptance,
+                List![
+                    OwnKey<LinkIdOf<T>>,
+                    Ref<LinkClone<<T as ConnectionChoices>::Link>>,
+                ],
+            >,
             Cap<HandshakeConfirmation>,
             Under<DatagramAcceptance, Ref<PacketNumbers>>,
             Under<
@@ -198,9 +193,8 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
         >,
-    T::SocketLinkConnector: SocketLinkConnector<T::Link>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -222,16 +216,13 @@ where
                         Clock<<T as ConnectionChoices>::Clock>,
                         Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
                     ],
-                    List![
-                        Mut<ConnectionSocketLinkConnector<<T as MakerChoices>::SocketLinkConnector>>,
-                        Under<
-                            DatagramAcceptance,
-                            List![
-                                OwnKey<LinkIdOf<T>>,
-                                Ref<LinkClone<<T as ConnectionChoices>::Link>>,
-                            ],
-                        >,
-                    ],
+                    Under<
+                        DatagramAcceptance,
+                        List![
+                            OwnKey<LinkIdOf<T>>,
+                            Ref<LinkClone<<T as ConnectionChoices>::Link>>,
+                        ],
+                    >,
                     Cap<HandshakeConfirmation>,
                     Under<DatagramAcceptance, Ref<PacketNumbers>>,
                     Under<
@@ -293,19 +284,23 @@ where
         return;
     }
 
-    let (config, network_changes, external_lookup) = host.with(|mut view| {
+    let Some((config, network_changes, external_lookup)) = host.with(|mut view| {
         view.needs()
             .reborrow()
             .next(|list_pat![_closing, _state, sources, _clock, _requests]| {
                 let args = sources.args();
-                (
-                    *args.config(),
+                // arguments of an entity have no configuration: nothing to
+                // orchestrate
+                Some((
+                    *args.config()?,
                     args.network_changes().clone(),
                     args.external_lookup().clone(),
-                )
+                ))
             })
             .0
-    });
+    }) else {
+        return;
+    };
 
     let mut orchestrator = ClientOrchestrator::new(config);
     let mut last_network_epoch = network_changes.network_epoch();
@@ -329,7 +324,7 @@ where
                 return None;
             }
             let local_addrs = next
-                .next(|list_pat![_connector, entries]| {
+                .next(|entries| {
                     deduplicate_socket_addrs(
                         entries
                             .iter()
@@ -433,7 +428,7 @@ where
 
             enum ConnectInit<F> {
                 Closed,
-                NoEntry,
+                Unavailable,
                 Ready(F),
             }
 
@@ -447,20 +442,33 @@ where
                 if closed {
                     return ConnectInit::Closed;
                 }
-                next.next(|list_pat![connector, entries]| {
+                next.next(|entries| {
                     let Some(entry) = entries.iter().find_map(|(_, list_pat![id, entry])| {
-                        (id.local.as_socket_addr() == Some(local)).then_some(*entry)
+                        (id.local.as_socket_addr() == Some(local)).then_some(entry)
                     }) else {
-                        return ConnectInit::NoEntry;
+                        return ConnectInit::Unavailable;
                     };
-                    ConnectInit::Ready(connector.connect_beside(entry, addresses.entity()))
+                    // The entity's address becomes a peer of the link's kind,
+                    // in the member of the sum that the link's peer is in; a
+                    // link that has no way to get a link beside it, or that
+                    // cannot take the address, gives none.
+                    let connect = <<T::Link as Link>::Peer as Sum>::try_inject_same_alternative(
+                        &entry.id().peer,
+                        addresses.entity(),
+                    )
+                    .ok()
+                    .and_then(|peer| entry.connect_beside(peer));
+                    match connect {
+                        Some(connect) => ConnectInit::Ready(connect),
+                        None => ConnectInit::Unavailable,
+                    }
                 })
                 .0
             });
 
             let link = match connect_init {
                 ConnectInit::Closed => return,
-                ConnectInit::NoEntry => None,
+                ConnectInit::Unavailable => None,
                 ConnectInit::Ready(connect_fut) => {
                     let Some(link_result) = await_with_close_watch(connect_fut, |waker| {
                         host.with(|mut view| {

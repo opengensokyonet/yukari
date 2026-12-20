@@ -57,7 +57,7 @@
 mod client;
 mod entity;
 
-pub use crate::local_addr::{FromSocketAddr, LocalSocketAddr};
+pub use crate::local_addr::LocalSocketAddr;
 pub(crate) use client::begin_pair_and_probe_error;
 pub use client::{
     BeginPairAndProbeError, YukariClientCap, YukariClientCapNeeds, YukariClientGuard,

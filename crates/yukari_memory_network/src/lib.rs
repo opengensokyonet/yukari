@@ -76,7 +76,8 @@ pub use self::{
         Socket,
     },
     socket_link::{
-        SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLink, SocketLinkAccept,
-        SocketLinkBinding, SocketLinkEnded, SocketLinkRecv, SocketLinkSendError,
+        BindingEndedError, SOCKET_LINK_ACCEPT_BACKLOG, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLink,
+        SocketLinkAccept, SocketLinkBinding, SocketLinkConnectError, SocketLinkEnded,
+        SocketLinkRecv, SocketLinkSendError,
     },
 };

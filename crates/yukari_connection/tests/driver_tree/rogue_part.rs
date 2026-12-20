@@ -79,7 +79,7 @@ use yukari_wire::{
 use super::fixtures::{
     Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Handle, InMemory, Parts,
     ServerChoices, ServerStarts, addr, aead_tokens, endpoint_config, max_candidates,
-    multipath_args, standard_client_yukari, target, thresholds, within,
+    multipath_args, spawn_binding_driver, standard_client_yukari, target, thresholds, within,
 };
 
 type MaxCandErr = <MaxCandidateAddresses as KeyedParameter>::ValueError;
@@ -408,9 +408,9 @@ pub async fn connect_rogue_server_with_param(
 
     let mut tasks = vec![
         tokio::task::spawn_local(server_reflow),
-        tokio::task::spawn_local(server_binding_driver),
+        spawn_binding_driver(server_binding_driver),
         tokio::task::spawn_local(client_reflow),
-        tokio::task::spawn_local(client_binding_driver),
+        spawn_binding_driver(client_binding_driver),
     ];
 
     let outgoing = within(

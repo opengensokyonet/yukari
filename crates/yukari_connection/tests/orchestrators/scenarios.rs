@@ -36,8 +36,8 @@ use super::fixtures::{
     BuiltinClient, BuiltinClientChoices, BuiltinParts, BuiltinServer, BuiltinServerChoices,
     ClientStarts, ClientTokens, CountingAddressStub, InMemory, ServerStarts, StubClient,
     StubClientChoices, StubServer, StubServerChoices, addr, aead_tokens, endpoint_config,
-    multipath_args, path_state, run, standard_client_yukari, standard_entity_yukari, target,
-    thresholds, wait_until, within,
+    multipath_args, path_state, run, spawn_binding_driver, standard_client_yukari,
+    standard_entity_yukari, target, thresholds, wait_until, within,
 };
 
 fn client_crypto_capacities() -> ClientCryptoReceiveCapacities {
@@ -214,10 +214,10 @@ fn builtin_orchestrator_part_auto_pairs_keepalives_and_abandons_after_consent_ti
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver_1),
-            tokio::task::spawn_local(server_binding_driver_2),
+            spawn_binding_driver(server_binding_driver_1),
+            spawn_binding_driver(server_binding_driver_2),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
@@ -346,10 +346,10 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver_1),
-            tokio::task::spawn_local(server_binding_driver_2),
+            spawn_binding_driver(server_binding_driver_1),
+            spawn_binding_driver(server_binding_driver_2),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
@@ -503,9 +503,9 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
 
             let mut tasks = vec![
                 tokio::task::spawn_local(server_reflow),
-                tokio::task::spawn_local(server_binding_driver),
+                spawn_binding_driver(server_binding_driver),
                 tokio::task::spawn_local(client_reflow),
-                tokio::task::spawn_local(client_binding_driver),
+                spawn_binding_driver(client_binding_driver),
             ];
 
             let outgoing = within(
@@ -641,9 +641,9 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
 
             let mut tasks = vec![
                 tokio::task::spawn_local(server_reflow),
-                tokio::task::spawn_local(server_binding_driver),
+                spawn_binding_driver(server_binding_driver),
                 tokio::task::spawn_local(client_reflow),
-                tokio::task::spawn_local(client_binding_driver),
+                spawn_binding_driver(client_binding_driver),
             ];
 
             let outgoing = within(

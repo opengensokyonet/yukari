@@ -3,6 +3,8 @@
 
 use std::{
     future::Future,
+    net::SocketAddr,
+    ops::Deref,
     pin::pin,
     task::{Context, Poll, Waker},
     time::Duration,
@@ -71,10 +73,40 @@ pub async fn stays_pending<F: Future>(future: F) -> bool {
     tokio::time::timeout(QUIET, future).await.is_err()
 }
 
+/// A link binding with the address its socket was bound at, which the
+/// binding does not tell: its links have it as their local end.
+pub struct BoundLinkBinding {
+    pub binding: TestLinkBinding,
+    pub local: SocketAddr,
+}
+
+impl Deref for BoundLinkBinding {
+    type Target = TestLinkBinding;
+
+    fn deref(&self) -> &TestLinkBinding {
+        &self.binding
+    }
+}
+
+/// A socket as a link binding, with the socket's address.
+pub trait IntoBoundLinkBinding {
+    fn into_bound(self) -> BoundLinkBinding;
+}
+
+impl IntoBoundLinkBinding for TestSocket {
+    fn into_bound(self) -> BoundLinkBinding {
+        let local = self.local_addr();
+        BoundLinkBinding {
+            binding: self.into_link_binding(),
+            local,
+        }
+    }
+}
+
 /// A link binding of a socket at `local` on a new host that has its IP
 /// address in `realm`.
-pub fn link_binding(lab: &Lab, realm: RealmId, local: &str) -> TestLinkBinding {
-    lab.socket(realm, local).into_link_binding()
+pub fn link_binding(lab: &Lab, realm: RealmId, local: &str) -> BoundLinkBinding {
+    lab.socket(realm, local).into_bound()
 }
 
 /// The link taken next, which the binding must give at once.

@@ -3,8 +3,8 @@ use core::net::SocketAddr;
 use super::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo};
 use crate::candidate_table::CandidateTable;
 use crate::pairing::ClientPairingCore;
-use crate::policy::OrchestratorConfig;
-use crate::quota::ProbeTokenBucket;
+use crate::policy::{AddressFilterPolicy, OrchestratorConfig};
+use crate::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 use crate::test_support::{TestClock, TestInstant};
 use sakuya_var_int::{VarInt, VarIntField};
 use sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR;
@@ -13,6 +13,13 @@ use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
 use yukari_wire::frame::candidate_address::CandidateAddressFrame;
 use yukari_wire::frame::withdraw_candidate_address::WithdrawCandidateAddressFrame;
 use yukari_wire::reachability::Reachability;
+use yukari_wire::transport_parameter::MaxCandidateAddresses;
+
+/// The candidate address limit that the client mechanism advertises in these
+/// tests.
+fn max_candidates() -> MaxCandidateAddresses {
+    MaxCandidateAddresses::new(VarInt::from(16u8)).unwrap()
+}
 
 fn cand_frame(
     reachability: Reachability,
@@ -46,7 +53,7 @@ fn locals() -> Vec<LocalSocketInfo> {
 fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     candidates
         .apply_candidate(&cand_frame(Reachability::Relay, 0, 1, "1.1.1.1:443"))
         .unwrap();
@@ -58,7 +65,7 @@ fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
 
     let actions = orch.poll_actions(
@@ -67,6 +74,7 @@ fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &locals(),
     );
     assert_eq!(actions.len(), 3);
@@ -97,13 +105,13 @@ fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
 fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let mut pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -139,6 +147,7 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -155,6 +164,7 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &loc,
     );
     assert_eq!(
@@ -198,14 +208,14 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
 fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
     candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let mut pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -214,7 +224,15 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
     for (idx, &delay) in expected_delays_secs.iter().enumerate() {
         let pid = PathId::new(u32::try_from(idx + 1).unwrap());
         let now = TestInstant::from_secs(now_secs);
-        let actions = orch.poll_actions(&clock, now, &candidates, &pairing, &mut quota, &loc);
+        let actions = orch.poll_actions(
+            &clock,
+            now,
+            &candidates,
+            &pairing,
+            &mut quota,
+            &AddressFilterPolicy::default(),
+            &loc,
+        );
         assert_eq!(actions.len(), 1);
         orch.on_pair_started(pid, entity, now);
         orch.on_path_failed_or_abandoned(&clock, pid, None, now);
@@ -232,6 +250,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
                 &candidates,
                 &pairing,
                 &mut quota,
+                &AddressFilterPolicy::default(),
                 &loc
             )
             .is_empty()
@@ -243,7 +262,15 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
     // unblocks at gen 2.
     let pid = PathId::new(10);
     let now = TestInstant::from_secs(now_secs);
-    let actions = orch.poll_actions(&clock, now, &candidates, &pairing, &mut quota, &loc);
+    let actions = orch.poll_actions(
+        &clock,
+        now,
+        &candidates,
+        &pairing,
+        &mut quota,
+        &AddressFilterPolicy::default(),
+        &loc,
+    );
     assert_eq!(actions.len(), 1);
     let ClientOrchestratorAction::StartPair {
         addresses,
@@ -278,6 +305,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -294,6 +322,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .len(),
@@ -305,9 +334,9 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
 fn keepalive_10s_consent_30s_and_new_ack_reset() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let candidates = CandidateTable::new(max_candidates());
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
     let pid = PathId::new(1);
@@ -324,6 +353,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -337,6 +367,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         ),
         vec![ClientOrchestratorAction::PingPath { path_id: pid }]
@@ -351,6 +382,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -368,6 +400,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         ),
         vec![ClientOrchestratorAction::PingPath { path_id: pid }]
@@ -381,6 +414,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -394,6 +428,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         ),
         vec![ClientOrchestratorAction::PingPath { path_id: pid }]
@@ -406,6 +441,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -417,6 +453,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         ),
         vec![ClientOrchestratorAction::AbandonPath {
@@ -434,6 +471,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
             &candidates,
             &pairing,
             &mut quota,
+            &AddressFilterPolicy::default(),
             &loc
         )
         .is_empty()
@@ -444,13 +482,13 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
 fn quota_refill_deadline_arms_when_candidate_is_deferred_by_quota() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     candidates
         .apply_candidate(&cand_frame(Reachability::Punch, 0, 1, "203.0.113.10:5000"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -469,6 +507,7 @@ fn quota_refill_deadline_arms_when_candidate_is_deferred_by_quota() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &loc,
     );
     assert!(actions.is_empty());
@@ -481,6 +520,7 @@ fn quota_refill_deadline_arms_when_candidate_is_deferred_by_quota() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &loc,
     );
     assert_eq!(actions.len(), 1);
@@ -497,7 +537,7 @@ fn quota_refill_deadline_arms_when_candidate_is_deferred_by_quota() {
 fn full_bucket_emitting_batch_arms_refill_timer_when_13th_punch_is_deferred() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     for idx in 0..13u64 {
         let addr = format!("203.0.113.{}:5000", idx + 1);
         candidates
@@ -506,12 +546,20 @@ fn full_bucket_emitting_batch_arms_refill_timer_when_13th_punch_is_deferred() {
     }
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
 
     let now = TestInstant::from_secs(10);
-    let actions = orch.poll_actions(&clock, now, &candidates, &pairing, &mut quota, &loc);
+    let actions = orch.poll_actions(
+        &clock,
+        now,
+        &candidates,
+        &pairing,
+        &mut quota,
+        &AddressFilterPolicy::default(),
+        &loc,
+    );
     assert_eq!(actions.len(), 12);
     assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(15)));
 }
@@ -520,13 +568,13 @@ fn full_bucket_emitting_batch_arms_refill_timer_when_13th_punch_is_deferred() {
 fn expired_backoffs_for_withdrawn_candidates_are_pruned_in_poll_actions() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -546,6 +594,7 @@ fn expired_backoffs_for_withdrawn_candidates_are_pruned_in_poll_actions() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &loc,
     );
     assert_eq!(orch.backoffs.len(), 1);
@@ -557,6 +606,7 @@ fn expired_backoffs_for_withdrawn_candidates_are_pruned_in_poll_actions() {
         &candidates,
         &pairing,
         &mut quota,
+        &AddressFilterPolicy::default(),
         &loc,
     );
     assert!(orch.backoffs.is_empty());
@@ -569,13 +619,13 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
     // Max instant below any debounce (+200ms), backoff (+2s), refill (+5s),
     // keepalive (+10s), or consent (+30s) addition from `now`.
     let clock = TestClock::with_max_instant(now, TestInstant::from_secs(100));
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     candidates
         .apply_candidate(&cand_frame(Reachability::Punch, 0, 1, "203.0.113.10:5000"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), now);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), now);
     let pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -598,7 +648,15 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
         .try_charge_client(&clock, now, Reachability::Punch)
         .is_ok()
     {}
-    let actions = orch.poll_actions(&clock, now, &candidates, &pairing, &mut quota, &loc);
+    let actions = orch.poll_actions(
+        &clock,
+        now,
+        &candidates,
+        &pairing,
+        &mut quota,
+        &AddressFilterPolicy::default(),
+        &loc,
+    );
     assert!(actions.is_empty());
     assert_eq!(orch.next_deadline(&clock), None);
 }
@@ -607,9 +665,9 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
 fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let candidates = CandidateTable::new(max_candidates());
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
     let pid = PathId::new(1);
@@ -624,7 +682,8 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         ),
         vec![ClientOrchestratorAction::PingPath { path_id: pid }]
     );
@@ -640,7 +699,8 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
                 &candidates,
                 &pairing,
                 &mut quota,
-                &loc,
+                &AddressFilterPolicy::default(),
+                &loc
             )
             .is_empty(),
             "unexpected ping flood at t={sec}s"
@@ -655,7 +715,8 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         ),
         vec![ClientOrchestratorAction::PingPath { path_id: pid }]
     );
@@ -667,7 +728,8 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         )
         .is_empty()
     );
@@ -678,7 +740,8 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         ),
         vec![ClientOrchestratorAction::AbandonPath {
             path_id: pid,
@@ -691,14 +754,14 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
 fn duplicate_on_path_validated_preserves_entity_addr() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
     candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
     let pid = PathId::new(1);
@@ -719,7 +782,8 @@ fn duplicate_on_path_validated_preserves_entity_addr() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         )
         .is_empty()
     );
@@ -732,7 +796,8 @@ fn duplicate_on_path_validated_preserves_entity_addr() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         ),
         vec![ClientOrchestratorAction::AbandonPath {
             path_id: pid,
@@ -841,14 +906,14 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
 
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
-    let mut candidates = CandidateTable::new(cfg.max_candidate_addresses());
+    let mut candidates = CandidateTable::new(max_candidates());
     let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
     candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(cfg);
-    let mut quota = ProbeTokenBucket::new(cfg.quota(), TestInstant::ZERO);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let pairing = ClientPairingCore::new();
     let loc = locals();
 
@@ -862,7 +927,8 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         )
         .is_empty()
     );
@@ -873,7 +939,8 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
             &candidates,
             &pairing,
             &mut quota,
-            &loc,
+            &AddressFilterPolicy::default(),
+            &loc
         )
         .len(),
         1

@@ -4,12 +4,8 @@
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
-use sakuya_var_int::VarInt;
 use snafu::Snafu;
 use yukari_wire::frame::pair_path::PairAddresses;
-use yukari_wire::transport_parameter::MaxCandidateAddresses;
-
-use crate::quota::ProbeQuotaConfig;
 
 /// Policy controlling which socket addresses are eligible for Yukari pairing
 /// and probing.
@@ -218,17 +214,19 @@ pub enum OrchestratorConfigError {
     },
 }
 
-/// Validated configuration for [`ClientOrchestrator`](crate::orchestrator::ClientOrchestrator).
+/// Validated timing configuration for
+/// [`ClientOrchestrator`](crate::orchestrator::ClientOrchestrator).
+///
+/// It holds only what the orchestrator itself times. The candidate address
+/// limit, the probe quota and the address filter belong to the mechanism
+/// ([`YukariArgs`](crate::YukariArgs)), which the orchestrator reads them from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrchestratorConfig {
-    max_candidate_addresses: MaxCandidateAddresses,
-    quota: ProbeQuotaConfig,
     consent_timeout: Duration,
     keepalive_interval: Duration,
     network_change_debounce: Duration,
     retry_backoff_initial: Duration,
     retry_backoff_max: Duration,
-    address_filter: AddressFilterPolicy,
 }
 
 impl OrchestratorConfig {
@@ -239,16 +237,12 @@ impl OrchestratorConfig {
     /// Returns [`OrchestratorConfigError`] if any duration is zero,
     /// `keepalive_interval >= consent_timeout`, or
     /// `retry_backoff_initial > retry_backoff_max`.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        max_candidate_addresses: MaxCandidateAddresses,
-        quota: ProbeQuotaConfig,
         consent_timeout: Duration,
         keepalive_interval: Duration,
         network_change_debounce: Duration,
         retry_backoff_initial: Duration,
         retry_backoff_max: Duration,
-        address_filter: AddressFilterPolicy,
     ) -> Result<Self, OrchestratorConfigError> {
         if consent_timeout.is_zero() {
             return Err(OrchestratorConfigError::ZeroConsentTimeout);
@@ -278,51 +272,28 @@ impl OrchestratorConfig {
             });
         }
         Ok(Self {
-            max_candidate_addresses,
-            quota,
             consent_timeout,
             keepalive_interval,
             network_change_debounce,
             retry_backoff_initial,
             retry_backoff_max,
-            address_filter,
         })
     }
 
     /// Standard Yukari orchestrator configuration:
-    /// - `max_candidate_addresses = 16`
-    /// - `quota = ProbeQuotaConfig::standard()`
     /// - `consent_timeout = 30s`
     /// - `keepalive_interval = 10s`
     /// - `network_change_debounce = 200ms`
     /// - `retry_backoff_initial = 2s`
     /// - `retry_backoff_max = 60s`
-    /// - `address_filter = AddressFilterPolicy::default()`
     pub const fn standard() -> Self {
-        let max_candidate_addresses = match MaxCandidateAddresses::new(VarInt::from_u32(16)) {
-            Ok(limit) => limit,
-            Err(_) => unreachable!(),
-        };
         Self {
-            max_candidate_addresses,
-            quota: ProbeQuotaConfig::standard(),
             consent_timeout: Duration::from_secs(30),
             keepalive_interval: Duration::from_secs(10),
             network_change_debounce: Duration::from_millis(200),
             retry_backoff_initial: Duration::from_secs(2),
             retry_backoff_max: Duration::from_secs(60),
-            address_filter: AddressFilterPolicy::new(true),
         }
-    }
-
-    /// Maximum candidate address slots advertised by the client.
-    pub const fn max_candidate_addresses(&self) -> MaxCandidateAddresses {
-        self.max_candidate_addresses
-    }
-
-    /// Probe quota token bucket configuration.
-    pub const fn quota(&self) -> ProbeQuotaConfig {
-        self.quota
     }
 
     /// Consent timeout without a new ACK before abandoning a direct path.
@@ -349,11 +320,6 @@ impl OrchestratorConfig {
     pub const fn retry_backoff_max(&self) -> Duration {
         self.retry_backoff_max
     }
-
-    /// Address filter policy for candidate and client addresses.
-    pub const fn address_filter(&self) -> AddressFilterPolicy {
-        self.address_filter
-    }
 }
 
 impl Default for OrchestratorConfig {
@@ -370,10 +336,7 @@ mod tests {
     use super::{
         AddressFilterPolicy, OrchestratorConfig, OrchestratorConfigError, select_pair_addresses,
     };
-    use crate::quota::ProbeQuotaConfig;
-    use sakuya_var_int::VarInt;
     use yukari_wire::frame::pair_path::PairAddresses;
-    use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -549,7 +512,6 @@ mod tests {
     #[test]
     fn orchestrator_config_standard_and_validation() {
         let std_cfg = OrchestratorConfig::standard();
-        assert_eq!(std_cfg.max_candidate_addresses().get(), VarInt::from(16u8));
         assert_eq!(std_cfg.consent_timeout(), Duration::from_secs(30));
         assert_eq!(std_cfg.keepalive_interval(), Duration::from_secs(10));
         assert_eq!(
@@ -559,46 +521,33 @@ mod tests {
         assert_eq!(std_cfg.retry_backoff_initial(), Duration::from_secs(2));
         assert_eq!(std_cfg.retry_backoff_max(), Duration::from_secs(60));
 
-        let lim = MaxCandidateAddresses::new(VarInt::from(16u8)).unwrap();
-        let q = ProbeQuotaConfig::standard();
-        let f = AddressFilterPolicy::default();
-
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::ZERO,
                 Duration::from_secs(10),
                 Duration::from_millis(200),
                 Duration::from_secs(2),
                 Duration::from_secs(60),
-                f,
             ),
             Err(OrchestratorConfigError::ZeroConsentTimeout)
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(30),
                 Duration::ZERO,
                 Duration::from_millis(200),
                 Duration::from_secs(2),
                 Duration::from_secs(60),
-                f,
             ),
             Err(OrchestratorConfigError::ZeroKeepaliveInterval)
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
                 Duration::from_millis(200),
                 Duration::from_secs(2),
                 Duration::from_secs(60),
-                f,
             ),
             Err(OrchestratorConfigError::KeepaliveNotLessThanConsent {
                 keepalive_interval: Duration::from_secs(10),
@@ -607,53 +556,41 @@ mod tests {
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(30),
                 Duration::from_secs(10),
                 Duration::ZERO,
                 Duration::from_secs(2),
                 Duration::from_secs(60),
-                f,
             ),
             Err(OrchestratorConfigError::ZeroNetworkChangeDebounce)
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(30),
                 Duration::from_secs(10),
                 Duration::from_millis(200),
                 Duration::ZERO,
                 Duration::from_secs(60),
-                f,
             ),
             Err(OrchestratorConfigError::ZeroRetryBackoffInitial)
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(30),
                 Duration::from_secs(10),
                 Duration::from_millis(200),
                 Duration::from_secs(2),
                 Duration::ZERO,
-                f,
             ),
             Err(OrchestratorConfigError::ZeroRetryBackoffMax)
         );
         assert_eq!(
             OrchestratorConfig::new(
-                lim,
-                q,
                 Duration::from_secs(30),
                 Duration::from_secs(10),
                 Duration::from_millis(200),
                 Duration::from_secs(10),
                 Duration::from_secs(5),
-                f,
             ),
             Err(OrchestratorConfigError::RetryBackoffInitialExceedsMax {
                 initial: Duration::from_secs(10),

@@ -14,7 +14,7 @@ use nitori_driver::{
     request::NodeRequest,
     structure::KeyAddress,
 };
-use nitori_hetero::{List, list, list_pat};
+use nitori_hetero::{List, list, list_pat, sum::Sum};
 use sakuya_connection::{
     clock::{ConnectionChoices, LinkIdOf},
     error::ConnectionErrorsOf,
@@ -23,16 +23,10 @@ use sakuya_connection::{
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
     v1::{
-        Choices, CloseCauseOf, MakerChoices,
-        amplification::AddressValidation,
-        close::CloseReasonRecord,
-        close_request::DatagramAcceptance,
-        common_choices::CommonSide,
-        driver_declarations::PacketNumbers,
-        link::LinkClone,
-        migration::rules::ConnectionMigrationOf,
-        send::PendingProbePings,
-        socket_link_connector::{ConnectionSocketLinkConnector, SocketLinkConnector},
+        Choices, CloseCauseOf, amplification::AddressValidation, close::CloseReasonRecord,
+        close_request::DatagramAcceptance, common_choices::CommonSide,
+        driver_declarations::PacketNumbers, link::LinkClone,
+        migration::rules::ConnectionMigrationOf, send::PendingProbePings,
     },
 };
 use sakuya_connection_multipath::{
@@ -58,12 +52,15 @@ pub struct EntityActiveProbeCallWithNeeds<T, P>(PhantomData<fn() -> (T, P)>);
 impl<Q, T, P> CallKind<Q, kind::Connection<T, P>> for EntityActiveProbeCallWithNeeds<T, P>
 where
     Q: Composition<Clock = T::Clock, Priority = ConnectionPriority>,
-    T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
+    T: Choices<
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Local: LocalSocketAddr, Peer: Sum + 'static>,
+        >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
         + 'static,
-    T::SocketLinkConnector: SocketLinkConnector<T::Link>,
 {
     type Needs = SequentialNeeds<
         List![
@@ -71,16 +68,13 @@ where
                 Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
                 Mut<YukariStateOf<T>>,
             ],
-            List![
-                Mut<ConnectionSocketLinkConnector<<T as MakerChoices>::SocketLinkConnector>>,
-                Under<
-                    DatagramAcceptance,
-                    List![
-                        OwnKey<LinkIdOf<T>>,
-                        Ref<LinkClone<<T as ConnectionChoices>::Link>>,
-                    ],
-                >,
-            ],
+            Under<
+                DatagramAcceptance,
+                List![
+                    OwnKey<LinkIdOf<T>>,
+                    Ref<LinkClone<<T as ConnectionChoices>::Link>>,
+                ],
+            >,
             Under<DatagramAcceptance, Ref<PacketNumbers>>,
             Under<DatagramAcceptance, Ref<ConnectionMigrationOf<T>>>,
             Under<DatagramAcceptance, Ref<PendingProbePings>>,
@@ -107,12 +101,15 @@ where
 #[call]
 pub async fn run_entity_active_probe<T, P, W>(host: &mut impl LentAccess<Family = W>)
 where
-    T: Choices<Host: MultipathChoices, Clock: 'static, Link: Link<Local: LocalSocketAddr>>,
+    T: Choices<
+            Host: MultipathChoices,
+            Clock: 'static,
+            Link: Link<Local: LocalSocketAddr, Peer: Sum + 'static>,
+        >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
         + 'static,
-    T::SocketLinkConnector: SocketLinkConnector<T::Link>,
     W: CallFamily<
             C = EntityActiveProbeCallWithNeeds<T, P>,
             K = kind::Connection<T, P>,
@@ -127,16 +124,13 @@ where
                         Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
                         Mut<YukariStateOf<T>>,
                     ],
-                    List![
-                        Mut<ConnectionSocketLinkConnector<<T as MakerChoices>::SocketLinkConnector>>,
-                        Under<
-                            DatagramAcceptance,
-                            List![
-                                OwnKey<LinkIdOf<T>>,
-                                Ref<LinkClone<<T as ConnectionChoices>::Link>>,
-                            ],
-                        >,
-                    ],
+                    Under<
+                        DatagramAcceptance,
+                        List![
+                            OwnKey<LinkIdOf<T>>,
+                            Ref<LinkClone<<T as ConnectionChoices>::Link>>,
+                        ],
+                    >,
                     Under<DatagramAcceptance, Ref<PacketNumbers>>,
                     Under<DatagramAcceptance, Ref<ConnectionMigrationOf<T>>>,
                     Under<DatagramAcceptance, Ref<PendingProbePings>>,
@@ -213,18 +207,32 @@ where
             if let Some(early) = abort {
                 return early;
             }
-            next.next(|list_pat![connector, entries]| {
+            next.next(|entries| {
                 let Some(beside) = entries.iter().find_map(|(_, list_pat![id, entry])| {
                     (id.local == probe.local
                         || matches!(
                             (id.local.as_socket_addr(), probe.local.as_socket_addr()),
                             (Some(a), Some(b)) if a == b
                         ))
-                    .then_some(*entry)
+                    .then_some(entry)
                 }) else {
                     return ConnectInit::Cancelled;
                 };
-                ConnectInit::Ready(connector.connect_beside(beside, probe.client))
+                // The client's address becomes a peer of the link's kind, in
+                // the member of the sum that the link's peer is in; a link
+                // that has no way to get a link beside it, or that cannot
+                // take the address, gives none, and the probe is dropped as
+                // when the link could not be got.
+                let connect = <<T::Link as Link>::Peer as Sum>::try_inject_same_alternative(
+                    &beside.id().peer,
+                    probe.client,
+                )
+                .ok()
+                .and_then(|peer| beside.connect_beside(peer));
+                match connect {
+                    Some(connect) => ConnectInit::Ready(connect),
+                    None => ConnectInit::Cancelled,
+                }
             })
             .0
         });

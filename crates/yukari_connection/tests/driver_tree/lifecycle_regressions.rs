@@ -82,8 +82,8 @@ use super::{
     fixtures::{
         AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, InMemory,
         Parts, Server, ServerChoices, ServerComposition, ServerStarts, addr, aead_tokens,
-        endpoint_config, run, standard_client_yukari, standard_entity_yukari, target, thresholds,
-        wait_until, within,
+        endpoint_config, run, spawn_binding_driver, standard_client_yukari, standard_entity_yukari,
+        target, thresholds, wait_until, within,
     },
     support::{CustomEndpoints, Harness, pair_addrs},
 };
@@ -278,9 +278,9 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver),
+            spawn_binding_driver(server_binding_driver),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
@@ -447,7 +447,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         let (handle_2, driver_2) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
-        tasks.push(tokio::task::spawn_local(driver_2));
+        tasks.push(spawn_binding_driver(driver_2));
         let link_2 = within("link 2", handle_2.connect(server_addr, target()))
             .await
             .unwrap()
@@ -650,7 +650,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .client_endpoint
             .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
-        c.tasks.push(tokio::task::spawn_local(driver_2));
+        c.tasks.push(spawn_binding_driver(driver_2));
         let link_2 = within("link 2", handle_2.connect(c.server_addr, target()))
             .await
             .unwrap()
@@ -704,7 +704,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .client_endpoint
             .add_connect_only_binding(c.net.bind(client_addr_3), BindingDeclarations::default())
             .unwrap();
-        c.tasks.push(tokio::task::spawn_local(driver_3));
+        c.tasks.push(spawn_binding_driver(driver_3));
         let link_3 = within("link 3", handle_3.connect(c.server_addr, target()))
             .await
             .unwrap()

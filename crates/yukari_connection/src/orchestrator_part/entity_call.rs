@@ -8,6 +8,7 @@ use nitori_driver::{
     need::{At, Defer, Mut, Ref},
     nitori_hetero::{List, list_pat},
 };
+use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     error::ConnectionErrorsOf,
     kind::{self, ConnectionPriority},
@@ -25,7 +26,6 @@ use sakuya_wire_v1::role::Role;
 
 use crate::{
     driver_state::{LocalOf, YukariStateOf},
-    local_addr::FromSocketAddr,
     negotiation::NegotiationState,
     orchestrator_bridge::{
         WaitOutcome, collect_published_candidates, sync_entity_desired, wait_entity_triggers,
@@ -49,7 +49,7 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: FromSocketAddr>,
+            Link: Link<Local: Sum + 'static>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -78,7 +78,7 @@ where
     T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: FromSocketAddr>,
+            Link: Link<Local: Sum + 'static>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>

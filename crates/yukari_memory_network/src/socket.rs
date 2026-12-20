@@ -317,14 +317,20 @@ impl<C: MonotonicClock> Socket<C> {
         self.step_in(&mut state)
     }
 
-    /// Whether the socket still listens, and makes `waker` wake when the
-    /// network next changes.
-    pub(crate) fn poll_listening(&self, waker: &Waker) -> Result<(), RecvError> {
+    /// Whether the socket still listens, and makes `waker`, if given, wake
+    /// when the network next changes.
+    pub(crate) fn poll_listening(&self, waker: Option<&Waker>) -> Result<(), AddressRemovedError> {
         let mut state = self.shared.lock();
-        state.watch(waker);
-        state
-            .check_listening(self.realm, self.local, self.id)
-            .context(recv_error::AddressRemovedSnafu)
+        if let Some(waker) = waker {
+            state.watch(waker);
+        }
+        state.check_listening(self.realm, self.local, self.id)
+    }
+
+    /// Wakes every waker that waits for the network to change, so that what
+    /// waits on this socket looks again.
+    pub(crate) fn wake_watchers(&self) {
+        self.shared.lock().wake_watchers();
     }
 
     /// What the gateways on the way to `observer` hold for this socket's

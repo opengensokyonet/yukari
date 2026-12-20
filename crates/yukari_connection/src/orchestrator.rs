@@ -17,7 +17,7 @@ use yukari_wire::reachability::Reachability;
 
 use crate::candidate_table::CandidateTable;
 use crate::pairing::ClientPairingCore;
-use crate::policy::{OrchestratorConfig, select_pair_addresses};
+use crate::policy::{AddressFilterPolicy, OrchestratorConfig, select_pair_addresses};
 use crate::quota::ProbeTokenBucket;
 
 /// Local socket address paired with the external addresses observed for it.
@@ -303,6 +303,15 @@ where
     /// Does not directly deduct `quota` for `StartPair` actions; the caller
     /// deducts when executing [`ClientPairingCore::begin_pair`] and notifies
     /// [`Self::on_pair_started`].
+    ///
+    /// `address_filter` is the mechanism's own policy
+    /// ([`YukariArgs::address_filter`](crate::YukariArgs::address_filter)),
+    /// which selects the candidate and client addresses allowed to start a
+    /// pair; the orchestrator keeps no copy of it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the mechanism's state is passed in pieces, as it is held"
+    )]
     pub fn poll_actions<C>(
         &mut self,
         clock: &C,
@@ -310,22 +319,34 @@ where
         candidates: &CandidateTable,
         pairing: &ClientPairingCore,
         quota: &mut ProbeTokenBucket<I>,
+        address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
     ) -> Vec<ClientOrchestratorAction>
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.poll_actions_with(now, candidates, pairing, quota, locals, |at, by| {
-            clock.checked_add(at, by)
-        })
+        self.poll_actions_with(
+            now,
+            candidates,
+            pairing,
+            quota,
+            address_filter,
+            locals,
+            |at, by| clock.checked_add(at, by),
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the mechanism's state is passed in pieces, as it is held"
+    )]
     pub(crate) fn poll_actions_with(
         &mut self,
         now: I,
         candidates: &CandidateTable,
         pairing: &ClientPairingCore,
         quota: &mut ProbeTokenBucket<I>,
+        address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Vec<ClientOrchestratorAction> {
@@ -400,7 +421,7 @@ where
 
         let prepaid = quota.config().prepaid_per_probe();
         let mut virtual_tokens = quota.available_bytes_with(now, &mut checked_add);
-        let filter = self.config.address_filter();
+        let filter = *address_filter;
         let mut deferred_by_quota = false;
 
         for entry in sorted {

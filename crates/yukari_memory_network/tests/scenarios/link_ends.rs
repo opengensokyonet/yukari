@@ -2,11 +2,16 @@
 
 use sakuya_link::MIN_DATAGRAM_SIZE;
 use yukari_memory_network::{
-    AddressRemovedError, DatagramOutcome, DropCause, RealmAddress, RecvError,
+    AddressRemovedError, BindingEndedError, DatagramOutcome, DropCause, RealmAddress,
     SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLinkSendError,
 };
 
 use crate::{common::*, scenarios::steps::*};
+
+/// Why a binding ended when the host's address of its socket was removed.
+const ADDRESS_REMOVED: BindingEndedError = BindingEndedError::AddressRemoved {
+    source: AddressRemovedError,
+};
 
 fn batch<'a>(payloads: &'a [Vec<u8>]) -> Vec<OutgoingDatagram<'a>> {
     payloads
@@ -23,7 +28,7 @@ async fn a_batch_is_sent_in_order_and_accepted_as_a_whole() {
     let lab = Lab::new(1);
     let client = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let server = link_binding(&lab, lab.internet, "198.51.100.2:1000");
-    let link = client.connect(*server.local()).await.expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     let payloads = [b"a".to_vec(), b"b".to_vec(), Vec::new()];
     let acceptance = link.send(&batch(&payloads)).await.expect("accepted");
     assert_eq!(acceptance.count.get(), 3);
@@ -38,7 +43,7 @@ async fn a_batch_is_accepted_up_to_the_first_datagram_over_the_limit() {
     let lab = Lab::new(1);
     let client = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let server = link_binding(&lab, lab.internet, "198.51.100.2:1000");
-    let link = client.connect(*server.local()).await.expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     assert_eq!(link.max_datagram_size(), Ok(SOCKET_LINK_MAX_DATAGRAM_SIZE));
     let payloads = [
         vec![1; SOCKET_LINK_MAX_DATAGRAM_SIZE],
@@ -84,7 +89,7 @@ async fn a_link_has_the_facts_of_a_network_in_memory() {
     let lab = Lab::new(1);
     let client = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let server = link_binding(&lab, lab.internet, "198.51.100.2:1000");
-    let link = client.connect(*server.local()).await.expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     assert!(!link.may_mark_ecn());
     assert_eq!(link.datagram_size_conclusion(), MIN_DATAGRAM_SIZE);
     link.record_datagram_size_confirmed(1400);
@@ -121,9 +126,9 @@ async fn removing_the_sockets_address_ends_its_links_and_binding() {
     let host = lab.host(lab.internet, "198.51.100.1");
     let server = lab
         .bind(host, lab.internet, "198.51.100.1:1000")
-        .into_link_binding();
+        .into_bound();
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"before", *server.local()).expect("sent");
+    peer.send_to(b"before", server.local).expect("sent");
     let link = accepted(&server);
     let other = server
         .connect(addr("198.51.100.3:1000"))
@@ -140,35 +145,15 @@ async fn removing_the_sockets_address_ends_its_links_and_binding() {
             },
         )
         .expect("removed");
-    assert_eq!(
-        ended.await,
-        RecvError::AddressRemoved {
-            source: AddressRemovedError
-        }
-    );
-    assert_eq!(
-        link.ended().await,
-        RecvError::AddressRemoved {
-            source: AddressRemovedError
-        }
-    );
-    assert_eq!(
-        other.recv().await.map(|_| ()),
-        Err(RecvError::AddressRemoved {
-            source: AddressRemovedError
-        })
-    );
-    assert_eq!(
-        server.accept().await.map(|_| ()),
-        Err(RecvError::AddressRemoved {
-            source: AddressRemovedError
-        })
-    );
+    assert_eq!(ended.await, ADDRESS_REMOVED);
+    assert_eq!(link.ended().await, ADDRESS_REMOVED);
+    assert_eq!(other.recv().await.map(|_| ()), Err(ADDRESS_REMOVED));
+    assert_eq!(server.accept().await.map(|_| ()), Err(ADDRESS_REMOVED));
     let payloads = [vec![1]];
     assert_eq!(
         link.send(&batch(&payloads)).await.map(|_| ()),
-        Err(SocketLinkSendError::AddressRemoved {
-            source: AddressRemovedError
+        Err(SocketLinkSendError::Ended {
+            source: ADDRESS_REMOVED,
         })
     );
 }
@@ -179,10 +164,10 @@ async fn a_datagram_that_came_before_the_removal_is_not_received_after_it() {
     let host = lab.host(lab.internet, "198.51.100.1");
     let server = lab
         .bind(host, lab.internet, "198.51.100.1:1000")
-        .into_link_binding();
+        .into_bound();
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"1", *server.local()).expect("sent");
-    peer.send_to(b"2", *server.local()).expect("sent");
+    peer.send_to(b"1", server.local).expect("sent");
+    peer.send_to(b"2", server.local).expect("sent");
     let link = accepted(&server);
     let clone = link.clone();
     // the first is received, and the second is on the link by then
@@ -196,9 +181,7 @@ async fn a_datagram_that_came_before_the_removal_is_not_received_after_it() {
             },
         )
         .expect("removed");
-    let removed = Err(RecvError::AddressRemoved {
-        source: AddressRemovedError,
-    });
+    let removed = Err(ADDRESS_REMOVED);
     assert_eq!(link.recv().await.map(|_| ()), removed);
     assert_eq!(clone.recv().await.map(|_| ()), removed);
 }
@@ -209,7 +192,7 @@ async fn a_pending_recv_and_a_pending_ended_wake_when_the_address_is_removed() {
     let host = lab.host(lab.internet, "198.51.100.1");
     let server = lab
         .bind(host, lab.internet, "198.51.100.1:1000")
-        .into_link_binding();
+        .into_bound();
     let link = server
         .connect(addr("198.51.100.2:1000"))
         .await
@@ -233,17 +216,7 @@ async fn a_pending_recv_and_a_pending_ended_wake_when_the_address_is_removed() {
             remove();
         }
     );
-    assert_eq!(
-        received,
-        Err(RecvError::AddressRemoved {
-            source: AddressRemovedError
-        })
-    );
-    assert_eq!(
-        ended,
-        RecvError::AddressRemoved {
-            source: AddressRemovedError
-        }
-    );
+    assert_eq!(received, Err(ADDRESS_REMOVED));
+    assert_eq!(ended, ADDRESS_REMOVED);
     let () = removal;
 }

@@ -13,6 +13,7 @@ use nitori_driver::{
     need::{Cap, Clock, Pos, Ref, SequentialNeeds},
     nitori_hetero::{List, list_pat},
 };
+use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
     connection_driver::{ConnectionComposition, FindPartRetained},
@@ -48,9 +49,9 @@ use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 use crate::{
     Part,
     capabilities::{
-        BeginPairAndProbeError, FromSocketAddr, LocalSocketAddr, YukariClientCap,
-        YukariClientCapNeeds, YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds,
-        YukariClientPairGuard, YukariClientPosition, YukariEntityCap, YukariEntityGuard,
+        BeginPairAndProbeError, LocalSocketAddr, YukariClientCap, YukariClientCapNeeds,
+        YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard,
+        YukariClientPosition, YukariEntityCap, YukariEntityGuard,
     },
     driver_state::LocalOf,
     negotiation::NegotiationState,
@@ -298,7 +299,7 @@ impl<C> YukariClientAccess for C where
 /// [`yukari_connection::Part`](crate::Part).
 pub trait YukariEntityAccess:
     ConnectionAccess<
-        Choices: Choices<Side: ServerSideTypes, Clock: 'static, Link: Link<Local: FromSocketAddr>>,
+        Choices: Choices<Side: ServerSideTypes, Clock: 'static, Link: Link<Local: Sum + 'static>>,
         Protocol: LogicalPathKeys
                       + PartStarts<Self::Choices, Self::Protocol>
                       + ConnectionErrorsOf
@@ -317,7 +318,7 @@ impl<C> YukariEntityAccess for C where
             Choices: Choices<
                 Side: ServerSideTypes,
                 Clock: 'static,
-                Link: Link<Local: FromSocketAddr>,
+                Link: Link<Local: Sum + 'static>,
             >,
             Protocol: LogicalPathKeys
                           + PartStarts<Self::Choices, Self::Protocol>

@@ -49,8 +49,8 @@ use yukari_connection::capabilities::{
 use super::fixtures::{
     AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Handle,
     InMemory, Parts, Server, ServerChoices, ServerComposition, ServerStarts, SharedDriver, addr,
-    aead_tokens, endpoint_config, multipath_args, standard_client_yukari, standard_entity_yukari,
-    target, thresholds, wait_until, within,
+    aead_tokens, endpoint_config, multipath_args, spawn_binding_driver, standard_client_yukari,
+    standard_entity_yukari, target, thresholds, wait_until, within,
 };
 
 pub struct Harness {
@@ -144,9 +144,9 @@ impl Harness {
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver),
+            spawn_binding_driver(server_binding_driver),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
@@ -230,7 +230,7 @@ impl Harness {
             .client_endpoint
             .add_connect_only_binding(self.net.bind(bind_addr), BindingDeclarations::default())
             .unwrap();
-        self.tasks.push(tokio::task::spawn_local(driver));
+        self.tasks.push(spawn_binding_driver(driver));
         handle
     }
 
@@ -513,9 +513,9 @@ impl CustomEndpoints {
 
         let mut tasks = vec![
             tokio::task::spawn_local(server_reflow),
-            tokio::task::spawn_local(server_binding_driver),
+            spawn_binding_driver(server_binding_driver),
             tokio::task::spawn_local(client_reflow),
-            tokio::task::spawn_local(client_binding_driver),
+            spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(

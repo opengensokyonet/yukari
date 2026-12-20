@@ -1,6 +1,6 @@
 //! How a binding sets up links on request, and how the two ways meet.
 
-use yukari_memory_network::{AddressVersionMismatchError, IpVersion};
+use yukari_memory_network::{AddressVersionMismatchError, IpVersion, SocketLinkConnectError};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -11,7 +11,7 @@ async fn a_connected_link_has_the_binding_and_the_two_ends() {
     let server = addr("198.51.100.2:1000");
     let link = client.connect(server).await.expect("a link");
     assert_eq!(link.id().binding, *client.id());
-    assert_eq!(link.id().local, *client.local());
+    assert_eq!(link.id().local, client.local);
     assert_eq!(link.id().peer, server);
 }
 
@@ -53,7 +53,7 @@ async fn connecting_to_a_peer_with_a_live_accepted_link_gives_that_link() {
     let lab = Lab::new(1);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"hi", *server.local()).expect("sent");
+    peer.send_to(b"hi", server.local).expect("sent");
     let accepted_link = accepted(&server);
     let connected = server.connect(peer.local_addr()).await.expect("a link");
     assert_eq!(connected.id(), accepted_link.id());
@@ -65,7 +65,7 @@ async fn a_datagram_due_before_connecting_made_the_link_that_connecting_gives() 
     let lab = Lab::new(1);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"hi", *server.local()).expect("sent");
+    peer.send_to(b"hi", server.local).expect("sent");
     let connected = server.connect(peer.local_addr()).await.expect("a link");
     assert_eq!(connected.id().peer, peer.local_addr());
     assert_eq!(received_on(&connected).await, b"hi");
@@ -76,7 +76,7 @@ async fn a_link_that_connecting_took_from_the_waiting_is_not_accepted_later() {
     let lab = Lab::new(1);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"hi", *server.local()).expect("sent");
+    peer.send_to(b"hi", server.local).expect("sent");
     let connected = server.connect(peer.local_addr()).await.expect("a link");
     assert!(now_or_never(server.accept()).is_none(), "taken already");
     drop(connected);
@@ -87,12 +87,12 @@ async fn a_link_that_connecting_took_from_the_waiting_ends_with_its_clones() {
     let lab = Lab::new(1);
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let peer = lab.socket(lab.internet, "198.51.100.2:1000");
-    peer.send_to(b"old", *server.local()).expect("sent");
+    peer.send_to(b"old", server.local).expect("sent");
     let connected = server.connect(peer.local_addr()).await.expect("a link");
     drop(connected);
     // the peer's next datagram makes a new link, which has nothing of the
     // old one
-    peer.send_to(b"new", *server.local()).expect("sent");
+    peer.send_to(b"new", server.local).expect("sent");
     let link = accepted(&server);
     assert_eq!(received_on(&link).await, b"new");
     assert!(now_or_never(server.accept()).is_none(), "one link only");
@@ -106,9 +106,11 @@ async fn a_peer_of_another_ip_version_is_refused() {
     let refused = client.connect(peer).await.expect_err("another version");
     assert_eq!(
         refused,
-        AddressVersionMismatchError {
-            address: peer.ip(),
-            realm_version: IpVersion::V4
+        SocketLinkConnectError::VersionMismatch {
+            source: AddressVersionMismatchError {
+                address: peer.ip(),
+                realm_version: IpVersion::V4
+            }
         }
     );
 }

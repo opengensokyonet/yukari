@@ -8,14 +8,11 @@ use core::{
 };
 use std::sync::Arc;
 
-use super::{BindingShared, BindingState, SocketLink, lock};
-use crate::{
-    realm::AddressVersionMismatchError,
-    socket::{RecvError, Socket},
-    wait::DueSleep,
-};
+use super::{BindingEndedError, BindingShared, BindingState, SocketLink, SocketLinkEnded, lock};
+use crate::{realm::AddressVersionMismatchError, socket::Socket, wait::DueSleep};
 use nitori_clock::MonotonicClock;
 use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBinding};
+use snafu::Snafu;
 
 /// A socket as a link binding of `sakuya_link`, with a link for each peer
 /// address. Its clones are handles to the same binding, and the socket is
@@ -35,6 +32,16 @@ use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBi
 /// received, until the binding is dropped. A peer is its address as the socket
 /// receives it, so behind gateways it is the address the gateways give.
 ///
+/// The binding ends when the host's address of its socket is removed, and
+/// when its holder calls [`end`](LinkBinding::end); its
+/// [`EndReason`](LinkBinding::EndReason) is a [`BindingEndedError`] that says
+/// which came first. Dropping the binding does not end it. When it ends,
+/// every link it gave ends with it, the ones that nobody accepted too, and
+/// from then on `accept` and `connect` give an error and
+/// [`connect_beside`](sakuya_link::Link::connect_beside) of its links gives
+/// none. The address stays taken until the binding and every link are
+/// dropped.
+///
 /// Nothing runs in the background: a link takes the datagrams that came to
 /// the socket when a call of the binding or of a link looks at it, and gives
 /// each to the link of its peer. The datagrams of a binding are those that
@@ -52,14 +59,15 @@ impl<C: MonotonicClock + 'static> Clone for SocketLinkBinding<C> {
 }
 
 impl<C: MonotonicClock + 'static> Socket<C> {
-    /// The socket as a link binding. Its local end is the socket's address,
-    /// which the links it gives have as their local end.
+    /// The socket as a link binding. The socket's address is the local end of
+    /// the links it gives.
     pub fn into_link_binding(self) -> SocketLinkBinding<C> {
         SocketLinkBinding {
             shared: Arc::new(BindingShared {
                 id: BindingId::new(),
                 local: self.local_addr(),
                 socket: self,
+                end: std::sync::OnceLock::new(),
                 state: std::sync::Mutex::new(BindingState {
                     links: std::collections::HashMap::new(),
                     unaccepted: std::collections::VecDeque::new(),
@@ -77,22 +85,30 @@ impl<C: MonotonicClock + 'static> SocketLinkBinding<C> {
 
 impl<C: MonotonicClock + 'static> LinkBinding for SocketLinkBinding<C> {
     type Link = SocketLink<C>;
+    type EndReason = BindingEndedError;
+    type Ended = SocketLinkEnded<C>;
 
     fn id(&self) -> &BindingId {
         &self.shared.id
     }
 
-    /// The socket's address, which every link it gives has as its local
-    /// end.
-    fn local(&self) -> &SocketAddr {
-        &self.shared.local
+    fn ended(&self) -> SocketLinkEnded<C> {
+        SocketLinkEnded {
+            binding: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Ends the binding and all its links with
+    /// [`BindingEndedError::Requested`], unless the socket's address was
+    /// removed before: the first reason is kept.
+    fn end(&self) {
+        self.shared.end_by_holder();
     }
 }
 
 impl<C: MonotonicClock + 'static> AcceptingLinkBinding for SocketLinkBinding<C> {
-    /// The socket's address was removed, so that no datagram comes any
-    /// more.
-    type AcceptError = RecvError;
+    /// The binding has ended.
+    type AcceptError = BindingEndedError;
     type Accept<'a>
         = SocketLinkAccept<'a, C>
     where
@@ -116,23 +132,19 @@ pub struct SocketLinkAccept<'a, C: MonotonicClock + 'static> {
 }
 
 impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
-    type Output = Result<SocketLink<C>, RecvError>;
+    type Output = Result<SocketLink<C>, BindingEndedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let shared = &this.binding.shared;
         loop {
-            let pumped = shared.pump(Some(cx.waker()));
-            // links that came before the socket's address was removed are
-            // given first
-            let first = lock(&shared.state).unaccepted.pop_front();
-            let due = match (first, pumped) {
-                (Some(link), _) => {
-                    return Poll::Ready(Ok(SocketLink::new(Arc::clone(shared), link)));
-                }
-                (None, Err(error)) => return Poll::Ready(Err(error)),
-                (None, Ok(due)) => due,
+            let due = match shared.pump(Some(cx.waker())) {
+                Ok(due) => due,
+                Err(error) => return Poll::Ready(Err(error)),
             };
+            if let Some(link) = lock(&shared.state).unaccepted.pop_front() {
+                return Poll::Ready(Ok(SocketLink::new(Arc::clone(shared), link)));
+            }
             if this
                 .sleep
                 .poll_until(shared.socket.network(), due, cx)
@@ -144,11 +156,47 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
     }
 }
 
+/// Why [`SocketLinkBinding::connect`](ConnectingLinkBinding::connect) gave
+/// no link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
+#[snafu(visibility(pub(crate)))]
+pub enum SocketLinkConnectError {
+    /// The peer is of another IP version than the socket's realm.
+    #[snafu(display("cannot connect"))]
+    VersionMismatch {
+        /// Why.
+        source: AddressVersionMismatchError,
+    },
+    /// The binding has ended.
+    #[snafu(display("cannot connect"))]
+    Ended {
+        /// Why.
+        source: BindingEndedError,
+    },
+}
+
+impl<C: MonotonicClock + 'static> BindingShared<C> {
+    /// The link to `peer` as `connect` gives it.
+    pub(super) fn connect(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+    ) -> Result<SocketLink<C>, SocketLinkConnectError> {
+        if let Some(source) = self.end_reason(None) {
+            return Err(SocketLinkConnectError::Ended { source });
+        }
+        self.socket
+            .realm_version()
+            .check(peer.ip())
+            .map_err(|source| SocketLinkConnectError::VersionMismatch { source })?;
+        Ok(SocketLink::new(Arc::clone(self), self.link_to(peer)))
+    }
+}
+
 impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C> {
     type Remote = SocketAddr;
-    type ConnectError = AddressVersionMismatchError;
+    type ConnectError = SocketLinkConnectError;
     type Connect<'a>
-        = Ready<Result<SocketLink<C>, AddressVersionMismatchError>>
+        = Ready<Result<SocketLink<C>, SocketLinkConnectError>>
     where
         Self: 'a;
 
@@ -156,24 +204,9 @@ impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C>
     /// The datagrams of `remote` that came before it is asked for are taken
     /// first, so they belong to the link a peer without one got. A
     /// link that was waiting to be accepted is taken by this and not given
-    /// by [`accept`](AcceptingLinkBinding::accept) any more.
+    /// by [`accept`](AcceptingLinkBinding::accept) any more. It gives an
+    /// error once the binding has ended.
     fn connect(&self, remote: SocketAddr) -> Self::Connect<'_> {
-        let realm_version = self.shared.socket.realm_version();
-        if let Err(error) = realm_version.check(remote.ip()) {
-            return core::future::ready(Err(error));
-        }
-        // a socket whose address was removed gives links that end at once
-        let _ = self.shared.pump(None);
-        let mut state = lock(&self.shared.state);
-        let link = match state.links.get(&remote).and_then(std::sync::Weak::upgrade) {
-            Some(link) => link,
-            None => self.shared.new_link(&mut state, remote),
-        };
-        // a link that is given here is taken: nobody accepts it later, so
-        // that it ends when every clone is dropped
-        state
-            .unaccepted
-            .retain(|waiting| !Arc::ptr_eq(waiting, &link));
-        core::future::ready(Ok(SocketLink::new(Arc::clone(&self.shared), link)))
+        core::future::ready(self.shared.connect(remote))
     }
 }

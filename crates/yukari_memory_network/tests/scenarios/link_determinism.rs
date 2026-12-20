@@ -29,8 +29,8 @@ async fn run(seed: u64) -> (Vec<(SocketAddr, Vec<u8>)>, Vec<DatagramFate>) {
                 home,
                 &format!("192.168.1.10:{}", 40000 + offset),
             )
-            .into_link_binding();
-        links.push(client.connect(*server.local()).await.expect("a link"));
+            .into_bound();
+        links.push(client.connect(server.local).await.expect("a link"));
     }
     lab.net
         .set_impairment(

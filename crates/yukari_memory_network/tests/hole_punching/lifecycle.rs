@@ -11,7 +11,7 @@ use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_address::shared::LocalPunchAddress;
 use yukari_connection::{
-    policy::{AddressFilterPolicy, OrchestratorConfig},
+    policy::OrchestratorConfig,
     quota::{ProbeQuotaConfig, ReachabilityReserve},
 };
 use yukari_memory_network::{
@@ -21,7 +21,7 @@ use yukari_memory_network::{
 use yukari_wire::error::PAIRING_REQUIRED;
 
 use super::harness::{
-    BuiltinRig, ExternalRig, RigConfig, max_candidates, register_forwarder, run, wait_until, within,
+    BuiltinRig, ExternalRig, RigConfig, register_forwarder, run, wait_until, within,
 };
 use crate::common::{Lab, ip, nat};
 
@@ -454,14 +454,11 @@ fn local_network_change_debounces_and_refills_quota() {
         )
         .unwrap();
         let orchestrator = OrchestratorConfig::new(
-            max_candidates(8),
-            quota,
             Duration::from_secs(30),
             Duration::from_secs(10),
             Duration::from_millis(200),
             Duration::from_secs(30),
             Duration::from_secs(60),
-            AddressFilterPolicy::default(),
         )
         .unwrap();
 

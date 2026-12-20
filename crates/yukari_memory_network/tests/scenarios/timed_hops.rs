@@ -228,7 +228,7 @@ async fn the_source_of_an_external_address_sees_a_mapping_when_the_datagram_gets
     let client_host = lab.host(home, "192.168.1.10");
     let client = lab
         .bind(client_host, home, "192.168.1.10:40000")
-        .into_link_binding();
+        .into_bound();
     lab.net
         .set_impairment(
             Attachment::Host {
@@ -239,11 +239,9 @@ async fn the_source_of_an_external_address_sees_a_mapping_when_the_datagram_gets
         )
         .expect("a connection");
     let mut source = client
-        .external_address_source(*server.local())
+        .external_address_source(server.local)
         .expect("a source");
-    let link = ConnectingLinkBinding::connect(&client, *server.local())
-        .await
-        .expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     send_on(&link, b"x").await;
     let sent_at = Instant::now();
     assert!(

@@ -10,6 +10,7 @@ use core::{
     time::Duration,
 };
 
+use nitori_hetero::sum::Sum;
 use sakuya_connection::v1::{
     amplification::AddressValidation, application_handles::atomic_caps::CandidateLinkOptions,
 };
@@ -29,7 +30,6 @@ use crate::{
         entity_mutation_error,
     },
     driver_state::{YukariMechanismEvent, YukariState},
-    local_addr::FromSocketAddr,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
     publish_table::{PublishedCandidate, reachability_from_candidate_kind},
 };
@@ -54,13 +54,17 @@ pub(crate) fn collect_published_candidates<AL, Local>(
 ) -> (Vec<PublishedCandidate<Local>>, u64)
 where
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
-    Local: FromSocketAddr,
+    Local: Sum + 'static,
 {
     let mut desired = Vec::new();
     let version = published.visit_published_candidates(|candidate| {
         desired.push(PublishedCandidate {
             address: *candidate.address(),
-            local: candidate.local().copied().map(Local::from_socket_addr),
+            // a local that the link's local end has no place for is no local
+            local: candidate
+                .local()
+                .copied()
+                .and_then(|local| Local::try_inject(local).ok()),
             reachability: reachability_from_candidate_kind(candidate.kind()),
         });
     });
@@ -151,6 +155,7 @@ where
         &client.candidates,
         &client.pairing,
         &mut client.quota,
+        &client.address_filter,
         locals,
         checked_add,
     )

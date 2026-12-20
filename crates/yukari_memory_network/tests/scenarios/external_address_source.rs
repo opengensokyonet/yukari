@@ -40,8 +40,8 @@ async fn next(source: &mut SocketExternalAddressSource<TokioClock>) -> Change {
 struct Setup {
     lab: Lab,
     gateway: yukari_memory_network::GatewayId,
-    client: TestLinkBinding,
-    server: TestLinkBinding,
+    client: BoundLinkBinding,
+    server: BoundLinkBinding,
 }
 
 /// A client behind a NAT with the given behavior and a server on the public
@@ -69,7 +69,9 @@ fn renumbering() -> GatewayBehavior {
 
 /// The client's socket sends a datagram to the server, as a link does.
 async fn client_sends(setup: &Setup) {
-    let link = ConnectingLinkBinding::connect(&setup.client, *setup.server.local())
+    let link = setup
+        .client
+        .connect(setup.server.local)
         .await
         .expect("a link");
     send_on(&link, b"x").await;
@@ -80,7 +82,7 @@ async fn nothing_is_reported_before_the_socket_sends() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     assert!(stays_pending(source.next_change()).await);
     assert!(
@@ -95,9 +97,9 @@ async fn the_mapping_a_send_makes_is_observed_as_the_source_the_observer_sees() 
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
-    assert_eq!(source.observer(), *setup.server.local());
+    assert_eq!(source.observer(), setup.server.local);
     client_sends(&setup).await;
     let change = next(&mut source).await;
     let at_server = accepted(&setup.server);
@@ -116,7 +118,7 @@ async fn a_waiting_source_wakes_when_the_socket_sends() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     let (change, ()) = tokio::join!(next(&mut source), async {
         tokio::task::yield_now().await;
@@ -130,7 +132,7 @@ async fn an_address_seen_again_is_not_reported_again() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     next(&mut source).await;
@@ -143,7 +145,7 @@ async fn a_mapping_that_expires_is_lost_when_it_has_been_idle_for_its_timeout() 
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     let sent_at = Instant::now();
@@ -159,7 +161,7 @@ async fn sending_again_pushes_the_expiry_back() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     let first_sent = Instant::now();
@@ -178,7 +180,7 @@ async fn a_gateway_that_forgets_its_mappings_makes_the_address_lost() {
     let setup = setup(renumbering());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     assert_eq!(
@@ -204,7 +206,7 @@ async fn a_new_mapping_made_before_the_source_looks_is_a_change_of_address() {
     let setup = setup(renumbering());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     next(&mut source).await;
@@ -225,7 +227,7 @@ async fn a_new_mapping_with_the_same_port_is_not_a_change() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     client_sends(&setup).await;
     next(&mut source).await;
@@ -243,7 +245,7 @@ async fn dropping_a_pending_future_after_the_change_loses_no_change() {
     let setup = setup(home_router());
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     {
         let mut pending = pin!(source.next_change());
@@ -267,7 +269,7 @@ async fn a_source_that_starts_after_the_mapping_reports_it_at_once() {
     client_sends(&setup).await;
     let mut source = setup
         .client
-        .external_address_source(*setup.server.local())
+        .external_address_source(setup.server.local)
         .expect("a source");
     let change = now_or_never(source.next_change())
         .expect("ready")
@@ -289,23 +291,21 @@ async fn the_address_agrees_with_what_real_datagrams_show_through_two_nats() {
     let first_host = lab.host(lab.internet, "198.51.100.1");
     let servers = [
         lab.bind(first_host, lab.internet, "198.51.100.1:1000")
-            .into_link_binding(),
+            .into_bound(),
         lab.bind(first_host, lab.internet, "198.51.100.1:2000")
-            .into_link_binding(),
+            .into_bound(),
         link_binding(&lab, lab.internet, "198.51.100.2:1000"),
     ];
     let mut sources: Vec<_> = servers
         .iter()
         .map(|server| {
             client
-                .external_address_source(*server.local())
+                .external_address_source(server.local)
                 .expect("a source")
         })
         .collect();
     for server in &servers {
-        let link = ConnectingLinkBinding::connect(&client, *server.local())
-            .await
-            .expect("a link");
+        let link = client.connect(server.local).await.expect("a link");
         send_on(&link, b"x").await;
     }
     for (server, source) in servers.iter().zip(&mut sources) {
@@ -317,7 +317,7 @@ async fn the_address_agrees_with_what_real_datagrams_show_through_two_nats() {
                 external: seen
             },
             "{}",
-            server.local()
+            server.local
         );
     }
 }
@@ -329,7 +329,7 @@ async fn an_observer_in_the_sockets_realm_sees_its_own_address() {
     let client = link_binding(&lab, home, "192.168.1.10:40000");
     let neighbor = link_binding(&lab, home, "192.168.1.11:40000");
     let mut source = client
-        .external_address_source(*neighbor.local())
+        .external_address_source(neighbor.local)
         .expect("a source");
     assert_eq!(
         next(&mut source).await,
@@ -353,12 +353,10 @@ async fn a_firewall_pinhole_counts_like_a_mapping() {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, inside, "192.168.1.10:40000");
     let mut source = client
-        .external_address_source(*server.local())
+        .external_address_source(server.local)
         .expect("a source");
     assert!(stays_pending(source.next_change()).await, "no pinhole yet");
-    let link = ConnectingLinkBinding::connect(&client, *server.local())
-        .await
-        .expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     send_on(&link, b"x").await;
     assert_eq!(
         next(&mut source).await,
@@ -383,14 +381,12 @@ async fn a_nat_that_does_not_loop_back_holds_nothing_toward_its_own_address() {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
     let mut toward_server = client
-        .external_address_source(*server.local())
+        .external_address_source(server.local)
         .expect("a source");
     let mut toward_gateway = client
         .external_address_source(addr("203.0.113.7:5000"))
         .expect("a source");
-    let link = ConnectingLinkBinding::connect(&client, *server.local())
-        .await
-        .expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     send_on(&link, b"x").await;
     next(&mut toward_server).await;
     assert!(stays_pending(toward_gateway.next_change()).await);
@@ -433,10 +429,10 @@ async fn a_source_of_a_socket_whose_address_was_removed_fails() {
     let host = lab.host(lab.internet, "198.51.100.1");
     let client = lab
         .bind(host, lab.internet, "198.51.100.1:1000")
-        .into_link_binding();
+        .into_bound();
     let neighbor = link_binding(&lab, lab.internet, "198.51.100.2:1000");
     let mut source = client
-        .external_address_source(*neighbor.local())
+        .external_address_source(neighbor.local)
         .expect("a source");
     assert_eq!(
         next(&mut source).await,
@@ -458,7 +454,7 @@ async fn a_source_of_a_socket_whose_address_was_removed_fails() {
         })
     );
     assert_eq!(
-        client.external_address_source(*neighbor.local()).err(),
+        client.external_address_source(neighbor.local).err(),
         Some(ExternalAddressWatchError::AddressRemoved {
             source: AddressRemovedError
         })
@@ -478,11 +474,9 @@ async fn reports(seed: u64) -> Vec<Change> {
     let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let client = link_binding(&lab, home, "192.168.1.10:40000");
     let mut source = client
-        .external_address_source(*server.local())
+        .external_address_source(server.local)
         .expect("a source");
-    let link = ConnectingLinkBinding::connect(&client, *server.local())
-        .await
-        .expect("a link");
+    let link = client.connect(server.local).await.expect("a link");
     let mut changes = Vec::new();
     for _ in 0..3 {
         send_on(&link, b"x").await;

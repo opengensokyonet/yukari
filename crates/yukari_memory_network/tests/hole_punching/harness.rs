@@ -50,10 +50,7 @@ use yukari_memory_network::{
 };
 
 use super::endpoint::{AppClose, InMemory};
-pub use super::{
-    endpoint::max_candidates,
-    rigs::{BuiltinRig, ExternalRig},
-};
+pub use super::rigs::{BuiltinRig, ExternalRig};
 use crate::common::{TestForwarder, TestLinkBinding, TestNetwork};
 
 pub const DEADLINE: Duration = Duration::from_secs(15);
@@ -610,4 +607,15 @@ pub fn register_forwarder(server_socket: &Socket<TokioClock>, forwarder_addr: So
     server_socket
         .send_to(FORWARDER_REGISTRATION_PAYLOAD, forwarder_addr)
         .expect("register with forwarder");
+}
+
+/// Runs a binding's driver on the local set until it stops; why it stopped is
+/// not what the tests that use this look at.
+pub fn spawn_binding_driver<D>(driver: D) -> tokio::task::JoinHandle<()>
+where
+    D: Future + 'static,
+{
+    tokio::task::spawn_local(async move {
+        let _ = driver.await;
+    })
 }

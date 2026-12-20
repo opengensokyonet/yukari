@@ -33,8 +33,8 @@ use yukari_wire::{reachability::Reachability, transport_parameter::MaxCandidateA
 
 use super::{
     fixtures::{
-        ClientChoices, Parts, ServerChoices, addr, max_candidates, run, standard_client_yukari,
-        standard_entity_yukari, target, thresholds, wait_until, within,
+        ClientChoices, Parts, ServerChoices, addr, max_candidates, run, spawn_binding_driver,
+        standard_client_yukari, standard_entity_yukari, target, thresholds, wait_until, within,
     },
     support::{CustomEndpoints, pair_addrs},
 };
@@ -104,7 +104,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             .client_endpoint
             .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
-        c.tasks.push(tokio::task::spawn_local(driver_2));
+        c.tasks.push(spawn_binding_driver(driver_2));
 
         let other_addr = addr("198.51.100.99:443");
         let link_other = within("other link", handle_2.connect(other_addr, target()))
@@ -286,7 +286,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             .client_endpoint
             .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
-        c.tasks.push(tokio::task::spawn_local(driver_2));
+        c.tasks.push(spawn_binding_driver(driver_2));
         let link_2 = within("link 2", handle_2.connect(c.server_addr, target()))
             .await
             .unwrap()
@@ -338,7 +338,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             .client_endpoint
             .add_connect_only_binding(c.net.bind(client_addr_3), BindingDeclarations::default())
             .unwrap();
-        c.tasks.push(tokio::task::spawn_local(driver_3));
+        c.tasks.push(spawn_binding_driver(driver_3));
         let link_3 = within("link 3", handle_3.connect(c.server_addr, target()))
             .await
             .unwrap()

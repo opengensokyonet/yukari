@@ -59,7 +59,9 @@ use super::{
         client_crypto_capacities, client_tickets, endpoint_config, max_candidates, path_budget,
         retry_policy, server_crypto_capacities, target, thresholds, v1_config,
     },
-    harness::{PunchRig, path_state, register_forwarder, run, wait_until, within},
+    harness::{
+        PunchRig, path_state, register_forwarder, run, spawn_binding_driver, wait_until, within,
+    },
 };
 use crate::common::{Lab, ip, nat};
 
@@ -262,7 +264,7 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             let (_, d) = server_endpoint
                 .add_accepting_binding(b, BindingDeclarations::default())
                 .unwrap();
-            tasks.push(tokio::task::spawn_local(d));
+            tasks.push(spawn_binding_driver(d));
         }
         let mut incoming = server_endpoint.incoming();
         let (client_handle, client_driver) = client_endpoint
@@ -271,7 +273,7 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
         let client_handle = Rc::new(client_handle);
         tasks.push(tokio::task::spawn_local(server_reflow));
         tasks.push(tokio::task::spawn_local(client_reflow));
-        tasks.push(tokio::task::spawn_local(client_driver));
+        tasks.push(spawn_binding_driver(client_driver));
 
         // Delay server_fwd_gw uplink so we can drop the initial HANDSHAKE_DONE packet
         // at client_gw, causing CANDIDATE_ADDRESS to arrive before HandshakeConfirmed.

@@ -1,4 +1,4 @@
-//! Conversions between link local-endpoint types and [`SocketAddr`].
+//! Reading a [`SocketAddr`] out of a link's local-endpoint type.
 
 use core::net::SocketAddr;
 
@@ -13,26 +13,9 @@ pub trait LocalSocketAddr {
     fn as_socket_addr(&self) -> Option<SocketAddr>;
 }
 
-/// Constructs a link's local-endpoint type from a [`SocketAddr`].
-///
-/// The blanket `SumN` implementations always construct the first variant `V0`,
-/// which matches `sakuya_endpoint_v1` default single-link compositions; custom
-/// multi-branch link types should implement `FromSocketAddr` manually if another
-/// branch should be selected.
-pub trait FromSocketAddr {
-    /// Wraps `addr` into this local-endpoint representation.
-    fn from_socket_addr(addr: SocketAddr) -> Self;
-}
-
 impl LocalSocketAddr for SocketAddr {
     fn as_socket_addr(&self) -> Option<SocketAddr> {
         Some(*self)
-    }
-}
-
-impl FromSocketAddr for SocketAddr {
-    fn from_socket_addr(addr: SocketAddr) -> Self {
-        addr
     }
 }
 
@@ -60,22 +43,7 @@ macro_rules! local_socket_addr_sum {
     };
 }
 
-macro_rules! from_socket_addr_sum {
-    (empty $empty:path) => {};
-    (segment $krate:ident::sum::$sum:ident; $r:ident Next;
-     ($first:ident $first_value:ident $first_variant:ident) $(($member:ident $value:ident $variant:ident))*) => {
-        impl<$first: FromSocketAddr, $($member,)* $r: FullSum>
-            FromSocketAddr for $krate::sum::$sum<$first, $($member,)* $r>
-        {
-            fn from_socket_addr(addr: SocketAddr) -> Self {
-                Self::$first_variant($first::from_socket_addr(addr))
-            }
-        }
-    };
-}
-
 for_sum_shapes!(local_socket_addr_sum);
-for_sum_shapes!(from_socket_addr_sum);
 
 #[cfg(test)]
 mod tests {
@@ -84,14 +52,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn socket_addr_and_sum_round_trip() {
+    fn a_socket_addr_is_read_out_of_sums() {
         let addr: SocketAddr = "198.51.100.1:443".parse().unwrap();
 
-        let direct = SocketAddr::from_socket_addr(addr);
-        assert_eq!(direct.as_socket_addr(), Some(addr));
+        assert_eq!(addr.as_socket_addr(), Some(addr));
 
-        let sum1: Sum1<SocketAddr> = Sum1::from_socket_addr(addr);
-        assert_eq!(sum1, Sum1::V0(addr));
+        let sum1: Sum1<SocketAddr> = Sum1::V0(addr);
         assert_eq!(sum1.as_socket_addr(), Some(addr));
 
         let sum2_v1: Sum2<SocketAddr, SocketAddr> = Sum2::V1(addr);

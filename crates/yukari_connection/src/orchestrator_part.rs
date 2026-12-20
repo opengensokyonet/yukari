@@ -16,6 +16,7 @@ use nitori_driver::{
     need::{Pos, View},
     nitori_hetero::list::List0,
 };
+use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     connection_driver::{FindPartRetained, PartKeeps, RetainPart, Retained},
     dispatch::FrameFieldsErrorPart,
@@ -31,7 +32,6 @@ use sakuya_connection::{
         Choices, HostOf,
         events::SharedEventsPart,
         parameters::{PartSlots, RememberedParameterLimits},
-        socket_link_connector::SocketLinkConnector,
     },
 };
 use sakuya_connection_multipath::{MultipathChoices, Part as MultipathPart, paths::PathAdmissions};
@@ -49,11 +49,7 @@ use yukari_address::{
     published::PublishedCandidateAddresses,
 };
 
-use crate::{
-    Part,
-    local_addr::{FromSocketAddr, LocalSocketAddr},
-    policy::OrchestratorConfig,
-};
+use crate::{Part, local_addr::LocalSocketAddr, policy::OrchestratorConfig};
 
 #[nitori_driver::reexport_declarations(CallKind)]
 pub use client_call::ClientOrchestratorCallWithNeeds;
@@ -146,7 +142,8 @@ pub type PublishedCandidateAddressesOf<T> =
 /// `sakuya_endpoint_v1::part::PassThroughPart<OrchestratorPart>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YukariOrchestratorArgs<N, E, P> {
-    config: OrchestratorConfig,
+    /// The client's timing; an entity has none.
+    config: Option<OrchestratorConfig>,
     network_changes: N,
     external_lookup: E,
     published_addresses: P,
@@ -160,7 +157,7 @@ impl<N, E> YukariOrchestratorArgs<N, E, ()> {
         external_lookup: E,
     ) -> Self {
         Self {
-            config,
+            config: Some(config),
             network_changes,
             external_lookup,
             published_addresses: (),
@@ -172,7 +169,7 @@ impl<P> YukariOrchestratorArgs<(), (), P> {
     /// Creates orchestrator arguments for an entity (server) connection.
     pub const fn entity(published_addresses: P) -> Self {
         Self {
-            config: OrchestratorConfig::standard(),
+            config: None,
             network_changes: (),
             external_lookup: (),
             published_addresses,
@@ -181,9 +178,10 @@ impl<P> YukariOrchestratorArgs<(), (), P> {
 }
 
 impl<N, E, P> YukariOrchestratorArgs<N, E, P> {
-    /// Returns the client orchestrator configuration.
-    pub const fn config(&self) -> &OrchestratorConfig {
-        &self.config
+    /// Returns the client orchestrator configuration; entity arguments have
+    /// none.
+    pub const fn config(&self) -> Option<&OrchestratorConfig> {
+        self.config.as_ref()
     }
 
     /// Returns the local network change source.
@@ -398,9 +396,11 @@ nitori_driver::part! {
         T: Choices<
             Host: MultipathChoices + YukariOrchestratorChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr + FromSocketAddr, Peer: LocalSocketAddr>,
+            Link: Link<
+                Local: LocalSocketAddr + Sum + 'static,
+                Peer: LocalSocketAddr + Sum + 'static,
+            >,
         >,
-        T::SocketLinkConnector: SocketLinkConnector<T::Link>,
         P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
             + PartStarts<T, P>
             + ConnectionErrorsOf

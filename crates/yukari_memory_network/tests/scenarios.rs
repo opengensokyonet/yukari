@@ -5,6 +5,7 @@ mod common;
 mod scenarios {
     pub mod steps;
 
+    mod binding_ends;
     mod contracts;
     mod determinism;
     mod external_address;

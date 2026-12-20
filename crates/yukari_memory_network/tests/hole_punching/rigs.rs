@@ -50,7 +50,7 @@ use super::{
         client_crypto_capacities, client_tickets, endpoint_config, max_candidates, path_budget,
         retry_policy, server_crypto_capacities, target, thresholds, v1_config,
     },
-    harness::{PunchRig, RigConfig, within},
+    harness::{PunchRig, RigConfig, spawn_binding_driver, within},
 };
 use crate::common::TestForwarder;
 
@@ -113,7 +113,7 @@ macro_rules! finish_rig_connect {
             let (_, driver) = $server_endpoint
                 .add_accepting_binding(binding.clone(), BindingDeclarations::default())
                 .unwrap();
-            $tasks.push(tokio::task::spawn_local(driver));
+            $tasks.push(spawn_binding_driver(driver));
         }
         let mut incoming = $server_endpoint.incoming();
 
@@ -128,7 +128,7 @@ macro_rules! finish_rig_connect {
         let client_handle = Rc::new(client_handle);
         $tasks.push(tokio::task::spawn_local($server_reflow));
         $tasks.push(tokio::task::spawn_local($client_reflow));
-        $tasks.push(tokio::task::spawn_local(client_driver));
+        $tasks.push(spawn_binding_driver(client_driver));
 
         let outgoing = within(
             "client takes initial link",
