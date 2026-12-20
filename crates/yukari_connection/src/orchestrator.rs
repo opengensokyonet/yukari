@@ -15,10 +15,10 @@ use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
 use yukari_wire::frame::pair_path::PairAddresses;
 use yukari_wire::reachability::Reachability;
 
-use crate::candidate_table::CandidateTable;
+use crate::candidate_table::{CandidateEntry, CandidateTable};
 use crate::pairing::ClientPairingCore;
 use crate::policy::{AddressFilterPolicy, OrchestratorConfig, select_pair_addresses};
-use crate::quota::ProbeTokenBucket;
+use crate::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 
 /// Local socket address paired with the external addresses observed for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +84,14 @@ struct ActiveDirectPath<I> {
     entity_addr: Option<SocketAddr>,
     last_new_ack_at: I,
     last_ping_sent_at: Option<I>,
+}
+
+struct PairSelection<'a> {
+    pairing: &'a ClientPairingCore,
+    filter: AddressFilterPolicy,
+    locals: &'a [LocalSocketInfo],
+    available_bytes: u64,
+    quota_config: ProbeQuotaConfig,
 }
 
 /// Client-side orchestrator for pairing attempts, exponential retry backoff,
@@ -419,9 +427,42 @@ where
 
         sorted.sort_by_key(|entry| (orchestrator_priority(entry.reachability), entry.address));
 
-        let prepaid = quota.config().prepaid_per_probe();
-        let mut virtual_tokens = quota.available_bytes_with(now, &mut checked_add);
-        let filter = *address_filter;
+        let selection = PairSelection {
+            pairing,
+            filter: *address_filter,
+            locals,
+            available_bytes: quota.available_bytes_with(now, &mut checked_add),
+            quota_config: *quota.config(),
+        };
+        if let Some(remaining) = self.select_pairs(now, &sorted, selection, &mut actions) {
+            self.quota_wait_until = quota.next_refill_at_with(&mut checked_add).or_else(|| {
+                (remaining < quota.config().capacity())
+                    .then(|| checked_add(now, quota.config().refill_interval()))
+                    .flatten()
+            });
+        }
+
+        actions
+    }
+
+    // Return the projected balance only when quota deferred an eligible pair.
+    // The mechanism checks and charges each attempt when it actually starts.
+    fn select_pairs(
+        &self,
+        now: I,
+        sorted: &[CandidateEntry],
+        selection: PairSelection<'_>,
+        actions: &mut Vec<ClientOrchestratorAction>,
+    ) -> Option<u64> {
+        let PairSelection {
+            pairing,
+            filter,
+            locals,
+            available_bytes,
+            quota_config,
+        } = selection;
+        let prepaid = quota_config.prepaid_per_probe();
+        let mut virtual_tokens = available_bytes;
         let mut deferred_by_quota = false;
 
         for entry in sorted {
@@ -461,10 +502,7 @@ where
                 continue;
             };
 
-            let reserve = quota
-                .config()
-                .reserve()
-                .for_reachability(entry.reachability);
+            let reserve = quota_config.reserve().for_reachability(entry.reachability);
             let Some(after_virtual) = virtual_tokens.checked_sub(prepaid) else {
                 deferred_by_quota = true;
                 continue;
@@ -483,15 +521,7 @@ where
             });
         }
 
-        if deferred_by_quota {
-            self.quota_wait_until = quota.next_refill_at_with(&mut checked_add).or_else(|| {
-                (virtual_tokens < quota.config().capacity())
-                    .then(|| checked_add(now, quota.config().refill_interval()))
-                    .flatten()
-            });
-        }
-
-        actions
+        deferred_by_quota.then_some(virtual_tokens)
     }
 
     /// Returns the earliest upcoming timer deadline across debounce, pending

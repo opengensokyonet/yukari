@@ -3,6 +3,43 @@ use sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR;
 use super::*;
 
 #[test]
+fn keepalive_precedes_pair_selection_when_quota_refills_at_the_same_instant() {
+    let clock = TestClock::default();
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    let path = PathId::new(1);
+    orch.on_pair_started(path, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
+    orch.on_path_validated(path, TestInstant::ZERO);
+
+    let mut candidates = CandidateTable::new(max_candidates());
+    candidates
+        .apply_candidate(&cand_frame(Reachability::Punch, 0, 1, "203.0.113.10:5000"))
+        .unwrap();
+    let pairing = ClientPairingCore::new();
+    let start = TestInstant::from_secs(5);
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), start);
+    while quota
+        .try_charge_client(&clock, start, Reachability::Punch)
+        .is_ok()
+    {}
+    assert!(poll(&mut orch, &clock, start, &candidates, &pairing, &mut quota).is_empty());
+
+    let due = TestInstant::from_secs(10);
+    assert_eq!(orch.next_deadline(&clock), Some(due));
+    let mut refilled = quota.clone();
+    refilled.refill(&clock, due);
+    let actions = poll(&mut orch, &clock, due, &candidates, &pairing, &mut quota);
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            ClientOrchestratorAction::PingPath { path_id },
+            ClientOrchestratorAction::StartPair { .. }
+        ] if *path_id == path
+    ));
+    assert_eq!(quota, refilled);
+    assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(20)));
+}
+
+#[test]
 fn keepalive_10s_consent_30s_and_new_ack_reset() {
     let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
