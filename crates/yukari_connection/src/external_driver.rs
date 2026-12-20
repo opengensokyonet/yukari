@@ -4,6 +4,8 @@
 use core::{
     future::{Future, poll_fn},
     net::SocketAddr,
+    ops::ControlFlow,
+    pin::{Pin, pin},
     task::{Poll, Waker},
     time::Duration,
 };
@@ -57,8 +59,8 @@ use crate::{
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
     orchestrator_bridge::{
-        WaitOutcome, await_with_close_watch, collect_external_addresses,
-        collect_published_candidates, wait_client_triggers, wait_entity_triggers,
+        WaitOutcome, collect_external_addresses, collect_published_candidates,
+        wait_client_triggers, wait_entity_triggers,
     },
     policy::OrchestratorConfig,
 };
@@ -342,6 +344,34 @@ enum PairOutcome<I> {
     Closed,
 }
 
+// Carry the exact candidate that led to a link request. A subsequent
+// snapshot can contain a different generation at the same address.
+struct PairLink<L, E> {
+    addresses: PairAddresses,
+    reachability: Reachability,
+    generation: VarInt,
+    result: Result<L, E>,
+}
+
+// A timer, network change or connection event interrupts this wait, not
+// the request for a link. Keep the request pinned in its caller.
+async fn wait_for_client_work<F: Future>(
+    mut connecting: Option<Pin<&mut F>>,
+    changes: impl Future<Output = WaitOutcome>,
+) -> ControlFlow<WaitOutcome, F::Output> {
+    let mut changes = pin!(changes);
+    poll_fn(|cx| {
+        if let Poll::Ready(change) = changes.as_mut().poll(cx) {
+            return Poll::Ready(ControlFlow::Break(change));
+        }
+        match &mut connecting {
+            Some(attempt) => attempt.as_mut().poll(cx).map(ControlFlow::Continue),
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
 fn with_client_clock<S>(
     handle: &ConnectionHandle<S>,
     f: impl FnOnce(
@@ -454,8 +484,9 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 
     let mut orchestrator = ClientOrchestrator::new(config);
     let mut last_network_epoch = network_changes.network_epoch();
+    let mut connecting = pin!(None);
 
-    loop {
+    'refresh: loop {
         let seen_epoch = network_changes.network_epoch();
         let network_changed = seen_epoch != last_network_epoch;
         last_network_epoch = seen_epoch;
@@ -474,7 +505,7 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 
         let collected = collect_external_addresses::<AL>(&external_lookup, &local_addrs);
 
-        let Some(Some(actions)) = lend_client_open(&handle, |guard| {
+        let Some(Some(mut actions)) = lend_client_open(&handle, |guard| {
             if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled()) {
                 return None;
             }
@@ -493,34 +524,96 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
             }
         }
 
-        for action in actions {
-            let ClientOrchestratorAction::StartPair {
-                addresses,
-                local,
-                reachability,
-                generation,
-            } = action
-            else {
-                continue;
-            };
-
-            let connect_fut = connect(local, addresses.entity());
-            let link_result = await_with_close_watch(connect_fut, |waker| {
-                lend_client_open(&handle, |guard| {
-                    if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled()) {
-                        return false;
-                    }
-                    DriverOf::<S>::client_register_waker(guard, waker);
-                    true
+        // Try one pair at a time in selection order. If a timer or a
+        // change brought us here, finish the outstanding request first.
+        actions.reverse();
+        loop {
+            let resuming = connecting.is_some();
+            if !resuming {
+                while let Some(action) = actions.pop() {
+                    let ClientOrchestratorAction::StartPair {
+                        addresses,
+                        local,
+                        reachability,
+                        generation,
+                    } = action
+                    else {
+                        continue;
+                    };
+                    let request = connect(local, addresses.entity());
+                    connecting.set(Some(async move {
+                        PairLink {
+                            addresses,
+                            reachability,
+                            generation,
+                            result: request.await,
+                        }
+                    }));
+                    break;
+                }
+            }
+            let Some(sleep) =
+                handle.lend_connection::<Clock<ClockOf<S>>, (), _>(|loan| match loan {
+                    ConnectionLoan::Live(clock) => Some(
+                        orchestrator
+                            .next_deadline_with(|at, by| clock.checked_add(at, by))
+                            .map(|deadline| clock.sleep_until(deadline)),
+                    ),
+                    ConnectionLoan::Ended(_) => None,
                 })
-                .unwrap_or(false)
-            })
-            .await;
-
-            let Some(link_result) = link_result else {
+            else {
                 return;
             };
-            let Ok(link) = link_result else {
+
+            let changes = wait_client_triggers::<AL, _, _, _>(
+                &network_changes,
+                seen_epoch,
+                &external_lookup,
+                &collected.versions,
+                sleep,
+                |waker| {
+                    let Some(poll) = lend_client_open(&handle, |guard| {
+                        if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled())
+                        {
+                            return Poll::Ready(WaitOutcome::Stop);
+                        }
+                        if DriverOf::<S>::client_has_events(guard)
+                            || DriverOf::<S>::client_observer_epoch(guard) != seen_observer_epoch
+                        {
+                            return Poll::Ready(WaitOutcome::Continue);
+                        }
+                        DriverOf::<S>::client_register_waker(guard, waker);
+                        Poll::Pending
+                    }) else {
+                        return Poll::Ready(WaitOutcome::Stop);
+                    };
+                    poll
+                },
+            );
+            let PairLink {
+                addresses,
+                reachability,
+                generation,
+                result,
+            } = match wait_for_client_work(connecting.as_mut().as_pin_mut(), changes).await {
+                ControlFlow::Break(WaitOutcome::Stop) => return,
+                ControlFlow::Break(WaitOutcome::Continue) => continue 'refresh,
+                ControlFlow::Continue(link) => link,
+            };
+            connecting.set(None);
+            if resuming {
+                // The refreshed selection may still contain this attempt.
+                actions.retain(|action| {
+                    !matches!(action,
+                        ClientOrchestratorAction::StartPair {
+                            addresses: other,
+                            generation: other_generation,
+                            ..
+                        } if other.entity() == addresses.entity() && *other_generation == generation
+                    )
+                });
+            }
+            let Ok(link) = result else {
                 if !with_client_clock(&handle, |clock, now| {
                     orchestrator.on_pair_start_failed_with(addresses.entity(), now, |at, by| {
                         clock.checked_add(at, by)
@@ -595,7 +688,7 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                         return;
                     }
                 }
-                PairOutcome::Blocked => break,
+                PairOutcome::Blocked => actions.clear(),
                 PairOutcome::Failed => {
                     if !with_client_clock(&handle, |clock, now| {
                         orchestrator.on_pair_start_failed_with(
@@ -609,47 +702,6 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                 }
                 PairOutcome::Skipped => {}
             }
-        }
-
-        let Some(sleep) = handle.lend_connection::<Clock<ClockOf<S>>, (), _>(|loan| match loan {
-            ConnectionLoan::Live(clock) => Some(
-                orchestrator
-                    .next_deadline_with(|at, by| clock.checked_add(at, by))
-                    .map(|deadline| clock.sleep_until(deadline)),
-            ),
-            ConnectionLoan::Ended(_) => None,
-        }) else {
-            return;
-        };
-
-        let outcome = wait_client_triggers::<AL, _, _, _>(
-            &network_changes,
-            seen_epoch,
-            &external_lookup,
-            &collected.versions,
-            sleep,
-            |waker| {
-                let Some(poll) = lend_client_open(&handle, |guard| {
-                    if !DriverOf::<S>::client_negotiation(guard).is_some_and(|n| n.is_enabled()) {
-                        return Poll::Ready(WaitOutcome::Stop);
-                    }
-                    if DriverOf::<S>::client_has_events(guard)
-                        || DriverOf::<S>::client_observer_epoch(guard) != seen_observer_epoch
-                    {
-                        return Poll::Ready(WaitOutcome::Continue);
-                    }
-                    DriverOf::<S>::client_register_waker(guard, waker);
-                    Poll::Pending
-                }) else {
-                    return Poll::Ready(WaitOutcome::Stop);
-                };
-                poll
-            },
-        )
-        .await;
-
-        if outcome == WaitOutcome::Stop {
-            return;
         }
     }
 }

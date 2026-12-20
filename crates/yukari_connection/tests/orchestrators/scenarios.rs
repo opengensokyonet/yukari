@@ -281,8 +281,14 @@ fn builtin_orchestrator_part_auto_pairs_keepalives_and_abandons_after_consent_ti
     });
 }
 
+mod pending_connect;
+
 #[test]
 fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
+    external_driver_case(None);
+}
+
+fn external_driver_case(case: Option<pending_connect::Case>) {
     run(async {
         let server_addr = addr("198.51.100.1:443");
         let server_addr_2 = addr("198.51.100.2:443");
@@ -352,6 +358,16 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             spawn_binding_driver(client_binding_driver),
         ];
 
+        if let Some(address) = case
+            .as_ref()
+            .and_then(pending_connect::Case::second_address)
+        {
+            let (_, driver) = server_endpoint
+                .add_accepting_binding(net.bind(address), BindingDeclarations::default())
+                .unwrap();
+            tasks.push(spawn_binding_driver(driver));
+        }
+
         let outgoing = within(
             "client takes initial link",
             client_handle.connect(server_addr, target()),
@@ -389,6 +405,7 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             server_table.reader.clone(),
         ));
         let connect_handle = Rc::clone(&client_handle);
+        let gate = case.clone();
         let client_orch_task = tokio::task::spawn_local(drive_client_orchestrator(
             client_conn.clone(),
             OrchestratorConfig::standard(),
@@ -397,7 +414,11 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             move |local, peer| {
                 assert_eq!(local, client_addr);
                 let handle = Rc::clone(&connect_handle);
+                let gate = gate.clone();
                 async move {
+                    if let Some(gate) = gate {
+                        gate.before_connect(peer).await;
+                    }
                     handle
                         .connect(peer, target())
                         .await
@@ -415,16 +436,28 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
             .await
             .unwrap();
 
-        verify_auto_pair_keepalive_and_consent_abandon(
-            &net,
-            server_addr_2,
-            blackhole,
-            &server_table,
-            &server_state,
-            &client_state,
-            "external driver",
-        )
-        .await;
+        if let Some(case) = &case {
+            case.verify(
+                &net,
+                server_addr_2,
+                blackhole,
+                &server_table,
+                &server_state,
+                &client_state,
+            )
+            .await;
+        } else {
+            verify_auto_pair_keepalive_and_consent_abandon(
+                &net,
+                server_addr_2,
+                blackhole,
+                &server_table,
+                &server_state,
+                &client_state,
+                "external driver",
+            )
+            .await;
+        }
 
         client_conn.close(AppClose(0));
         let _ = within("client closed", client_conn.closed()).await;
@@ -433,6 +466,9 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
         client_endpoint.close();
         for task in tasks {
             within("task ended", task).await.unwrap();
+        }
+        if let Some(case) = case {
+            case.verify_finished();
         }
     });
 }
