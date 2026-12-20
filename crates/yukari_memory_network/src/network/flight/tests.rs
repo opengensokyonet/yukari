@@ -75,14 +75,13 @@ async fn a_nat_with_no_external_port_left_drops_the_datagram_for_it() {
     let client = net
         .bind(client_host, address(home, "192.168.1.10"), 40000)
         .expect("a socket");
-    {
-        let mut state = net.shared.lock();
+    net.shared.with(|state| {
         let now = state.now;
         state
             .gateway_mut(gateway)
             .expect("a gateway")
             .hold_every_external_port(now);
-    }
+    });
     client.send_to(b"x", server.local_addr()).expect("sent");
     assert_eq!(server.try_recv_from().expect("bound"), None);
     let fates = net.fates();
@@ -117,11 +116,10 @@ async fn forwarders_that_send_to_each_other_stop_at_the_limit() {
     let _second = net
         .bind_forwarder(second_host, address(internet, "192.0.2.2"), 443)
         .expect("a forwarder");
-    {
+    net.shared.with(|state| {
         // each has the other as its entity and as its client, which the
         // datagrams that can be sent bring about only by a contrived
         // reuse of expired mappings
-        let mut state = net.shared.lock();
         for (at, other) in [(first_at, second_at), (second_at, first_at)] {
             let entry = state.ports.get_mut(&(internet, at)).expect("a forwarder");
             entry.owner = PortOwner::Forwarder(ForwarderState::with_sides(other, other));
@@ -136,7 +134,7 @@ async fn forwarders_that_send_to_each_other_stop_at_the_limit() {
             first_at,
             Bytes::from_static(b"round"),
         );
-    }
+    });
     let fates = net.fates();
     let delivered = fates
         .iter()

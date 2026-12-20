@@ -76,12 +76,13 @@ impl<C: MonotonicClock> Forwarder<C> {
     }
 
     fn side(&self, side: impl FnOnce(&ForwarderState) -> Option<SocketAddr>) -> Option<SocketAddr> {
-        let state = self.shared.lock();
-        let entry = state.ports.get(&(self.realm, self.local))?;
-        match &entry.owner {
-            PortOwner::Forwarder(forwarder) if entry.id == self.id => side(forwarder),
-            _ => None,
-        }
+        self.shared.with(|state| {
+            let entry = state.ports.get(&(self.realm, self.local))?;
+            match &entry.owner {
+                PortOwner::Forwarder(forwarder) if entry.id == self.id => side(forwarder),
+                _ => None,
+            }
+        })
     }
 
     /// The address of the entity, the side that accepts the connection, as the
@@ -100,10 +101,11 @@ impl<C: MonotonicClock> Forwarder<C> {
 
 impl<C: MonotonicClock> Drop for Forwarder<C> {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        let key = (self.realm, self.local);
-        if state.ports.get(&key).is_some_and(|e| e.id == self.id) {
-            state.ports.remove(&key);
-        }
+        self.shared.with(|state| {
+            let key = (self.realm, self.local);
+            if state.ports.get(&key).is_some_and(|e| e.id == self.id) {
+                state.ports.remove(&key);
+            }
+        })
     }
 }

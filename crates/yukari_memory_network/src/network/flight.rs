@@ -115,7 +115,7 @@ impl State {
     }
 
     /// Makes every hop that happens at `now` or before, in the order of
-    /// their times, and wakes the watchers if there was one.
+    /// their times, and schedules notifications if there was one.
     pub(crate) fn advance(&mut self, now: Duration) {
         self.now = now;
         let mut moved = false;
@@ -127,7 +127,7 @@ impl State {
             moved = true;
         }
         if moved {
-            self.wake_watchers();
+            self.notify_watchers();
         }
     }
 
@@ -144,7 +144,7 @@ impl State {
         let now = self.now;
         self.launch(origin, now, source, destination, payload, 0);
         self.advance(now);
-        self.wake_watchers();
+        self.notify_watchers();
     }
 
     fn launch(

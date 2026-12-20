@@ -5,7 +5,7 @@ use core::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 use std::sync::Arc;
 
@@ -14,10 +14,10 @@ use snafu::{ResultExt, Snafu};
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 
 use crate::{
-    network::Peek,
+    network::{Peek, State},
     realm::AddressVersionMismatchError,
     socket_link::{BindingEndedError, BindingShared, SocketLink, SocketLinkBinding},
-    wait::DueSleep,
+    wait::{Step, Wait},
 };
 
 /// Failures of [`SocketLinkBinding::external_address_source`] and
@@ -72,23 +72,17 @@ pub struct SocketExternalAddressSource<C: MonotonicClock + 'static> {
 }
 
 impl<C: MonotonicClock + 'static> BindingShared<C> {
-    fn watch_external_address(
+    fn peek_external_address(
         &self,
+        network: &mut State,
         observer: SocketAddr,
-        waker: Option<&Waker>,
     ) -> Result<Peek, ExternalAddressWatchError> {
         use external_address_watch_error::*;
 
-        let mut network = self.socket().network().lock();
-        self.check_live(&network).context(BindingEndedSnafu)?;
-        let peek = self
-            .socket()
-            .peek_external_address(&mut network, observer)
-            .context(ObserverVersionMismatchSnafu)?;
-        if let Some(waker) = waker {
-            network.watch(waker);
-        }
-        Ok(peek)
+        self.check_live(network).context(BindingEndedSnafu)?;
+        self.socket()
+            .peek_external_address(network, observer)
+            .context(ObserverVersionMismatchSnafu)
     }
 }
 
@@ -104,7 +98,10 @@ impl<C: MonotonicClock + 'static> SocketLinkBinding<C> {
         observer: SocketAddr,
     ) -> Result<SocketExternalAddressSource<C>, ExternalAddressWatchError> {
         let binding = self.shared();
-        binding.watch_external_address(observer, None)?;
+        binding
+            .socket()
+            .network()
+            .with(|state| binding.peek_external_address(state, observer))?;
         Ok(SocketExternalAddressSource {
             binding,
             observer,
@@ -132,7 +129,7 @@ impl<C: MonotonicClock + 'static> ExternalAddressSource<SocketLink<C>>
     fn next_change(&mut self) -> NextExternalAddressChange<'_, C> {
         NextExternalAddressChange {
             source: self,
-            sleep: DueSleep::new(),
+            wait: Wait::new(),
         }
     }
 }
@@ -143,7 +140,7 @@ impl<C: MonotonicClock + 'static> ExternalAddressSource<SocketLink<C>>
 /// first mapping on the way to expire.
 pub struct NextExternalAddressChange<'a, C: MonotonicClock + 'static> {
     source: &'a mut SocketExternalAddressSource<C>,
-    sleep: DueSleep<C>,
+    wait: Wait<C>,
 }
 
 impl<C: MonotonicClock + 'static> Future for NextExternalAddressChange<'_, C> {
@@ -151,35 +148,28 @@ impl<C: MonotonicClock + 'static> Future for NextExternalAddressChange<'_, C> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        loop {
-            let socket = this.source.binding.socket();
-            let peeked = this
-                .source
+        let source = &mut *this.source;
+        let socket = source.binding.socket();
+        this.wait.poll(socket.network(), cx, |network| {
+            let peeked = source
                 .binding
-                .watch_external_address(this.source.observer, Some(cx.waker()))?;
+                .peek_external_address(network, source.observer)?;
             let held = peeked.mapped;
             let current = held.map(|held| held.address);
-            if current != this.source.reported {
-                this.source.reported = current;
+            if current != source.reported {
+                source.reported = current;
                 let local = socket.local_addr();
-                return Poll::Ready(Ok(match current {
+                return Ok(Step::Ready(match current {
                     Some(external) => ExternalAddressChange::Observed { local, external },
                     None => ExternalAddressChange::Lost { local },
                 }));
             }
-            // a hop of a datagram on its way may make or refresh a mapping
-            // before the first one on the way expires
+            // A hop may make or refresh a mapping before the first one expires.
             let until = [held.and_then(|held| held.valid_until), peeked.next_event]
                 .into_iter()
                 .flatten()
                 .min();
-            if this
-                .sleep
-                .poll_until(socket.network(), until, cx)
-                .is_pending()
-            {
-                return Poll::Pending;
-            }
-        }
+            Ok(Step::Wait(until))
+        })
     }
 }

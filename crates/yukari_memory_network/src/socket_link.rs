@@ -4,12 +4,13 @@
 mod binding;
 mod end;
 mod link;
+#[cfg(test)]
+mod tests;
 
 use core::{net::SocketAddr, time::Duration};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
-    task::Waker,
 };
 
 use bytes::BytesMut;
@@ -23,7 +24,8 @@ pub use self::{
 };
 use crate::{
     network::State,
-    socket::{AddressRemovedError, Socket, Step},
+    socket::{AddressRemovedError, Socket},
+    wait::Step,
 };
 
 /// The limit a link reports for the size of its datagrams: Ethernet's 1500
@@ -71,18 +73,10 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         &self.socket
     }
 
-    /// Why the binding has ended, if it has; when it has not, makes `waker`,
-    /// if given, wake when it may have, which is when the network changes or
-    /// the holder ends the binding.
-    fn end_reason(&self, waker: Option<&Waker>) -> Option<BindingEndedError> {
-        let mut state = self.socket.network().lock();
-        if let Err(reason) = self.check_live(&state) {
-            return Some(reason);
-        }
-        if let Some(waker) = waker {
-            state.watch(waker);
-        }
-        None
+    fn end_reason(&self) -> Option<BindingEndedError> {
+        self.socket
+            .network()
+            .with(|state| self.check_live(state).err())
     }
 
     /// Checks the binding in the same network state as the operation that
@@ -106,42 +100,31 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// Ends the binding as its holder asks, unless it has ended, and wakes
     /// what waits on it.
     fn end_by_holder(&self) {
-        // As in pump, take the binding lock before the network lock. No
-        // datagram or new link can be queued while the listener is removed.
-        let mut binding = lock(&self.state);
-        let watchers = {
-            let mut network = self.socket.network().lock();
-            if self.socket.release(&mut network) {
+        self.socket.network().with(|network| {
+            if self.socket.release(network) {
                 self.end.get_or_init(|| BindingEndedError::Requested);
-                network.take_watchers()
+                network.notify_watchers();
             } else {
-                // Removal or a previous end already woke the waiters.
                 self.address_removed();
-                Vec::new()
             }
-        };
-        binding.unaccepted.clear();
-        for link in binding.links.values().filter_map(Weak::upgrade) {
-            lock(&link.queue).clear();
-        }
-        binding.links.clear();
-        drop(binding);
-        watchers.into_iter().for_each(Waker::wake);
+            let mut binding = lock(&self.state);
+            binding.unaccepted.clear();
+            for link in binding.links.values().filter_map(Weak::upgrade) {
+                lock(&link.queue).clear();
+            }
+            binding.links.clear();
+        });
     }
 
-    /// Takes every datagram that came to the socket and gives each to the
-    /// link of its peer, making a link where a peer has none alive; when
-    /// `waker` is given, it wakes when the network next changes or the
-    /// binding ends. The time of the next hop of any datagram in the network,
-    /// if there is one: a datagram for the socket may come then. It gives the
-    /// end of the binding once it has ended.
+    /// Give every datagram due to its peer's link and return the time of
+    /// the next hop, if any. The caller holds the network and binding locks.
     fn pump(
         &self,
+        network: &mut State,
         state: &mut BindingState,
-        waker: Option<&Waker>,
     ) -> Result<Option<Duration>, BindingEndedError> {
         loop {
-            match self.socket.poll_step(waker) {
+            match self.socket.step_in(network) {
                 Err(_) => return Err(self.address_removed()),
                 Ok(Step::Ready(datagram)) => {
                     let payload = datagram
@@ -162,16 +145,18 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// before are taken first, so they belong to the link a peer without one
     /// got.
     fn link_to(&self, peer: SocketAddr) -> Result<Arc<LinkShared>, BindingEndedError> {
-        let mut state = lock(&self.state);
-        self.pump(&mut state, None)?;
-        let link = match state.links.get(&peer).and_then(Weak::upgrade) {
-            Some(link) => link,
-            None => self.new_link(&mut state, peer),
-        };
-        state
-            .unaccepted
-            .retain(|waiting| !Arc::ptr_eq(waiting, &link));
-        Ok(link)
+        self.socket.network().with(|network| {
+            let mut state = lock(&self.state);
+            self.pump(network, &mut state)?;
+            let link = match state.links.get(&peer).and_then(Weak::upgrade) {
+                Some(link) => link,
+                None => self.new_link(&mut state, peer),
+            };
+            state
+                .unaccepted
+                .retain(|waiting| !Arc::ptr_eq(waiting, &link));
+            Ok(link)
+        })
     }
 
     /// The link a datagram from `peer` goes to: the live one, or a new one

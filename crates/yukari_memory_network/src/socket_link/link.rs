@@ -22,7 +22,10 @@ use super::{
     BindingEndedError, BindingShared, LinkShared, SOCKET_LINK_MAX_DATAGRAM_SIZE, SocketLinkEnded,
     lock,
 };
-use crate::{socket::SendError, wait::DueSleep};
+use crate::{
+    socket::SendError,
+    wait::{Step, Wait},
+};
 
 /// A link of a [`SocketLinkBinding`](super::SocketLinkBinding): the
 /// datagrams between its socket and one peer address. A clone is another
@@ -120,14 +123,12 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
     fn recv(&self) -> SocketLinkRecv<'_, C> {
         SocketLinkRecv {
             link: self,
-            sleep: DueSleep::new(),
+            wait: Wait::new(),
         }
     }
 
     fn ended(&self) -> SocketLinkEnded<C> {
-        SocketLinkEnded {
-            binding: Arc::clone(&self.binding),
-        }
+        SocketLinkEnded::new(Arc::clone(&self.binding))
     }
 
     /// The link from this link's socket to `peer`, ready at once: the live
@@ -144,7 +145,7 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
 
     fn send<'a>(&self, batch: &'a [OutgoingDatagram<'a>]) -> Self::Send<'a> {
         let peer = self.shared.id.peer;
-        if let Some(source) = self.binding.end_reason(None) {
+        if let Some(source) = self.binding.end_reason() {
             return core::future::ready(Err(SocketLinkSendError::Ended { source }));
         }
         let mut count = 0_usize;
@@ -206,7 +207,7 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
 /// next hop of a datagram in the network, when one may come.
 pub struct SocketLinkRecv<'a, C: MonotonicClock + 'static> {
     link: &'a SocketLink<C>,
-    sleep: DueSleep<C>,
+    wait: Wait<C>,
 }
 
 impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
@@ -215,32 +216,24 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let binding = &this.link.binding;
-        loop {
-            let mut state = lock(&binding.state);
-            let due = match binding.pump(&mut state, Some(cx.waker())) {
-                Ok(due) => due,
-                Err(error) => {
-                    // the link has ended: what it still held is gone
-                    lock(&this.link.shared.queue).clear();
-                    return Poll::Ready(Err(error));
-                }
-            };
-            let payload = lock(&this.link.shared.queue).pop_front();
-            drop(state);
-            if let Some(payload) = payload {
+        this.wait
+            .poll(binding.socket.network(), cx, |network| {
+                let mut state = lock(&binding.state);
+                let due = match binding.pump(network, &mut state) {
+                    Ok(due) => due,
+                    Err(error) => {
+                        lock(&this.link.shared.queue).clear();
+                        return Err(error);
+                    }
+                };
+                Ok(match lock(&this.link.shared.queue).pop_front() {
+                    Some(payload) => Step::Ready(payload),
+                    None => Step::Wait(due),
+                })
+            })
+            .map_ok(|payload| {
                 let at = binding.socket.network().clock.now();
-                return Poll::Ready(Ok(ReceivedDatagram::new(
-                    payload,
-                    ArrivalFacts::new(this.link.clone(), at, None),
-                )));
-            }
-            if this
-                .sleep
-                .poll_until(binding.socket.network(), due, cx)
-                .is_pending()
-            {
-                return Poll::Pending;
-            }
-        }
+                ReceivedDatagram::new(payload, ArrivalFacts::new(this.link.clone(), at, None))
+            })
     }
 }

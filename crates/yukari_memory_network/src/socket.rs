@@ -1,11 +1,6 @@
 //! Sockets: where hosts send and receive datagrams.
 
-use core::{
-    future::poll_fn,
-    net::SocketAddr,
-    task::{Poll, Waker},
-    time::Duration,
-};
+use core::{future::poll_fn, net::SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,7 +13,7 @@ use crate::{
     host::{HostId, UnknownHostError},
     network::{Network, Origin, Peek, PortEntry, PortOwner, Shared, SocketQueue, State},
     realm::{AddressVersionMismatchError, IpVersion, RealmAddress, RealmId},
-    wait::DueSleep,
+    wait::{Step, Wait},
 };
 
 /// A datagram a socket received.
@@ -206,7 +201,9 @@ impl<C: MonotonicClock> Network<C> {
         port: u16,
     ) -> Result<Socket<C>, BindError> {
         let owner = PortOwner::Socket(SocketQueue::default());
-        let (local, id) = self.shared.lock().claim(host, address, port, owner)?;
+        let (local, id) = self
+            .shared
+            .with(|state| state.claim(host, address, port, owner))?;
         Ok(Socket {
             shared: Arc::clone(&self.shared),
             host,
@@ -225,7 +222,9 @@ impl<C: MonotonicClock> Network<C> {
         port: u16,
     ) -> Result<Forwarder<C>, BindError> {
         let owner = PortOwner::Forwarder(ForwarderState::default());
-        let (local, id) = self.shared.lock().claim(host, address, port, owner)?;
+        let (local, id) = self
+            .shared
+            .with(|state| state.claim(host, address, port, owner))?;
         Ok(Forwarder {
             shared: Arc::clone(&self.shared),
             realm: address.realm,
@@ -247,14 +246,6 @@ pub struct Socket<C: MonotonicClock> {
     id: u64,
 }
 
-/// What a look at the queue of a socket finds.
-pub(crate) enum Step {
-    Ready(Datagram),
-    /// No datagram has come; the next hop of a datagram on its way in the
-    /// network is at the time given, if there is one, and may bring one.
-    Wait(Option<Duration>),
-}
-
 impl<C: MonotonicClock> Socket<C> {
     /// The address of the socket in its realm.
     pub fn local_addr(&self) -> SocketAddr {
@@ -268,7 +259,8 @@ impl<C: MonotonicClock> Socket<C> {
 
     /// The IP version of the socket's realm.
     pub(crate) fn realm_version(&self) -> IpVersion {
-        self.shared.lock().realms[self.realm.0 as usize]
+        self.shared
+            .with(|state| state.realms[self.realm.0 as usize])
     }
 
     /// The host of the socket.
@@ -289,32 +281,21 @@ impl<C: MonotonicClock> Socket<C> {
     /// network](Network::fates) does.
     pub fn send_to(&self, payload: &[u8], destination: SocketAddr) -> Result<(), SendError> {
         use send_error::*;
-        let mut state = self.shared.lock();
-        state
-            .check_listening(self.realm, self.local, self.id)
-            .context(AddressRemovedSnafu)?;
-        state
-            .check_version(self.realm, destination)
-            .context(DestinationVersionMismatchSnafu)?;
-        state.send(
-            self.origin(),
-            self.local,
-            destination,
-            Bytes::copy_from_slice(payload),
-        );
-        Ok(())
-    }
-
-    /// What the queue of the socket has now, with every hop due made, and
-    /// makes `waker`, if given, wake when the network next changes, so that
-    /// a datagram sent after the look wakes it.
-    pub(crate) fn poll_step(&self, waker: Option<&Waker>) -> Result<Step, RecvError> {
-        let mut state = self.shared.lock();
-        let step = self.step_in(&mut state)?;
-        if let Some(waker) = waker {
-            state.watch(waker);
-        }
-        Ok(step)
+        self.shared.with(|state| {
+            state
+                .check_listening(self.realm, self.local, self.id)
+                .context(AddressRemovedSnafu)?;
+            state
+                .check_version(self.realm, destination)
+                .context(DestinationVersionMismatchSnafu)?;
+            state.send(
+                self.origin(),
+                self.local,
+                destination,
+                Bytes::copy_from_slice(payload),
+            );
+            Ok(())
+        })
     }
 
     /// Checks the listener identity even if the address has since been reused.
@@ -354,7 +335,7 @@ impl<C: MonotonicClock> Socket<C> {
         &self.shared
     }
 
-    fn step_in(&self, state: &mut State) -> Result<Step, RecvError> {
+    pub(crate) fn step_in(&self, state: &mut State) -> Result<Step<Datagram>, RecvError> {
         let next_event = state.next_event_time();
         let entry = state
             .ports
@@ -379,7 +360,7 @@ impl<C: MonotonicClock> Socket<C> {
 
     /// The first datagram that came and was not taken, if there is one.
     pub fn try_recv_from(&self) -> Result<Option<Datagram>, RecvError> {
-        Ok(match self.poll_step(None)? {
+        Ok(match self.shared.with(|state| self.step_in(state))? {
             Step::Ready(datagram) => Some(datagram),
             Step::Wait(_) => None,
         })
@@ -387,22 +368,8 @@ impl<C: MonotonicClock> Socket<C> {
 
     /// Waits for the first datagram to come, on the network's clock.
     pub async fn recv_from(&self) -> Result<Datagram, RecvError> {
-        let mut sleep = DueSleep::new();
-        poll_fn(|cx| {
-            loop {
-                match self.poll_step(Some(cx.waker())) {
-                    Ok(Step::Ready(datagram)) => return Poll::Ready(Ok(datagram)),
-                    Err(error) => return Poll::Ready(Err(error)),
-                    // a hop that is not made yet may bring a datagram
-                    Ok(Step::Wait(due)) => {
-                        if sleep.poll_until(&self.shared, due, cx).is_pending() {
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
-        })
-        .await
+        let mut wait = Wait::new();
+        poll_fn(|cx| wait.poll(&self.shared, cx, |state| self.step_in(state))).await
     }
 
     /// The address that a datagram from this socket to `observer` has as its
@@ -419,22 +386,23 @@ impl<C: MonotonicClock> Socket<C> {
         observer: SocketAddr,
     ) -> Result<SocketAddr, ExternalAddressError> {
         use external_address_error::*;
-        let mut state = self.shared.lock();
-        state
-            .check_listening(self.realm, self.local, self.id)
-            .context(AddressRemovedSnafu)?;
-        state
-            .check_version(self.realm, observer)
-            .context(ObserverVersionMismatchSnafu)?;
-        let now = state.now;
-        let result = state.probe(self.origin(), now, self.local, observer);
-        state.wake_watchers();
-        result
+        self.shared.with(|state| {
+            state
+                .check_listening(self.realm, self.local, self.id)
+                .context(AddressRemovedSnafu)?;
+            state
+                .check_version(self.realm, observer)
+                .context(ObserverVersionMismatchSnafu)?;
+            let now = state.now;
+            let result = state.probe(self.origin(), now, self.local, observer);
+            state.notify_watchers();
+            result
+        })
     }
 }
 
 impl<C: MonotonicClock> Drop for Socket<C> {
     fn drop(&mut self) {
-        self.release(&mut self.shared.lock());
+        self.shared.with(|state| self.release(state));
     }
 }

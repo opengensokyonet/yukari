@@ -3,8 +3,9 @@
 mod flight;
 mod route;
 mod topology;
+mod watch;
 
-use core::{net::SocketAddr, task::Waker, time::Duration};
+use core::{net::SocketAddr, time::Duration};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -17,6 +18,8 @@ use self::flight::Event;
 pub(crate) use self::route::{Origin, Peek};
 pub use self::topology::AddGatewayError;
 pub use self::topology::SetGatewayBehaviorError;
+pub(crate) use self::watch::Watch;
+use self::watch::Watchers;
 use crate::{
     fate::DatagramFate,
     forwarder::ForwarderState,
@@ -72,15 +75,26 @@ impl<C: MonotonicClock> Shared<C> {
         self.clock.now() - self.start
     }
 
-    /// The state, with every hop of a datagram that is due by the clock's
-    /// time made.
-    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
-        let mut state = lock(&self.state);
-        // read under the lock, so that no caller's time is before the
-        // state's
-        let now = self.now().max(state.now);
-        state.advance(now);
-        state
+    #[cfg(test)]
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    /// Make every hop due, then run one operation. Any binding and link
+    /// locks are acquired inside the operation, in that order. All three
+    /// locks are released before calling any waker.
+    pub(crate) fn with<T>(&self, operation: impl FnOnce(&mut State) -> T) -> T {
+        let (result, notifications) = {
+            let mut state = lock(&self.state);
+            let now = self.now().max(state.now);
+            state.advance(now);
+            let result = operation(&mut state);
+            (result, state.watchers.take_notifications())
+        };
+        for waker in notifications {
+            waker.wake();
+        }
+        result
     }
 }
 
@@ -103,7 +117,7 @@ pub(crate) struct State {
     pub(crate) fates: Vec<DatagramFate>,
     /// Who waits for the network to change: wakers of the futures of links
     /// and of external address sources.
-    watchers: Vec<Waker>,
+    watchers: Watchers,
 }
 
 /// Who listens at a socket address, and what it does with a datagram.
@@ -137,23 +151,9 @@ impl SocketQueue {
 }
 
 impl State {
-    /// Has `waker` woken the next time anything that a waiting future may
-    /// look at changes: a datagram is sent, a gateway forgets or changes,
-    /// a host's address comes or goes.
-    pub(crate) fn watch(&mut self, waker: &Waker) {
-        if !self.watchers.iter().any(|known| known.will_wake(waker)) {
-            self.watchers.push(waker.clone());
-        }
-    }
-
-    /// Takes the watchers so the caller can wake them after releasing the lock.
-    pub(crate) fn take_watchers(&mut self) -> Vec<Waker> {
-        core::mem::take(&mut self.watchers)
-    }
-
-    /// Wakes every waker given to [`watch`](Self::watch).
-    pub(crate) fn wake_watchers(&mut self) {
-        self.watchers.drain(..).for_each(Waker::wake);
+    /// Notify only the waits registered when the change happened.
+    pub(crate) fn notify_watchers(&mut self) {
+        self.watchers.notify();
     }
 
     pub(crate) fn realm_version(&self, realm: RealmId) -> Result<IpVersion, UnknownRealmError> {
@@ -205,7 +205,7 @@ impl<C: MonotonicClock> Network<C> {
                     ports: HashMap::new(),
                     next_port_id: 0,
                     fates: Vec::new(),
-                    watchers: Vec::new(),
+                    watchers: Watchers::default(),
                 }),
             }),
         }
@@ -215,7 +215,7 @@ impl<C: MonotonicClock> Network<C> {
     /// they ended; a datagram still on its way has none yet. A datagram that
     /// a forwarder sends on is one of them.
     pub fn fates(&self) -> Vec<DatagramFate> {
-        self.shared.lock().fates.clone()
+        self.shared.with(|state| state.fates.clone())
     }
 }
 

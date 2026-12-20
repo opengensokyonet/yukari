@@ -12,7 +12,7 @@ use nitori_clock::MonotonicClock;
 use snafu::Snafu;
 
 use super::BindingShared;
-use crate::socket::AddressRemovedError;
+use crate::{network::Watch, socket::AddressRemovedError};
 
 /// Why a [`SocketLinkBinding`](super::SocketLinkBinding) ended: its
 /// [`EndReason`](sakuya_link::LinkBinding::EndReason), and, since every link
@@ -40,16 +40,29 @@ pub enum BindingEndedError {
 /// binding's shared state and keeps the socket listening only while the
 /// binding is live.
 pub struct SocketLinkEnded<C: MonotonicClock + 'static> {
-    pub(super) binding: Arc<BindingShared<C>>,
+    watch: Watch<C>,
+    binding: Arc<BindingShared<C>>,
+}
+
+impl<C: MonotonicClock + 'static> SocketLinkEnded<C> {
+    pub(super) fn new(binding: Arc<BindingShared<C>>) -> Self {
+        Self {
+            watch: Watch::new(),
+            binding,
+        }
+    }
 }
 
 impl<C: MonotonicClock + 'static> Future for SocketLinkEnded<C> {
     type Output = BindingEndedError;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BindingEndedError> {
-        match self.binding.end_reason(Some(cx.waker())) {
-            Some(reason) => Poll::Ready(reason),
-            None => Poll::Pending,
-        }
+        let this = self.get_mut();
+        this.watch.poll(this.binding.socket.network(), cx, |state| {
+            match this.binding.check_live(state) {
+                Err(reason) => Poll::Ready(reason),
+                Ok(()) => Poll::Pending,
+            }
+        })
     }
 }

@@ -9,7 +9,11 @@ use core::{
 use std::sync::Arc;
 
 use super::{BindingEndedError, BindingShared, BindingState, SocketLink, SocketLinkEnded, lock};
-use crate::{realm::AddressVersionMismatchError, socket::Socket, wait::DueSleep};
+use crate::{
+    realm::AddressVersionMismatchError,
+    socket::Socket,
+    wait::{Step, Wait},
+};
 use nitori_clock::MonotonicClock;
 use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBinding};
 use snafu::{ResultExt, Snafu};
@@ -95,9 +99,7 @@ impl<C: MonotonicClock + 'static> LinkBinding for SocketLinkBinding<C> {
     }
 
     fn ended(&self) -> SocketLinkEnded<C> {
-        SocketLinkEnded {
-            binding: Arc::clone(&self.shared),
-        }
+        SocketLinkEnded::new(Arc::clone(&self.shared))
     }
 
     /// Ends the binding and all its links with
@@ -119,7 +121,7 @@ impl<C: MonotonicClock + 'static> AcceptingLinkBinding for SocketLinkBinding<C> 
     fn accept(&self) -> SocketLinkAccept<'_, C> {
         SocketLinkAccept {
             binding: self,
-            sleep: DueSleep::new(),
+            wait: Wait::new(),
         }
     }
 }
@@ -130,7 +132,7 @@ impl<C: MonotonicClock + 'static> AcceptingLinkBinding for SocketLinkBinding<C> 
 /// datagram in the network, when one may come.
 pub struct SocketLinkAccept<'a, C: MonotonicClock + 'static> {
     binding: &'a SocketLinkBinding<C>,
-    sleep: DueSleep<C>,
+    wait: Wait<C>,
 }
 
 impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
@@ -139,21 +141,14 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let shared = &this.binding.shared;
-        loop {
+        this.wait.poll(shared.socket.network(), cx, |network| {
             let mut state = lock(&shared.state);
-            let due = shared.pump(&mut state, Some(cx.waker()))?;
-            if let Some(link) = state.unaccepted.pop_front() {
-                return Poll::Ready(Ok(SocketLink::new(Arc::clone(shared), link)));
-            }
-            drop(state);
-            if this
-                .sleep
-                .poll_until(shared.socket.network(), due, cx)
-                .is_pending()
-            {
-                return Poll::Pending;
-            }
-        }
+            let due = shared.pump(network, &mut state)?;
+            Ok(match state.unaccepted.pop_front() {
+                Some(link) => Step::Ready(SocketLink::new(Arc::clone(shared), link)),
+                None => Step::Wait(due),
+            })
+        })
     }
 }
 
@@ -182,7 +177,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         self: &Arc<Self>,
         peer: SocketAddr,
     ) -> Result<SocketLink<C>, SocketLinkConnectError> {
-        if let Some(source) = self.end_reason(None) {
+        if let Some(source) = self.end_reason() {
             return Err(SocketLinkConnectError::Ended { source });
         }
         self.socket

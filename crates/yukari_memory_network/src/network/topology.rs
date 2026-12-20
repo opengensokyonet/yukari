@@ -120,10 +120,11 @@ impl<C: MonotonicClock> Network<C> {
     /// A new realm whose addresses are of `version`. It is a root until a
     /// gateway has it as its inside.
     pub fn add_realm(&self, version: IpVersion) -> RealmId {
-        let mut state = self.shared.lock();
-        let id = RealmId(u32::try_from(state.realms.len()).expect("fewer than 2^32 realms"));
-        state.realms.push(version);
-        id
+        self.shared.with(|state| {
+            let id = RealmId(u32::try_from(state.realms.len()).expect("fewer than 2^32 realms"));
+            state.realms.push(version);
+            id
+        })
     }
 
     /// A new gateway from the realm `inner` to the realm `outer`, with the
@@ -136,44 +137,45 @@ impl<C: MonotonicClock> Network<C> {
         behavior: GatewayBehavior,
     ) -> Result<GatewayId, AddGatewayError> {
         use add_gateway_error::*;
-        let mut state = self.shared.lock();
-        let inner_version = state.realm_version(inner).context(UnknownInnerRealmSnafu)?;
-        let outer_version = state.realm_version(outer).context(UnknownOuterRealmSnafu)?;
-        ensure!(inner != outer, SameRealmSnafu { realm: inner });
-        ensure!(
-            inner_version == outer_version,
-            RealmVersionMismatchSnafu {
-                inner: inner_version,
-                outer: outer_version
+        self.shared.with(|state| {
+            let inner_version = state.realm_version(inner).context(UnknownInnerRealmSnafu)?;
+            let outer_version = state.realm_version(outer).context(UnknownOuterRealmSnafu)?;
+            ensure!(inner != outer, SameRealmSnafu { realm: inner });
+            ensure!(
+                inner_version == outer_version,
+                RealmVersionMismatchSnafu {
+                    inner: inner_version,
+                    outer: outer_version
+                }
+            );
+            outer_version
+                .check(external_ip)
+                .context(ExternalAddressVersionMismatchSnafu)?;
+            behavior
+                .check(outer_version)
+                .context(InvalidBehaviorSnafu)?;
+            ensure!(
+                !state.gateways.iter().any(|g| g.inner == inner),
+                InnerAlreadyBehindGatewaySnafu { inner }
+            );
+            let mut at = outer;
+            while let Some(gateway) = state.gateways.iter().find(|g| g.inner == at) {
+                at = gateway.outer;
+                ensure!(at != inner, WouldCreateLoopSnafu { inner, outer });
             }
-        );
-        outer_version
-            .check(external_ip)
-            .context(ExternalAddressVersionMismatchSnafu)?;
-        behavior
-            .check(outer_version)
-            .context(InvalidBehaviorSnafu)?;
-        ensure!(
-            !state.gateways.iter().any(|g| g.inner == inner),
-            InnerAlreadyBehindGatewaySnafu { inner }
-        );
-        let mut at = outer;
-        while let Some(gateway) = state.gateways.iter().find(|g| g.inner == at) {
-            at = gateway.outer;
-            ensure!(at != inner, WouldCreateLoopSnafu { inner, outer });
-        }
-        let address = RealmAddress {
-            realm: outer,
-            ip: external_ip,
-        };
-        ensure!(
-            !state.address_taken(address),
-            ExternalAddressInUseSnafu { address }
-        );
-        let index = u32::try_from(state.gateways.len()).expect("fewer than 2^32 gateways");
-        let gateway = GatewayState::new(state.seed, index, inner, outer, external_ip, behavior);
-        state.gateways.push(gateway);
-        Ok(GatewayId(index))
+            let address = RealmAddress {
+                realm: outer,
+                ip: external_ip,
+            };
+            ensure!(
+                !state.address_taken(address),
+                ExternalAddressInUseSnafu { address }
+            );
+            let index = u32::try_from(state.gateways.len()).expect("fewer than 2^32 gateways");
+            let gateway = GatewayState::new(state.seed, index, inner, outer, external_ip, behavior);
+            state.gateways.push(gateway);
+            Ok(GatewayId(index))
+        })
     }
 
     /// The gateway behaves as `behavior` from now on. It forgets what it
@@ -184,37 +186,40 @@ impl<C: MonotonicClock> Network<C> {
         behavior: GatewayBehavior,
     ) -> Result<(), SetGatewayBehaviorError> {
         use set_gateway_behavior_error::*;
-        let mut state = self.shared.lock();
-        let inner = state
-            .gateway_mut(gateway)
-            .context(UnknownGatewaySnafu)?
-            .inner;
-        // a gateway's realms exist, as `add_gateway` checked
-        let version = state.realms[inner.0 as usize];
-        behavior.check(version).context(InvalidBehaviorSnafu)?;
-        state
-            .gateway_mut(gateway)
-            .context(UnknownGatewaySnafu)?
-            .set_behavior(behavior);
-        state.wake_watchers();
-        Ok(())
+        self.shared.with(|state| {
+            let inner = state
+                .gateway_mut(gateway)
+                .context(UnknownGatewaySnafu)?
+                .inner;
+            // a gateway's realms exist, as `add_gateway` checked
+            let version = state.realms[inner.0 as usize];
+            behavior.check(version).context(InvalidBehaviorSnafu)?;
+            state
+                .gateway_mut(gateway)
+                .context(UnknownGatewaySnafu)?
+                .set_behavior(behavior);
+            state.notify_watchers();
+            Ok(())
+        })
     }
 
     /// The gateway forgets every mapping and every note of what its inside
     /// sent out, as when it restarts.
     pub fn restart_gateway(&self, gateway: GatewayId) -> Result<(), UnknownGatewayError> {
-        let mut state = self.shared.lock();
-        state.gateway_mut(gateway)?.clear();
-        state.wake_watchers();
-        Ok(())
+        self.shared.with(|state| {
+            state.gateway_mut(gateway)?.clear();
+            state.notify_watchers();
+            Ok(())
+        })
     }
 
     /// A new host without an address.
     pub fn add_host(&self) -> HostId {
-        let mut state = self.shared.lock();
-        let id = HostId(u32::try_from(state.hosts.len()).expect("fewer than 2^32 hosts"));
-        state.hosts.push(HostState::default());
-        id
+        self.shared.with(|state| {
+            let id = HostId(u32::try_from(state.hosts.len()).expect("fewer than 2^32 hosts"));
+            state.hosts.push(HostState::default());
+            id
+        })
     }
 
     /// The host has `address` from now on.
@@ -224,31 +229,32 @@ impl<C: MonotonicClock> Network<C> {
         address: RealmAddress,
     ) -> Result<(), AddHostAddressError> {
         use add_host_address_error::*;
-        let mut state = self.shared.lock();
-        state.host(host).context(UnknownHostSnafu)?;
-        let realm_version = state
-            .realm_version(address.realm)
-            .context(UnknownRealmSnafu)?;
-        realm_version
-            .check(address.ip)
-            .context(AddressVersionMismatchSnafu)?;
-        ensure!(!state.address_taken(address), AddressInUseSnafu { address });
-        let seed = state.seed;
-        let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
-        host_state.addresses.push(address);
-        host_state
-            .attachments
-            .entry(address.realm)
-            .or_insert_with(|| {
-                AttachmentState::new(SplitMix64::for_place(
-                    seed,
-                    Place::HostAttachment,
-                    u64::from(host.0),
-                    u64::from(address.realm.0),
-                ))
-            });
-        state.wake_watchers();
-        Ok(())
+        self.shared.with(|state| {
+            state.host(host).context(UnknownHostSnafu)?;
+            let realm_version = state
+                .realm_version(address.realm)
+                .context(UnknownRealmSnafu)?;
+            realm_version
+                .check(address.ip)
+                .context(AddressVersionMismatchSnafu)?;
+            ensure!(!state.address_taken(address), AddressInUseSnafu { address });
+            let seed = state.seed;
+            let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
+            host_state.addresses.push(address);
+            host_state
+                .attachments
+                .entry(address.realm)
+                .or_insert_with(|| {
+                    AttachmentState::new(SplitMix64::for_place(
+                        seed,
+                        Place::HostAttachment,
+                        u64::from(host.0),
+                        u64::from(address.realm.0),
+                    ))
+                });
+            state.notify_watchers();
+            Ok(())
+        })
     }
 
     /// The host does not have `address` any more, and nothing listens at
@@ -260,16 +266,17 @@ impl<C: MonotonicClock> Network<C> {
         address: RealmAddress,
     ) -> Result<(), RemoveHostAddressError> {
         use remove_host_address_error::*;
-        let mut state = self.shared.lock();
-        let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
-        let position = host_state.addresses.iter().position(|a| *a == address);
-        let position = position.ok_or(RemoveHostAddressError::AddressNotOfHost { address })?;
-        host_state.addresses.remove(position);
-        state
-            .ports
-            .retain(|(realm, local), _| !(*realm == address.realm && local.ip() == address.ip));
-        state.wake_watchers();
-        Ok(())
+        self.shared.with(|state| {
+            let host_state = state.host_mut(host).context(UnknownHostSnafu)?;
+            let position = host_state.addresses.iter().position(|a| *a == address);
+            let position = position.ok_or(RemoveHostAddressError::AddressNotOfHost { address })?;
+            host_state.addresses.remove(position);
+            state
+                .ports
+                .retain(|(realm, local), _| !(*realm == address.realm && local.ip() == address.ip));
+            state.notify_watchers();
+            Ok(())
+        })
     }
 
     /// The connection `attachment` impairs the datagrams that cross it as
@@ -279,9 +286,10 @@ impl<C: MonotonicClock> Network<C> {
         attachment: Attachment,
         impairment: Impairment,
     ) -> Result<(), AttachmentError> {
-        let mut state = self.shared.lock();
-        state.attachment_mut(attachment)?.set_impairment(impairment);
-        Ok(())
+        self.shared.with(|state| {
+            state.attachment_mut(attachment)?.set_impairment(impairment);
+            Ok(())
+        })
     }
 
     /// The connection `attachment` is up or, when `connected` is false,
@@ -291,9 +299,10 @@ impl<C: MonotonicClock> Network<C> {
         attachment: Attachment,
         connected: bool,
     ) -> Result<(), AttachmentError> {
-        let mut state = self.shared.lock();
-        state.attachment_mut(attachment)?.set_connected(connected);
-        Ok(())
+        self.shared.with(|state| {
+            state.attachment_mut(attachment)?.set_connected(connected);
+            Ok(())
+        })
     }
 }
 
