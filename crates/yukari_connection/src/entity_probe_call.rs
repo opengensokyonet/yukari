@@ -38,7 +38,9 @@ use sakuya_link::Link;
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::role::Role;
 
-use crate::{driver_state::YukariStateOf, local_addr::LocalSocketAddr};
+use crate::{
+    driver_state::YukariStateOf, local_addr::LocalSocketAddr, orchestrator_bridge::connect_beside,
+};
 
 /// Connection-node call driving entity-side active probes requested by
 /// incoming `PAIR_PATH` frames.
@@ -218,17 +220,9 @@ where
                 }) else {
                     return ConnectInit::Cancelled;
                 };
-                // The client's address becomes a peer of the link's kind, in
-                // the member of the sum that the link's peer is in; a link
-                // that has no way to get a link beside it, or that cannot
-                // take the address, gives none, and the probe is dropped as
-                // when the link could not be got.
-                let connect = <<T::Link as Link>::Peer as Sum>::try_inject_same_alternative(
-                    &beside.id().peer,
-                    probe.client,
-                )
-                .ok()
-                .and_then(|peer| beside.connect_beside(peer));
+                let connect = connect_beside(&beside.id().peer, probe.client, |peer| {
+                    beside.connect_beside(peer)
+                });
                 match connect {
                     Some(connect) => ConnectInit::Ready(connect),
                     None => ConnectInit::Cancelled,

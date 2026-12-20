@@ -1,5 +1,14 @@
 //! Sending, the size limit, and how a link ends.
 
+use std::{
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Wake, Waker},
+};
+
 use sakuya_link::MIN_DATAGRAM_SIZE;
 use yukari_memory_network::{
     AddressRemovedError, BindingEndedError, DatagramOutcome, DropCause, RealmAddress,
@@ -186,8 +195,24 @@ async fn a_datagram_that_came_before_the_removal_is_not_received_after_it() {
     assert_eq!(clone.recv().await.map(|_| ()), removed);
 }
 
+#[derive(Default)]
+struct WakeFlag(AtomicBool);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn register_waiter(future: Pin<&mut impl Future>) -> Arc<WakeFlag> {
+    let flag = Arc::new(WakeFlag::default());
+    let waker = Waker::from(flag.clone());
+    assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+    flag
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_pending_recv_and_a_pending_ended_wake_when_the_address_is_removed() {
+async fn removing_the_address_wakes_each_link_and_binding_waiter() {
     let lab = Lab::new(1);
     let host = lab.host(lab.internet, "198.51.100.1");
     let server = lab
@@ -197,26 +222,42 @@ async fn a_pending_recv_and_a_pending_ended_wake_when_the_address_is_removed() {
         .connect(addr("198.51.100.2:1000"))
         .await
         .expect("a link");
-    let remove = || {
-        lab.net
-            .remove_host_address(
-                host,
-                RealmAddress {
-                    realm: lab.internet,
-                    ip: ip("198.51.100.1"),
-                },
-            )
-            .expect("removed");
-    };
-    let (received, ended, removal) = tokio::join!(
-        async { link.recv().await.map(|_| ()) },
-        link.ended(),
-        async {
-            tokio::task::yield_now().await;
-            remove();
-        }
+    let mut accept = pin!(server.accept());
+    let mut recv = pin!(link.recv());
+    let mut link_end = pin!(link.ended());
+    let mut binding_end = pin!(server.ended());
+    let waiters = [
+        ("accept", register_waiter(accept.as_mut())),
+        ("recv", register_waiter(recv.as_mut())),
+        ("link.ended", register_waiter(link_end.as_mut())),
+        ("binding.ended", register_waiter(binding_end.as_mut())),
+    ];
+    for (name, flag) in &waiters {
+        assert!(
+            !flag.0.load(Ordering::Acquire),
+            "{name} woke before removal"
+        );
+    }
+    lab.net
+        .remove_host_address(
+            host,
+            RealmAddress {
+                realm: lab.internet,
+                ip: ip("198.51.100.1"),
+            },
+        )
+        .expect("removed");
+    for (name, flag) in waiters {
+        assert!(flag.0.load(Ordering::Acquire), "{name} did not wake");
+    }
+    assert_eq!(
+        now_or_never(accept).unwrap().map(|_| ()),
+        Err(ADDRESS_REMOVED)
     );
-    assert_eq!(received, Err(ADDRESS_REMOVED));
-    assert_eq!(ended, ADDRESS_REMOVED);
-    let () = removal;
+    assert_eq!(
+        now_or_never(recv).unwrap().map(|_| ()),
+        Err(ADDRESS_REMOVED)
+    );
+    assert_eq!(now_or_never(link_end), Some(ADDRESS_REMOVED));
+    assert_eq!(now_or_never(binding_end), Some(ADDRESS_REMOVED));
 }

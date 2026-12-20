@@ -6,9 +6,8 @@ use core::{net::SocketAddr, time::Duration};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropCause {
     /// No host answers at the destination, or the datagram came to the end
-    /// of the network without finding it. A socket that was dropped, or a
-    /// host address that was removed, while the datagram was on its way
-    /// counts as no host answering.
+    /// of the network without finding it. What matters is whether anyone
+    /// listens when the datagram arrives, even if a binding ended in flight.
     NoRoute,
     /// A gateway that translates addresses holds no mapping for the
     /// destination port.

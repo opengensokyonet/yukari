@@ -47,6 +47,18 @@ pub(crate) struct CollectedExternalAddresses {
     pub(crate) versions: Vec<(SocketAddr, u64)>,
 }
 
+/// Ask for a link to a pairing address using the current link's kind of
+/// peer. A socket address in a different member of the sum would select
+/// a different kind of link, so in that case do not start an attempt.
+pub(crate) fn connect_beside<Peer: Sum + 'static, Attempt: Future>(
+    current_peer: &Peer,
+    address: SocketAddr,
+    connect: impl FnOnce(Peer) -> Option<Attempt>,
+) -> Option<Attempt> {
+    let peer = current_peer.try_inject_same_alternative(address).ok()?;
+    connect(peer)
+}
+
 /// Collects desired [`PublishedCandidate`] entries from `published` along with
 /// the snapshot version.
 pub(crate) fn collect_published_candidates<AL, Local>(
@@ -394,3 +406,6 @@ where
     })
     .await
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,7 +13,6 @@ use nitori_clock::MonotonicClock;
 use snafu::{ResultExt, Snafu, ensure};
 
 use crate::{
-    external_address::ExternalAddressWatchError,
     forwarder::{Forwarder, ForwarderState},
     gateway::OutboundError,
     host::{HostId, UnknownHostError},
@@ -311,49 +310,38 @@ impl<C: MonotonicClock> Socket<C> {
     /// a datagram sent after the look wakes it.
     pub(crate) fn poll_step(&self, waker: Option<&Waker>) -> Result<Step, RecvError> {
         let mut state = self.shared.lock();
+        let step = self.step_in(&mut state)?;
         if let Some(waker) = waker {
             state.watch(waker);
         }
-        self.step_in(&mut state)
+        Ok(step)
     }
 
-    /// Whether the socket still listens, and makes `waker`, if given, wake
-    /// when the network next changes.
-    pub(crate) fn poll_listening(&self, waker: Option<&Waker>) -> Result<(), AddressRemovedError> {
-        let mut state = self.shared.lock();
-        if let Some(waker) = waker {
-            state.watch(waker);
+    /// Checks the listener identity even if the address has since been reused.
+    pub(crate) fn is_listening(&self, state: &State) -> bool {
+        state.owns(self.realm, self.local, self.id)
+    }
+
+    /// Removes this listener and its queued datagrams if it still owns the port.
+    pub(crate) fn release(&self, state: &mut State) -> bool {
+        if !self.is_listening(state) {
+            return false;
         }
-        state.check_listening(self.realm, self.local, self.id)
-    }
-
-    /// Wakes every waker that waits for the network to change, so that what
-    /// waits on this socket looks again.
-    pub(crate) fn wake_watchers(&self) {
-        self.shared.lock().wake_watchers();
+        state.ports.remove(&(self.realm, self.local));
+        true
     }
 
     /// What the gateways on the way to `observer` hold for this socket's
     /// datagrams as the network is now, without making or refreshing
     /// anything: the address the observer would see and until when, and
-    /// when the next hop of a datagram on its way is. `waker`, if given,
-    /// wakes when the network next changes.
+    /// when the next hop of a datagram on its way is. The caller has checked
+    /// the listener in the same network state.
     pub(crate) fn peek_external_address(
         &self,
+        state: &mut State,
         observer: SocketAddr,
-        waker: Option<&Waker>,
-    ) -> Result<Peek, ExternalAddressWatchError> {
-        use crate::external_address::external_address_watch_error::*;
-        let mut state = self.shared.lock();
-        if let Some(waker) = waker {
-            state.watch(waker);
-        }
-        state
-            .check_listening(self.realm, self.local, self.id)
-            .context(AddressRemovedSnafu)?;
-        state
-            .check_version(self.realm, observer)
-            .context(ObserverVersionMismatchSnafu)?;
+    ) -> Result<Peek, AddressVersionMismatchError> {
+        state.check_version(self.realm, observer)?;
         let now = state.now;
         Ok(Peek {
             mapped: state.peek(self.origin(), now, self.local, observer),
@@ -447,9 +435,6 @@ impl<C: MonotonicClock> Socket<C> {
 
 impl<C: MonotonicClock> Drop for Socket<C> {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        if state.owns(self.realm, self.local, self.id) {
-            state.ports.remove(&(self.realm, self.local));
-        }
+        self.release(&mut self.shared.lock());
     }
 }

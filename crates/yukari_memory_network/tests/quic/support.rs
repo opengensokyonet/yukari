@@ -122,7 +122,6 @@ type InMemorySynchronization =
 
 impl EndpointChoices for InMemory {
     type Links = Sum![yukari_memory_network::SocketLink<TokioClock>];
-    type Bindings = List![TestLinkBinding];
     type Clock = TokioClock;
     type Crypto = AwsLcBackend;
     type Random = AwsLcBackend;

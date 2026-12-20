@@ -146,6 +146,11 @@ impl State {
         }
     }
 
+    /// Takes the watchers so the caller can wake them after releasing the lock.
+    pub(crate) fn take_watchers(&mut self) -> Vec<Waker> {
+        core::mem::take(&mut self.watchers)
+    }
+
     /// Wakes every waker given to [`watch`](Self::watch).
     pub(crate) fn wake_watchers(&mut self) {
         self.watchers.drain(..).for_each(Waker::wake);

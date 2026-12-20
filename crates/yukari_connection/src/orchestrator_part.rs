@@ -167,6 +167,10 @@ impl<N, E> YukariOrchestratorArgs<N, E, ()> {
 
 impl<P> YukariOrchestratorArgs<(), (), P> {
     /// Creates orchestrator arguments for an entity (server) connection.
+    ///
+    /// These arguments carry no client timing configuration. If the host's
+    /// source types also allow them on a client, that client does not run
+    /// the built-in orchestrator.
     pub const fn entity(published_addresses: P) -> Self {
         Self {
             config: None,

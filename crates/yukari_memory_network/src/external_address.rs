@@ -5,18 +5,18 @@ use core::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use std::sync::Arc;
 
 use nitori_clock::MonotonicClock;
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 
 use crate::{
+    network::Peek,
     realm::AddressVersionMismatchError,
-    socket::AddressRemovedError,
-    socket_link::{BindingShared, SocketLink, SocketLinkBinding},
+    socket_link::{BindingEndedError, BindingShared, SocketLink, SocketLinkBinding},
     wait::DueSleep,
 };
 
@@ -25,11 +25,11 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(module(external_address_watch_error), visibility(pub(crate)))]
 pub enum ExternalAddressWatchError {
-    /// The host's address of the socket was removed.
+    /// The binding no longer listens.
     #[snafu(display("cannot watch the external address"))]
-    AddressRemoved {
+    BindingEnded {
         /// Why.
-        source: AddressRemovedError,
+        source: BindingEndedError,
     },
     /// The observer is of another IP version than the socket's realm.
     #[snafu(display("cannot watch the external address"))]
@@ -56,8 +56,8 @@ pub enum ExternalAddressWatchError {
 /// the same way; an observer in the socket's own realm sees the socket's
 /// own address for as long as the socket listens.
 ///
-/// When the host's address of the socket is removed, the source gives the
-/// [`AddressRemoved`](ExternalAddressWatchError::AddressRemoved) error and
+/// When the binding ends, the source gives the
+/// [`BindingEnded`](ExternalAddressWatchError::BindingEnded) error and
 /// reports nothing more, not a [`Lost`](ExternalAddressChange::Lost) first:
 /// every address it reported before no longer holds.
 ///
@@ -71,19 +71,40 @@ pub struct SocketExternalAddressSource<C: MonotonicClock + 'static> {
     reported: Option<SocketAddr>,
 }
 
+impl<C: MonotonicClock + 'static> BindingShared<C> {
+    fn watch_external_address(
+        &self,
+        observer: SocketAddr,
+        waker: Option<&Waker>,
+    ) -> Result<Peek, ExternalAddressWatchError> {
+        use external_address_watch_error::*;
+
+        let mut network = self.socket().network().lock();
+        self.check_live(&network).context(BindingEndedSnafu)?;
+        let peek = self
+            .socket()
+            .peek_external_address(&mut network, observer)
+            .context(ObserverVersionMismatchSnafu)?;
+        if let Some(waker) = waker {
+            network.watch(waker);
+        }
+        Ok(peek)
+    }
+}
+
 impl<C: MonotonicClock + 'static> SocketLinkBinding<C> {
     /// A source of the external address of the socket toward `observer`.
     ///
     /// # Errors
     ///
-    /// The socket's address was removed, or the observer is not of the IP
+    /// The binding has ended, or the observer is not of the IP
     /// version of the socket's realm.
     pub fn external_address_source(
         &self,
         observer: SocketAddr,
     ) -> Result<SocketExternalAddressSource<C>, ExternalAddressWatchError> {
         let binding = self.shared();
-        binding.socket().peek_external_address(observer, None)?;
+        binding.watch_external_address(observer, None)?;
         Ok(SocketExternalAddressSource {
             binding,
             observer,
@@ -132,7 +153,10 @@ impl<C: MonotonicClock + 'static> Future for NextExternalAddressChange<'_, C> {
         let this = self.get_mut();
         loop {
             let socket = this.source.binding.socket();
-            let peeked = socket.peek_external_address(this.source.observer, Some(cx.waker()))?;
+            let peeked = this
+                .source
+                .binding
+                .watch_external_address(this.source.observer, Some(cx.waker()))?;
             let held = peeked.mapped;
             let current = held.map(|held| held.address);
             if current != this.source.reported {

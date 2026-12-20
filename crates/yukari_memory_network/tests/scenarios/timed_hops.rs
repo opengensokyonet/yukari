@@ -81,6 +81,46 @@ async fn a_datagram_whose_socket_is_gone_when_it_arrives_has_no_route() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn datagrams_in_flight_use_the_listener_at_arrival_after_end() {
+    let lab = Lab::new(1);
+    let host = lab.host(lab.internet, "198.51.100.1");
+    let bind = || {
+        lab.bind(host, lab.internet, "198.51.100.1:1000")
+            .into_bound()
+    };
+    let old = bind();
+    let peer = lab.socket(lab.internet, "198.51.100.2:1000");
+    lab.net
+        .set_impairment(
+            Attachment::Host {
+                host,
+                realm: lab.internet,
+            },
+            delay(50 * MILLISECOND),
+        )
+        .expect("a connection");
+
+    peer.send_to(b"no listener", old.local).unwrap();
+    advance(20 * MILLISECOND).await;
+    peer.send_to(b"new listener", old.local).unwrap();
+    assert!(lab.net.fates().is_empty());
+    old.end();
+    advance(30 * MILLISECOND).await;
+    assert_eq!(
+        last_outcome(&lab.net),
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
+
+    let new = bind();
+    advance(20 * MILLISECOND).await;
+    assert!(matches!(
+        last_outcome(&lab.net),
+        DatagramOutcome::Delivered { .. }
+    ));
+    assert_eq!(received_on(&accepted(&new)).await, b"new listener");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_datagram_whose_address_is_gone_when_it_arrives_has_no_route() {
     let lab = Lab::new(1);
     let a_host = lab.host(lab.internet, "198.51.100.1");

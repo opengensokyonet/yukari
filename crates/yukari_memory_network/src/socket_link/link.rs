@@ -34,8 +34,8 @@ use crate::{socket::SendError, wait::DueSleep};
 /// ([`end`](sakuya_link::LinkBinding::end)): from then on
 /// [`recv`](Link::recv) and [`send`](Link::send) fail and
 /// [`ended`](Link::ended) is ready, with the binding's
-/// [`BindingEndedError`], on every clone. The datagrams that the link held and nobody had received
-/// are gone with the address, as the socket's own queue is. It reports a limit of
+/// [`BindingEndedError`], on every clone. Unread datagrams on the link and
+/// in the socket are discarded. It reports a limit of
 /// [`SOCKET_LINK_MAX_DATAGRAM_SIZE`] bytes that does not change, marks and
 /// reads no ECN, and reports instants of the network's clock.
 pub struct SocketLink<C: MonotonicClock + 'static> {
@@ -216,7 +216,8 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
         let this = self.get_mut();
         let binding = &this.link.binding;
         loop {
-            let due = match binding.pump(Some(cx.waker())) {
+            let mut state = lock(&binding.state);
+            let due = match binding.pump(&mut state, Some(cx.waker())) {
                 Ok(due) => due,
                 Err(error) => {
                     // the link has ended: what it still held is gone
@@ -225,6 +226,7 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkRecv<'_, C> {
                 }
             };
             let payload = lock(&this.link.shared.queue).pop_front();
+            drop(state);
             if let Some(payload) = payload {
                 let at = binding.socket.network().clock.now();
                 return Poll::Ready(Ok(ReceivedDatagram::new(

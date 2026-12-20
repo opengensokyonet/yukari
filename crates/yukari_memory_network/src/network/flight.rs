@@ -287,8 +287,7 @@ impl State {
     /// socket gets it, a forwarder sends it on.
     fn reach_host(&mut self, at: Duration, flight: &Flight, realm: RealmId) {
         let Some(entry) = self.ports.get_mut(&(realm, flight.destination)) else {
-            // nothing listens any more: the socket was dropped or the
-            // address removed while the datagram was on its way
+            // The listener may have gone away while the datagram was in flight.
             self.drop_flight(flight, DropCause::NoRoute);
             return;
         };

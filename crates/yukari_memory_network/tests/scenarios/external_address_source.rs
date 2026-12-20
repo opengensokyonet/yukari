@@ -4,7 +4,11 @@
 use std::{
     future::Future,
     pin::pin,
-    task::{Context, Waker},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
@@ -12,8 +16,8 @@ use nitori_clock_tokio::TokioClock;
 use tokio::time::Instant;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    AddressRemovedError, AddressVersionMismatchError, ExternalAddressWatchError, FilteringBehavior,
-    GatewayBehavior, IpVersion, MappingBehavior, PortAssignment, RealmAddress,
+    AddressRemovedError, AddressVersionMismatchError, BindingEndedError, ExternalAddressWatchError,
+    FilteringBehavior, GatewayBehavior, IpVersion, MappingBehavior, PortAssignment, RealmAddress,
     SocketExternalAddressSource,
 };
 
@@ -447,17 +451,112 @@ async fn a_source_of_a_socket_whose_address_was_removed_fails() {
             },
         )
         .expect("removed");
-    assert_eq!(
-        source.next_change().await,
-        Err(ExternalAddressWatchError::AddressRemoved {
-            source: AddressRemovedError
-        })
-    );
+    let error = ExternalAddressWatchError::BindingEnded {
+        source: BindingEndedError::AddressRemoved {
+            source: AddressRemovedError,
+        },
+    };
+    assert_eq!(source.next_change().await, Err(error));
     assert_eq!(
         client.external_address_source(neighbor.local).err(),
-        Some(ExternalAddressWatchError::AddressRemoved {
-            source: AddressRemovedError
-        })
+        Some(error)
+    );
+}
+
+#[derive(Default)]
+struct SourceWake(AtomicBool);
+
+impl Wake for SourceWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ending_wakes_the_source_and_invalidates_even_an_unreported_observation() {
+    let lab = Lab::new(1);
+    let host = lab.host(lab.internet, "198.51.100.1");
+    let client = lab
+        .bind(host, lab.internet, "198.51.100.1:1000")
+        .into_bound();
+    let peer = lab.socket(lab.internet, "198.51.100.2:1000");
+    let observer = peer.local_addr();
+    let mut reported = client.external_address_source(observer).unwrap();
+    let mut unreported = client.external_address_source(observer).unwrap();
+    assert_eq!(
+        next(&mut reported).await,
+        observed("198.51.100.1:1000", "198.51.100.1:1000")
+    );
+
+    let mut change = pin!(reported.next_change());
+    let flag = Arc::new(SourceWake::default());
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(change.as_mut().poll(&mut cx).is_pending());
+    assert!(!flag.0.load(Ordering::Acquire));
+    client.end();
+    assert!(flag.0.load(Ordering::Acquire), "the source was not woken");
+
+    let error = ExternalAddressWatchError::BindingEnded {
+        source: BindingEndedError::Requested,
+    };
+    assert_eq!(now_or_never(change), Some(Err(error)));
+    assert_eq!(client.external_address_source(observer).err(), Some(error));
+
+    lab.net
+        .remove_host_address(
+            host,
+            RealmAddress {
+                realm: lab.internet,
+                ip: client.local.ip(),
+            },
+        )
+        .expect("removed");
+    assert_eq!(now_or_never(unreported.next_change()), Some(Err(error)));
+    assert_eq!(client.external_address_source(observer).err(), Some(error));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ending_before_the_first_mapping_terminates_the_waiting_source() {
+    let setup = setup(home_router());
+    let mut source = setup
+        .client
+        .external_address_source(setup.server.local)
+        .unwrap();
+    let mut change = pin!(source.next_change());
+    assert!(now_or_never(change.as_mut()).is_none());
+    setup.client.end();
+    assert_eq!(
+        now_or_never(change),
+        Some(Err(ExternalAddressWatchError::BindingEnded {
+            source: BindingEndedError::Requested,
+        }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ending_a_binding_leaves_the_gateways_mapping_for_the_reused_address() {
+    let lab = Lab::new(1);
+    let (_, home) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
+    let host = lab.host(home, "192.168.1.10");
+    let bind = || lab.bind(host, home, "192.168.1.10:40000").into_bound();
+    let client = bind();
+    let server = lab.socket(lab.internet, "198.51.100.1:1000");
+    let link = client.connect(server.local_addr()).await.unwrap();
+    send_on(&link, b"x").await;
+    let external = received(&server).source;
+    client.end();
+
+    let replacement = bind();
+    let mut source = replacement
+        .external_address_source(server.local_addr())
+        .unwrap();
+    assert_eq!(
+        now_or_never(source.next_change()),
+        Some(Ok(ExternalAddressChange::Observed {
+            local: replacement.local,
+            external
+        }))
     );
 }
 

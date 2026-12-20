@@ -12,11 +12,10 @@ use super::{BindingEndedError, BindingShared, BindingState, SocketLink, SocketLi
 use crate::{realm::AddressVersionMismatchError, socket::Socket, wait::DueSleep};
 use nitori_clock::MonotonicClock;
 use sakuya_link::{AcceptingLinkBinding, BindingId, ConnectingLinkBinding, LinkBinding};
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 /// A socket as a link binding of `sakuya_link`, with a link for each peer
-/// address. Its clones are handles to the same binding, and the socket is
-/// gone when the binding and every link are.
+/// address. Its clones are handles to the same binding.
 ///
 /// [`Socket::into_link_binding`](crate::Socket::into_link_binding) turns a
 /// socket into one. A datagram the socket receives from a peer with no live
@@ -29,8 +28,9 @@ use snafu::Snafu;
 /// to be accepted when `connect` gives it counts as accepted: `accept` does
 /// not give it after that, and, as for any link, dropping every clone ends
 /// it. A link that nobody accepts or connects to stays, with what it
-/// received, until the binding is dropped. A peer is its address as the socket
-/// receives it, so behind gateways it is the address the gateways give.
+/// received, until the binding ends or its last owner goes away. A peer is
+/// its address as the socket receives it, so behind gateways it is the
+/// address the gateways give.
 ///
 /// The binding ends when the host's address of its socket is removed, and
 /// when its holder calls [`end`](LinkBinding::end); its
@@ -39,8 +39,10 @@ use snafu::Snafu;
 /// every link it gave ends with it, the ones that nobody accepted too, and
 /// from then on `accept` and `connect` give an error and
 /// [`connect_beside`](sakuya_link::Link::connect_beside) of its links gives
-/// none. The address stays taken until the binding and every link are
-/// dropped.
+/// none. Ending releases the port immediately, discards unread datagrams
+/// and ends external address sources. Datagrams still in flight go to whoever
+/// listens when they arrive. Without an explicit end or address removal,
+/// links, end notifications and address sources keep the socket listening.
 ///
 /// Nothing runs in the background: a link takes the datagrams that came to
 /// the socket when a call of the binding or of a link looks at it, and gives
@@ -138,13 +140,12 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
         let this = self.get_mut();
         let shared = &this.binding.shared;
         loop {
-            let due = match shared.pump(Some(cx.waker())) {
-                Ok(due) => due,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            if let Some(link) = lock(&shared.state).unaccepted.pop_front() {
+            let mut state = lock(&shared.state);
+            let due = shared.pump(&mut state, Some(cx.waker()))?;
+            if let Some(link) = state.unaccepted.pop_front() {
                 return Poll::Ready(Ok(SocketLink::new(Arc::clone(shared), link)));
             }
+            drop(state);
             if this
                 .sleep
                 .poll_until(shared.socket.network(), due, cx)
@@ -187,8 +188,9 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         self.socket
             .realm_version()
             .check(peer.ip())
-            .map_err(|source| SocketLinkConnectError::VersionMismatch { source })?;
-        Ok(SocketLink::new(Arc::clone(self), self.link_to(peer)))
+            .context(VersionMismatchSnafu)?;
+        let link = self.link_to(peer).context(EndedSnafu)?;
+        Ok(SocketLink::new(Arc::clone(self), link))
     }
 }
 

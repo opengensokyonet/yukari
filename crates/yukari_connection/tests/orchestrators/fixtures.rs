@@ -76,7 +76,7 @@ use sakuya_endpoint_v1::{
 };
 use sakuya_recovery_v1::loss::LossThresholds;
 use sakuya_test_support::{
-    network::{MemoryBinding, MemoryLink},
+    network::MemoryLink,
     pki,
     verify::{TestRootsVerifier, test_roots_verifier},
 };
@@ -103,7 +103,6 @@ pub type InMemorySynchronization =
 
 impl EndpointChoices for InMemory {
     type Links = Sum![MemoryLink<TokioClock>];
-    type Bindings = List![MemoryBinding<TokioClock>];
     type Clock = TokioClock;
     type Crypto = AwsLcBackend;
     type Random = AwsLcBackend;

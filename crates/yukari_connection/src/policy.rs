@@ -217,9 +217,9 @@ pub enum OrchestratorConfigError {
 /// Validated timing configuration for
 /// [`ClientOrchestrator`](crate::orchestrator::ClientOrchestrator).
 ///
-/// It holds only what the orchestrator itself times. The candidate address
-/// limit, the probe quota and the address filter belong to the mechanism
-/// ([`YukariArgs`](crate::YukariArgs)), which the orchestrator reads them from.
+/// The mechanism owns the candidate address limit, probe quota and address
+/// filter configured in [`YukariArgs`](crate::YukariArgs). The orchestrator
+/// reads the filter from the mechanism and keeps only its own timing here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrchestratorConfig {
     consent_timeout: Duration,

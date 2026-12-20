@@ -105,14 +105,19 @@ impl PeerRecvGate {
     }
 }
 
-/// The peer that a link of the binding never gets a link beside it to: the
-/// future of getting it stays pending, and tells when it was polled and when
-/// it was dropped.
+mod client_retry;
+
 #[derive(Clone, Debug)]
-struct BlockedConnectBeside {
-    peer: SocketAddr,
-    polled: Arc<AtomicBool>,
-    dropped: Arc<AtomicBool>,
+enum BlockedConnectBeside {
+    Pending {
+        peer: SocketAddr,
+        polled: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    },
+    RefuseOnce {
+        peer: SocketAddr,
+        attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -181,11 +186,28 @@ impl Link for GatedLink {
     }
 
     fn connect_beside(&self, peer: SocketAddr) -> Option<Self::ConnectBeside> {
-        if peer == self.blocked.peer {
-            return Some(PendOrReady::Pending {
-                polled: Arc::clone(&self.blocked.polled),
-                dropped: Arc::clone(&self.blocked.dropped),
-            });
+        match &self.blocked {
+            BlockedConnectBeside::Pending {
+                peer: target,
+                polled,
+                dropped,
+            } if peer == *target => {
+                return Some(PendOrReady::Pending {
+                    polled: Arc::clone(polled),
+                    dropped: Arc::clone(dropped),
+                });
+            }
+            BlockedConnectBeside::RefuseOnce {
+                peer: target,
+                attempts,
+            } if peer == *target => {
+                let mut times = attempts.lock().unwrap();
+                times.push(tokio::time::Instant::now());
+                if times.len() == 1 {
+                    return None;
+                }
+            }
+            _ => {}
         }
         Some(PendOrReady::Ready {
             fut: self.inner.connect_beside(peer)?,
@@ -234,7 +256,7 @@ impl Link for GatedLink {
     }
 }
 
-struct PendOnPeerBinding {
+struct GatedBinding {
     inner: MemoryBinding<TokioClock>,
     blocked: BlockedConnectBeside,
     gate: Arc<PeerRecvGate>,
@@ -303,7 +325,7 @@ impl Drop for PendOrReady {
     }
 }
 
-impl LinkBinding for PendOnPeerBinding {
+impl LinkBinding for GatedBinding {
     type Link = GatedLink;
     type EndReason = <MemoryBinding<TokioClock> as LinkBinding>::EndReason;
     type Ended = <MemoryBinding<TokioClock> as LinkBinding>::Ended;
@@ -321,7 +343,7 @@ impl LinkBinding for PendOnPeerBinding {
     }
 }
 
-impl AcceptingLinkBinding for PendOnPeerBinding {
+impl AcceptingLinkBinding for GatedBinding {
     type AcceptError = <MemoryBinding<TokioClock> as AcceptingLinkBinding>::AcceptError;
     type Accept<'a>
         = GatedAccept<'a>
@@ -337,7 +359,7 @@ impl AcceptingLinkBinding for PendOnPeerBinding {
     }
 }
 
-impl ConnectingLinkBinding for PendOnPeerBinding {
+impl ConnectingLinkBinding for GatedBinding {
     type Remote = SocketAddr;
     type ConnectError = ConnectError;
     type Connect<'a>
@@ -375,11 +397,10 @@ impl Future for GatedConnect {
     }
 }
 
-struct PendingServerEndpoint;
+struct GatedEndpoint;
 
-impl EndpointChoices for PendingServerEndpoint {
+impl EndpointChoices for GatedEndpoint {
     type Links = Sum![GatedLink];
-    type Bindings = List![PendOnPeerBinding];
     type Clock = TokioClock;
     type Crypto = AwsLcBackend;
     type Random = AwsLcBackend;
@@ -391,12 +412,35 @@ impl EndpointChoices for PendingServerEndpoint {
     type Synchronization = InMemorySynchronization;
 }
 
-type PendingServerChoices = ServerConnectionChoices<
-    PendingServerEndpoint,
-    Host,
-    ServerStarts,
-    AeadNewTokenIssuer<AwsLcBackend>,
->;
+fn gated_config<S, C>(
+    seed: u64,
+    server: S::Config,
+    client: C::Config,
+) -> EndpointConfig<GatedEndpoint, S, C>
+where
+    S: sakuya_endpoint_v1::role::ServerRole<GatedEndpoint>,
+    C: sakuya_endpoint_v1::role::ClientRole<GatedEndpoint>,
+{
+    EndpointConfig {
+        server,
+        client,
+        clock: TokioClock,
+        crypto: AwsLcBackend,
+        random: AwsLcBackend,
+        wall_clock: SystemClock,
+        connection_ids: DeduplicatingConnectionIdGenerator::new(
+            CountingConnectionIds(Arc::new(AtomicU64::new(seed))),
+            ConnectionIdLimits {
+                total: NonZeroUsize::new(1024).unwrap(),
+                attempts: NonZeroUsize::new(1).unwrap(),
+            },
+        ),
+        recognizer: ConnectionIdLengths::new([ConnectionIdLength::new(8).unwrap()]),
+    }
+}
+
+type PendingServerChoices =
+    ServerConnectionChoices<GatedEndpoint, Host, ServerStarts, AeadNewTokenIssuer<AwsLcBackend>>;
 type PendingEndpointParts = List![
     v1::Part,
     PassThroughPart<mp::Part>,
@@ -415,6 +459,21 @@ sakuya_connection::composition!(impl for PendingServerComposition: server Pendin
 
 #[test]
 fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
+    entity_probes(FirstProbe::Pending);
+}
+
+#[test]
+fn entity_skips_an_unavailable_link_and_probes_the_next_client_address() {
+    entity_probes(FirstProbe::Unavailable);
+}
+
+#[derive(Clone, Copy)]
+enum FirstProbe {
+    Pending,
+    Unavailable,
+}
+
+fn entity_probes(first: FirstProbe) {
     run(async {
         let server_addr = addr("198.51.100.1:443");
         let client_addr = addr("192.0.2.1:50000");
@@ -428,12 +487,19 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
         gate.block(client_addr_2);
         gate.block(client_addr_3);
 
-        let server_binding = PendOnPeerBinding {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let server_binding = GatedBinding {
             inner: net.bind(server_addr),
-            blocked: BlockedConnectBeside {
-                peer: client_addr_2,
-                polled: Arc::clone(&blocked_polled),
-                dropped: Arc::clone(&blocked_dropped),
+            blocked: match first {
+                FirstProbe::Pending => BlockedConnectBeside::Pending {
+                    peer: client_addr_2,
+                    polled: Arc::clone(&blocked_polled),
+                    dropped: Arc::clone(&blocked_dropped),
+                },
+                FirstProbe::Unavailable => BlockedConnectBeside::RefuseOnce {
+                    peer: client_addr_2,
+                    attempts: attempts.clone(),
+                },
             },
             gate: Arc::clone(&gate),
         };
@@ -457,22 +523,11 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
         )
         .unwrap();
         let (server_endpoint, server_reflow) =
-            Endpoint::<PendingServerEndpoint, PendingServer, NoClient>::new(EndpointConfig {
-                server: server_cfg,
-                client: (),
-                clock: TokioClock,
-                crypto: AwsLcBackend,
-                random: AwsLcBackend,
-                wall_clock: SystemClock,
-                connection_ids: DeduplicatingConnectionIdGenerator::new(
-                    CountingConnectionIds(Arc::new(AtomicU64::new(0x5e5e_7700_0000_0000))),
-                    ConnectionIdLimits {
-                        total: NonZeroUsize::new(1024).unwrap(),
-                        attempts: NonZeroUsize::new(1).unwrap(),
-                    },
-                ),
-                recognizer: ConnectionIdLengths::new([ConnectionIdLength::new(8).unwrap()]),
-            })
+            Endpoint::<GatedEndpoint, PendingServer, NoClient>::new(gated_config(
+                0x5e5e_7700_0000_0000,
+                server_cfg,
+                (),
+            ))
             .unwrap();
         let (_, server_binding_driver) = server_endpoint
             .add_accepting_binding(server_binding, BindingDeclarations::default())
@@ -653,12 +708,21 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
             .unwrap();
         assert_eq!(p1, PathId::new(1));
 
-        wait_until(
-            "server EntityActiveProbeCall polls pending connect_beside for PathId(1)",
-            || blocked_polled.load(Ordering::Acquire),
-        )
-        .await;
-        assert!(!blocked_dropped.load(Ordering::Acquire));
+        match first {
+            FirstProbe::Pending => {
+                wait_until("server polls pending connect_beside for PathId(1)", || {
+                    blocked_polled.load(Ordering::Acquire)
+                })
+                .await;
+                assert!(!blocked_dropped.load(Ordering::Acquire));
+            }
+            FirstProbe::Unavailable => {
+                wait_until("server tries connect_beside for PathId(1)", || {
+                    !attempts.lock().unwrap().is_empty()
+                })
+                .await;
+            }
+        }
 
         let p2 = client_conn
             .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
@@ -674,10 +738,6 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
             })
             .unwrap();
         assert_eq!(p2, PathId::new(2));
-
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        assert!(net.sent_to(client_addr_3).is_empty());
-        assert!(!blocked_dropped.load(Ordering::Acquire));
 
         let server_path_state = |path: PathId| {
             server_state
@@ -701,23 +761,32 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
                 .unwrap()
                 .flatten()
         };
-        assert_eq!(server_path_state(p1), Some(PathState::Prepared));
+        if let FirstProbe::Pending = first {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert!(net.sent_to(client_addr_3).is_empty());
+            assert!(!blocked_dropped.load(Ordering::Acquire));
+            assert_eq!(server_path_state(p1), Some(PathState::Prepared));
 
-        // Release client_addr_2's held direct probe: server opens LinkPath(p1) -> PathTable
-        // leaves Prepared -> ObserveLinkPathStarted wakes probe_waker -> PathId(1)'s pending
-        // connect_fut is cancelled immediately and PathId(2)'s queued active probe fires!
-        gate.release(client_addr_2);
-
-        wait_until(
-            "PathId(1) pending connect_fut is cancelled and dropped",
-            || blocked_dropped.load(Ordering::Acquire),
-        )
-        .await;
+            // Receiving the first client's direct probe cancels its pending connect.
+            gate.release(client_addr_2);
+            wait_until(
+                "PathId(1) pending connect_fut is cancelled and dropped",
+                || blocked_dropped.load(Ordering::Acquire),
+            )
+            .await;
+        }
         wait_until("PathId(2) active probe is sent to client_addr_3", || {
             !net.sent_to(client_addr_3).is_empty()
         })
         .await;
 
+        if let FirstProbe::Unavailable = first {
+            // No packet from the first address was needed to unblock the second probe.
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert!(net.sent_to(client_addr_2).is_empty());
+            assert_eq!(server_path_state(p1), Some(PathState::Prepared));
+            gate.release(client_addr_2);
+        }
         gate.release(client_addr_3);
 
         wait_until("paths 1 and 2 open on both ends", || {

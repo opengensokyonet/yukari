@@ -37,8 +37,8 @@ pub enum BindingEndedError {
 /// The future of [`SocketLinkBinding::ended`](sakuya_link::LinkBinding::ended)
 /// and of [`SocketLink::ended`](sakuya_link::Link::ended): ready with the
 /// end of the binding, which is the only way a link ends. It holds the
-/// binding's shared state, not the binding, and so keeps its socket until it
-/// is dropped.
+/// binding's shared state and keeps the socket listening only while the
+/// binding is live.
 pub struct SocketLinkEnded<C: MonotonicClock + 'static> {
     pub(super) binding: Arc<BindingShared<C>>,
 }

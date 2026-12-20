@@ -85,8 +85,6 @@ use yukari_connection::{
 use yukari_memory_network::SocketLink;
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
-use crate::common::TestLinkBinding;
-
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct InMemory;
@@ -96,7 +94,6 @@ pub type InMemorySynchronization =
 
 impl EndpointChoices for InMemory {
     type Links = Sum![SocketLink<TokioClock>];
-    type Bindings = List![TestLinkBinding];
     type Clock = TokioClock;
     type Crypto = AwsLcBackend;
     type Random = AwsLcBackend;

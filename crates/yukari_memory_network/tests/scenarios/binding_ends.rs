@@ -1,9 +1,10 @@
 //! How a binding ends, when its holder ends it or its address is removed,
 //! and the link that a link gets beside it.
 
+use yukari_address::ExternalAddressSource;
 use yukari_memory_network::{
-    AddressRemovedError, BindingEndedError, RealmAddress, SocketLinkConnectError,
-    SocketLinkSendError,
+    AddressRemovedError, BindingEndedError, DatagramOutcome, DropCause, ExternalAddressWatchError,
+    RealmAddress, SocketLinkConnectError, SocketLinkSendError,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -74,6 +75,55 @@ async fn ending_the_binding_ends_its_links_accepts_and_connects() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ending_releases_the_port_while_every_kind_of_old_handle_survives() {
+    let lab = Lab::new(1);
+    let host = lab.host(lab.internet, "198.51.100.1");
+    let bind = || {
+        lab.bind(host, lab.internet, "198.51.100.1:1000")
+            .into_bound()
+    };
+    let old = bind();
+    let peer = lab.socket(lab.internet, "198.51.100.2:1000");
+    let other = lab.socket(lab.internet, "198.51.100.3:1000");
+    let clone = old.binding.clone();
+    let mut source = old.external_address_source(peer.local_addr()).unwrap();
+    let mut ended = Box::pin(old.ended());
+    assert!(now_or_never(ended.as_mut()).is_none());
+
+    // Leave a datagram on a live link, a link waiting for accept and a
+    // datagram still in the socket queue.
+    peer.send_to(b"queued", old.local).unwrap();
+    other.send_to(b"waiting", old.local).unwrap();
+    let link = accepted(&old);
+    peer.send_to(b"unread", old.local).unwrap();
+    old.end();
+    peer.send_to(b"no listener", old.local).unwrap();
+    assert_eq!(
+        last_outcome(&lab.net),
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
+
+    let new = bind();
+    clone.end();
+    assert_eq!(now_or_never(ended), Some(REQUESTED));
+    assert_eq!(
+        now_or_never(source.next_change()),
+        Some(Err(ExternalAddressWatchError::BindingEnded {
+            source: REQUESTED,
+        }))
+    );
+    assert_eq!(link.recv().await.map(|_| ()), Err(REQUESTED));
+    assert_eq!(old.accept().await.map(|_| ()), Err(REQUESTED));
+    assert!(now_or_never(new.accept()).is_none());
+    peer.send_to(b"replacement", new.local).unwrap();
+    let replacement = accepted(&new);
+    assert_eq!(received_on(&replacement).await, b"replacement");
+    drop((source, clone, old, link));
+    peer.send_to(b"still listening", new.local).unwrap();
+    assert_eq!(received_on(&replacement).await, b"still listening");
+}
+
+#[tokio::test(start_paused = true)]
 async fn ending_twice_keeps_the_first_reason() {
     let lab = Lab::new(1);
     let host = lab.host(lab.internet, "198.51.100.1");
@@ -95,9 +145,32 @@ async fn ending_after_the_address_was_removed_keeps_the_removal_as_the_reason() 
     let server = lab
         .bind(host, lab.internet, "198.51.100.1:1000")
         .into_bound();
+    let mut source = server
+        .external_address_source(addr("198.51.100.2:1000"))
+        .unwrap();
     remove_address(&lab, host, "198.51.100.1");
+    lab.net
+        .add_host_address(
+            host,
+            RealmAddress {
+                realm: lab.internet,
+                ip: server.local.ip(),
+            },
+        )
+        .expect("restored");
+    let replacement = lab.bind(host, lab.internet, "198.51.100.1:1000");
     server.end();
     assert_eq!(server.ended().await, ADDRESS_REMOVED);
+    assert_eq!(
+        now_or_never(source.next_change()),
+        Some(Err(ExternalAddressWatchError::BindingEnded {
+            source: ADDRESS_REMOVED,
+        }))
+    );
+    drop((source, server));
+    let peer = lab.socket(lab.internet, "198.51.100.2:1000");
+    peer.send_to(b"new", replacement.local_addr()).unwrap();
+    assert_eq!(received(&replacement).payload, &b"new"[..]);
 }
 
 #[tokio::test(start_paused = true)]

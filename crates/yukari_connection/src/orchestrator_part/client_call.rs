@@ -51,8 +51,8 @@ use crate::{
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction},
     orchestrator_bridge::{
         WaitOutcome, await_with_close_watch, collect_external_addresses,
-        commit_client_pair_started_prechecked, deduplicate_socket_addrs, step_client_orchestrator,
-        validate_and_precheck_client_pair, wait_client_triggers,
+        commit_client_pair_started_prechecked, connect_beside, deduplicate_socket_addrs,
+        step_client_orchestrator, validate_and_precheck_client_pair, wait_client_triggers,
     },
     orchestrator_part::{AddressLinkOf, OrchestratorSourcesOf, YukariOrchestratorChoices},
     sending::YukariControlPending,
@@ -448,16 +448,9 @@ where
                     }) else {
                         return ConnectInit::Unavailable;
                     };
-                    // The entity's address becomes a peer of the link's kind,
-                    // in the member of the sum that the link's peer is in; a
-                    // link that has no way to get a link beside it, or that
-                    // cannot take the address, gives none.
-                    let connect = <<T::Link as Link>::Peer as Sum>::try_inject_same_alternative(
-                        &entry.id().peer,
-                        addresses.entity(),
-                    )
-                    .ok()
-                    .and_then(|peer| entry.connect_beside(peer));
+                    let connect = connect_beside(&entry.id().peer, addresses.entity(), |peer| {
+                        entry.connect_beside(peer)
+                    });
                     match connect {
                         Some(connect) => ConnectInit::Ready(connect),
                         None => ConnectInit::Unavailable,

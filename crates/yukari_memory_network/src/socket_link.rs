@@ -21,7 +21,10 @@ pub use self::{
     end::{BindingEndedError, SocketLinkEnded},
     link::{SocketLink, SocketLinkRecv, SocketLinkSendError},
 };
-use crate::socket::{AddressRemovedError, Socket, Step};
+use crate::{
+    network::State,
+    socket::{AddressRemovedError, Socket, Step},
+};
 
 /// The limit a link reports for the size of its datagrams: Ethernet's 1500
 /// bytes less the IPv6 and UDP headers.
@@ -72,13 +75,24 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// if given, wake when it may have, which is when the network changes or
     /// the holder ends the binding.
     fn end_reason(&self, waker: Option<&Waker>) -> Option<BindingEndedError> {
-        // the waker is registered before the end is read, so that an end
-        // that comes between wakes it
-        let listening = self.socket.poll_listening(waker);
-        if let Some(reason) = self.end.get() {
-            return Some(*reason);
+        let mut state = self.socket.network().lock();
+        if let Err(reason) = self.check_live(&state) {
+            return Some(reason);
         }
-        listening.err().map(|_| self.address_removed())
+        if let Some(waker) = waker {
+            state.watch(waker);
+        }
+        None
+    }
+
+    /// Checks the binding in the same network state as the operation that
+    /// follows, so an old handle never observes a replacement listener.
+    pub(crate) fn check_live(&self, state: &State) -> Result<(), BindingEndedError> {
+        if self.socket.is_listening(state) {
+            Ok(())
+        } else {
+            Err(self.address_removed())
+        }
     }
 
     /// The end of the binding because the socket's address was removed, or
@@ -92,14 +106,27 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// Ends the binding as its holder asks, unless it has ended, and wakes
     /// what waits on it.
     fn end_by_holder(&self) {
-        if self.socket.poll_listening(None).is_err() {
-            // the address was removed first
-            self.address_removed();
-            return;
+        // As in pump, take the binding lock before the network lock. No
+        // datagram or new link can be queued while the listener is removed.
+        let mut binding = lock(&self.state);
+        let watchers = {
+            let mut network = self.socket.network().lock();
+            if self.socket.release(&mut network) {
+                self.end.get_or_init(|| BindingEndedError::Requested);
+                network.take_watchers()
+            } else {
+                // Removal or a previous end already woke the waiters.
+                self.address_removed();
+                Vec::new()
+            }
+        };
+        binding.unaccepted.clear();
+        for link in binding.links.values().filter_map(Weak::upgrade) {
+            lock(&link.queue).clear();
         }
-        if self.end.set(BindingEndedError::Requested).is_ok() {
-            self.socket.wake_watchers();
-        }
+        binding.links.clear();
+        drop(binding);
+        watchers.into_iter().for_each(Waker::wake);
     }
 
     /// Takes every datagram that came to the socket and gives each to the
@@ -108,11 +135,11 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// binding ends. The time of the next hop of any datagram in the network,
     /// if there is one: a datagram for the socket may come then. It gives the
     /// end of the binding once it has ended.
-    fn pump(&self, waker: Option<&Waker>) -> Result<Option<Duration>, BindingEndedError> {
-        if let Some(reason) = self.end_reason(waker) {
-            return Err(reason);
-        }
-        let mut state = lock(&self.state);
+    fn pump(
+        &self,
+        state: &mut BindingState,
+        waker: Option<&Waker>,
+    ) -> Result<Option<Duration>, BindingEndedError> {
         loop {
             match self.socket.poll_step(waker) {
                 Err(_) => return Err(self.address_removed()),
@@ -121,7 +148,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
                         .payload
                         .try_into_mut()
                         .unwrap_or_else(|shared| BytesMut::from(&shared[..]));
-                    if let Some(link) = self.link_for_datagram(&mut state, datagram.source) {
+                    if let Some(link) = self.link_for_datagram(state, datagram.source) {
                         lock(&link.queue).push_back(payload);
                     }
                 }
@@ -134,11 +161,9 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// taken: nobody accepts it later. The datagrams of `peer` that came
     /// before are taken first, so they belong to the link a peer without one
     /// got.
-    fn link_to(&self, peer: SocketAddr) -> Arc<LinkShared> {
-        // a socket whose address was removed gives no link, but the caller
-        // has looked at that already
-        let _ = self.pump(None);
+    fn link_to(&self, peer: SocketAddr) -> Result<Arc<LinkShared>, BindingEndedError> {
         let mut state = lock(&self.state);
+        self.pump(&mut state, None)?;
         let link = match state.links.get(&peer).and_then(Weak::upgrade) {
             Some(link) => link,
             None => self.new_link(&mut state, peer),
@@ -146,7 +171,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         state
             .unaccepted
             .retain(|waiting| !Arc::ptr_eq(waiting, &link));
-        link
+        Ok(link)
     }
 
     /// The link a datagram from `peer` goes to: the live one, or a new one
