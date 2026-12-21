@@ -151,7 +151,8 @@ impl YukariArgs {
         self.quota
     }
 
-    /// Returns the address filter policy for candidates and probes.
+    /// Returns the policy for active probe destinations. The client may
+    /// disclose a private return address even if private targets are disabled.
     pub const fn address_filter(&self) -> AddressFilterPolicy {
         self.address_filter
     }

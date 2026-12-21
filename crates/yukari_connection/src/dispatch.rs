@@ -276,19 +276,10 @@ where
                             entity.insert_pending_abandon(path_id, error);
                         }
                     }
-                    EntityPairAction::ActiveProbe {
-                        path_id,
-                        local,
-                        client,
-                        prepayment,
-                    } => {
-                        debug_assert_eq!(client, f.addresses().client());
-                        entity.pending_probes.push_back(PendingProbe::new(
-                            path_id,
-                            f.addresses(),
-                            local,
-                            prepayment,
-                        ));
+                    EntityPairAction::ActiveProbe { path_id, addresses } => {
+                        entity
+                            .pending_probes
+                            .push_back(PendingProbe::new(path_id, addresses));
                         state.wake_observers();
                     }
                 }

@@ -338,7 +338,6 @@ fn baton1_mechanism_state_transitions_and_pruning() {
             VarInt::ZERO,
             PublishedCandidate {
                 address: entity_addr,
-                local: Some(entity_addr),
                 reachability: Reachability::Punch,
             },
         )
@@ -558,7 +557,6 @@ fn pending_abandons_never_evict_withdrawn_pairs_across_70_unprepared_paths() {
             VarInt::ZERO,
             PublishedCandidate {
                 address: active_addr,
-                local: Some(active_addr),
                 reachability: Reachability::Open,
             },
         )

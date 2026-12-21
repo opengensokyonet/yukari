@@ -99,7 +99,7 @@ where
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -123,7 +123,7 @@ where
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -135,8 +135,7 @@ where
         + Lend<kind::Connection<T, P>, Cap<YukariClientPairCap<T, P>>>
         + Lend<kind::Connection<T, P>, Clock<<T as ConnectionChoices>::Clock>>,
     ClientGuardPos<Q, T, P>: YukariClientPosition<T, P>,
-    ClientPairPos<Q, T, P>:
-        Pos<Inner: Pos<Tail: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>>,
+    ClientPairPos<Q, T, P>: Pos<Inner: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>,
     YukariClientCapNeeds<T, P>: Sized,
     YukariClientPairCapNeeds<T, P>: Sized,
 {
@@ -162,7 +161,7 @@ pub trait YukariClientAccess:
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
         >,
         Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                       + PartStarts<Self::Choices, Self::Protocol>
@@ -181,7 +180,7 @@ impl<C> YukariClientAccess for C where
                 Side: ClientSideTypes,
                 Host: MultipathChoices,
                 Clock: 'static,
-                Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
+                Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
             >,
             Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                           + PartStarts<Self::Choices, Self::Protocol>
@@ -313,6 +312,7 @@ pub async fn drive_client_beside<S, AL, N, E>(
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,
+    <LinkOf<S> as Link>::Peer: Sum + 'static,
 {
     drive_client_orchestrator::<S, AL, _, _, _, _, _>(
         handle.clone(),
@@ -340,6 +340,8 @@ pub async fn drive_client_beside<S, AL, N, E>(
 /// negotiation settles as `Enabled`; if Yukari is `Disabled` or the connection
 /// closes, returns cleanly without touching either address source.
 ///
+/// This variant selects from the connection's current local addresses.
+/// Use [`drive_client_with_locals`] to include addresses that have no link yet.
 /// A request must return a link from the selected local address to the
 /// selected peer. A mismatch follows the failed-attempt backoff. The
 /// request is cancelled if its pairing is no longer selected.
@@ -348,6 +350,43 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
     config: OrchestratorConfig,
     network_changes: N,
     external_lookup: E,
+    connect: Lc,
+) where
+    S: SharedConnection<Composition: YukariClientAccess>,
+    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
+    N: LocalNetworkChanges,
+    E: ExternalAddressLookup<AL>,
+    Lc: FnMut(SocketAddr, SocketAddr) -> Fut,
+    Fut: Future<Output = Result<LinkOf<S>, Err>>,
+{
+    drive_client_with_locals::<S, AL, _, _, _, _, _>(
+        handle.clone(),
+        config,
+        network_changes,
+        external_lookup,
+        move || lend_client_open(&handle, |guard| guard.local_addresses()).unwrap_or_default(),
+        connect,
+    )
+    .await;
+}
+
+/// Drive pairing with host-selected local addresses, including new bindings.
+///
+/// `local_addresses` supplies the current addresses in preference order.
+/// Signal changes through `network_changes` after updating this list. Only
+/// report actual local network changes there, as these can replenish quota.
+/// `external_lookup` supplies observations for each local address independently.
+///
+/// Both callbacks run outside connection loans. The host must arrange for
+/// replies on returned links to reach this connection and keep the selected
+/// local end consistent with its external observations. A changed selection
+/// cancels the outstanding request. A mismatched link follows failure backoff.
+pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err>(
+    handle: ConnectionHandle<S>,
+    config: OrchestratorConfig,
+    network_changes: N,
+    external_lookup: E,
+    mut local_addresses: impl FnMut() -> Vec<SocketAddr>,
     mut connect: Lc,
 ) where
     S: SharedConnection<Composition: YukariClientAccess>,
@@ -378,11 +417,11 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
         let network_changed = seen_epoch != last_network_epoch;
         last_network_epoch = seen_epoch;
 
-        let Some((local_addrs, seen_observer_epoch)) = lend_client_open(&handle, |guard| {
-            (guard.local_addresses(), guard.observer_epoch())
-        }) else {
+        let Some(seen_observer_epoch) = lend_client_open(&handle, |guard| guard.observer_epoch())
+        else {
             return;
         };
+        let local_addrs = local_addresses();
         if !with_client_clock(&handle, |clock, now| {
             if network_changed {
                 orchestrator.on_local_network_change_with(now, |at, by| clock.checked_add(at, by));
@@ -505,6 +544,17 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                 changes.await;
                 continue 'refresh;
             };
+            // The provider may update the host network or an observation
+            // while returning a link. Never commit an obsolete selection.
+            if network_changes.network_epoch() != seen_epoch
+                || collected.versions.iter().any(|(address, version)| {
+                    *address == pair.local
+                        && external_lookup.observation_version(address) != *version
+                })
+            {
+                connecting = Some(pair);
+                continue 'refresh;
+            }
             let link = match pair.request {
                 LinkRequest::Connecting(mut request) => {
                     pair.request = match wait_for_client_work(request.as_mut(), changes).await {
@@ -586,10 +636,9 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                                     | BeginPairAndProbeError::CandidateWithdrawnBlocked { .. }
                                     | BeginPairAndProbeError::AddressFiltered { .. },
                                 ) => PairOutcome::Skipped,
-                                Err(
-                                    BeginPairAndProbeError::LinkPeerMismatch { .. }
-                                    | BeginPairAndProbeError::LinkSourceMismatch,
-                                ) => PairOutcome::Failed,
+                                Err(BeginPairAndProbeError::LinkPeerMismatch { .. }) => {
+                                    PairOutcome::Failed
+                                }
                             }
                         }
                     },

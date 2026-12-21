@@ -5,7 +5,6 @@ use crate::{
     test_support::TestInstant,
 };
 use core::{
-    net::SocketAddr,
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Waker},
@@ -15,7 +14,7 @@ use sakuya_wire_v1::role::Role;
 use std::task::Wake;
 use yukari_wire::{frame::pair_path::PairPathFrame, transport_parameter::MaxCandidateAddresses};
 
-type Request = EntityProbe<TestInstant, SocketAddr>;
+type Request = EntityProbe<TestInstant>;
 
 fn queued() -> YukariState<TestInstant> {
     let mut state = YukariState::new(YukariArgs::entity(
@@ -41,7 +40,6 @@ fn queued() -> YukariState<TestInstant> {
             VarInt::ZERO,
             PublishedCandidate {
                 address: addresses.entity(),
-                local: Some(addresses.entity()),
                 reachability: Reachability::Punch,
             },
         )
@@ -92,7 +90,7 @@ fn register(wait: &mut ObserverChanged, task: &Arc<Task>) {
 }
 
 #[test]
-fn changing_tasks_and_cancelling_one_wait_leave_the_prepaid_request_intact() {
+fn changing_tasks_and_cancelling_one_wait_leave_the_pending_request_intact() {
     let mut state = queued();
     let first = read(&state);
     let second = read(&state);
@@ -108,7 +106,7 @@ fn changing_tasks_and_cancelling_one_wait_leave_the_prepaid_request_intact() {
     drop(cancelled);
     assert_eq!(Arc::strong_count(&current), 2);
     assert!(read(&state).same_request(&first));
-    assert!(state.entity().unwrap().prepaid_bytes(&first).is_some());
+    assert!(state.entity().unwrap().is_pending(&first));
     state.on_link_path_started(first.path_id());
     assert_eq!(current.0.load(Ordering::Relaxed), 1);
     assert_eq!(old.0.load(Ordering::Relaxed), 0);
@@ -145,18 +143,18 @@ fn withdrawal_and_republication_cannot_reactivate_a_stale_request() {
         .set_slot(VarInt::ZERO, published)
         .unwrap();
     state.publication_changed();
-    assert!(state.entity().unwrap().prepaid_bytes(&first).is_none());
+    assert!(!state.entity().unwrap().is_pending(&first));
     assert!(matches!(
         first.observe(),
         EntityProbeObservation::Decided(EntityProbeOutcome::PublicationChanged)
     ));
     assert_eq!(state.entity().unwrap().quota, before);
 
-    // Same path number, addresses and prepayment on a fresh connection.
+    // Same path number, and addresses on a fresh connection.
     let mut other = queued();
     let fresh = read(&other);
     assert!(!fresh.same_request(&first));
-    assert!(other.entity().unwrap().prepaid_bytes(&first).is_none());
+    assert!(!other.entity().unwrap().is_pending(&first));
     assert!(!other.finish_probe(
         &first,
         EntityProbeOutcome::Skipped {
@@ -164,7 +162,7 @@ fn withdrawal_and_republication_cannot_reactivate_a_stale_request() {
             reason: ProbeFailure::Unavailable,
         }
     ));
-    assert!(other.entity().unwrap().prepaid_bytes(&fresh).is_some());
+    assert!(other.entity().unwrap().is_pending(&fresh));
     assert!(other.finish_probe(
         &fresh,
         EntityProbeOutcome::Skipped {

@@ -1,4 +1,4 @@
-//! A prepaid request stays in the connection until one decision wins.
+//! An active probe request stays in the connection until one decision wins.
 
 use core::mem;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +10,7 @@ use super::{
     EntityMechanismState, ObserverChanged, PairedPath, PairedPathEnd, YukariState,
     observation::Observations,
 };
-use crate::quota::ProbePrepayment;
+use crate::quota::QuotaExhaustedError;
 
 /// Why the host stopped trying to start an active probe. No link is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,13 @@ pub enum EntityProbeOutcome<I> {
         /// Failure reported by the host.
         reason: ProbeFailure,
     },
+    /// Another probe consumed the available quota before submission.
+    QuotaExhausted {
+        /// Time of the failed submission.
+        at: I,
+        /// Probe budget at submission.
+        source: QuotaExhaustedError,
+    },
     /// The selected candidate ceased to match the publication.
     PublicationChanged,
     /// A link path started before the active probe was submitted.
@@ -66,14 +73,13 @@ enum Decision<I> {
 /// A read-only observation of one PAIR_PATH that requires an active probe.
 /// Holding or dropping it does not claim, cancel or repeat the probe.
 #[derive(Clone)]
-pub struct EntityProbe<I, Local> {
+pub struct EntityProbe<I> {
     path_id: PathId,
     addresses: PairAddresses,
-    local: Local,
     decision: Arc<Mutex<Decision<I>>>,
 }
 
-impl<I, Local> core::fmt::Debug for EntityProbe<I, Local> {
+impl<I> core::fmt::Debug for EntityProbe<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EntityProbe")
             .field("path_id", &self.path_id)
@@ -82,7 +88,7 @@ impl<I, Local> core::fmt::Debug for EntityProbe<I, Local> {
     }
 }
 
-impl<I, Local> EntityProbe<I, Local> {
+impl<I> EntityProbe<I> {
     /// The prepared logical path named by PAIR_PATH.
     pub fn path_id(&self) -> PathId {
         self.path_id
@@ -91,11 +97,6 @@ impl<I, Local> EntityProbe<I, Local> {
     /// The paired entity and client addresses.
     pub fn addresses(&self) -> PairAddresses {
         self.addresses
-    }
-
-    /// The published candidate's local link end.
-    pub fn local(&self) -> &Local {
-        &self.local
     }
 
     /// Whether both views describe the very same request on the same connection.
@@ -129,28 +130,20 @@ impl<I, Local> EntityProbe<I, Local> {
     }
 }
 
-/// Only the connection holds the prepaid bytes, never the external snapshots.
+/// The connection owns the pending decision and resolves it on drop.
 #[derive(Debug)]
-pub(crate) struct PendingProbe<I, Local> {
-    pub(crate) request: EntityProbe<I, Local>,
-    pub(crate) prepayment: ProbePrepayment,
+pub(crate) struct PendingProbe<I> {
+    pub(crate) request: EntityProbe<I>,
 }
 
-impl<I, Local> PendingProbe<I, Local> {
-    pub(crate) fn new(
-        path_id: PathId,
-        addresses: PairAddresses,
-        local: Local,
-        prepayment: ProbePrepayment,
-    ) -> Self {
+impl<I> PendingProbe<I> {
+    pub(crate) fn new(path_id: PathId, addresses: PairAddresses) -> Self {
         Self {
             request: EntityProbe {
                 path_id,
                 addresses,
-                local,
                 decision: Arc::new(Mutex::new(Decision::Waiting(Observations::default()))),
             },
-            prepayment,
         }
     }
 
@@ -159,13 +152,13 @@ impl<I, Local> PendingProbe<I, Local> {
     }
 }
 
-impl<I, Local> Drop for PendingProbe<I, Local> {
+impl<I> Drop for PendingProbe<I> {
     fn drop(&mut self) {
         self.request.finish(EntityProbeOutcome::ConnectionClosed);
     }
 }
 
-impl<I, Local> Drop for EntityMechanismState<I, Local> {
+impl<I> Drop for EntityMechanismState<I> {
     fn drop(&mut self) {
         for path in self.probe_paths.values() {
             path.end(PairedPathEnd::ConnectionClosed { at: None });
@@ -173,7 +166,7 @@ impl<I, Local> Drop for EntityMechanismState<I, Local> {
     }
 }
 
-impl<I, Local> EntityMechanismState<I, Local> {
+impl<I> EntityMechanismState<I> {
     pub(super) fn cancel_probe(&mut self, path_id: PathId, reason: EntityProbeOutcome<I>) -> bool {
         let Some(index) = self
             .pending_probes
@@ -188,42 +181,25 @@ impl<I, Local> EntityMechanismState<I, Local> {
         true
     }
 
-    fn matches_publication(&self, probe: &EntityProbe<I, Local>) -> bool
-    where
-        Local: PartialEq,
-    {
+    fn matches_publication(&self, probe: &EntityProbe<I>) -> bool {
         self.publish_table
             .lookup_current(probe.addresses.entity())
-            .is_some_and(|candidate| {
-                candidate.reachability == Reachability::Punch
-                    && candidate.local.as_ref() == Some(&probe.local)
-            })
+            .is_some_and(|candidate| candidate.reachability == Reachability::Punch)
     }
 
-    pub(crate) fn prepaid_bytes(&self, probe: &EntityProbe<I, Local>) -> Option<u64>
-    where
-        I: Ord + Copy + core::ops::Sub<Output = core::time::Duration>,
-        Local: PartialEq,
-    {
-        let pending = self
-            .pending_probes
+    pub(crate) fn is_pending(&self, probe: &EntityProbe<I>) -> bool {
+        self.pending_probes
             .iter()
-            .find(|p| p.request.same_request(probe))?;
-        let bytes = pending.prepayment.bytes();
-        (self.started_paths.contains(&probe.path_id)
+            .any(|p| p.request.same_request(probe))
+            && self.started_paths.contains(&probe.path_id)
             && self.pairing.seen_addresses(probe.path_id) == Some(probe.addresses)
             && self.matches_publication(probe)
             && self.address_filter.is_allowed(probe.addresses.client())
-            && bytes == self.quota.config().prepaid_per_probe())
-        .then_some(bytes)
     }
 }
 
-impl<I, Local> YukariState<I, Local> {
-    pub(crate) fn publication_changed(&mut self)
-    where
-        Local: PartialEq,
-    {
+impl<I> YukariState<I> {
+    pub(crate) fn publication_changed(&mut self) {
         let Some(entity) = self.entity_mut() else {
             return;
         };
@@ -243,7 +219,7 @@ impl<I, Local> YukariState<I, Local> {
 
     pub(crate) fn finish_probe(
         &mut self,
-        probe: &EntityProbe<I, Local>,
+        probe: &EntityProbe<I>,
         outcome: EntityProbeOutcome<I>,
     ) -> bool
     where

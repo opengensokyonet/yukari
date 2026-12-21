@@ -147,7 +147,10 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         // Only negotiation can wake this publisher before the server driver starts.
         let source = CountingAddressStub::default();
         observe(source.clone());
-        assert_released(drive_entity_probes(server_conn.clone()));
+        assert_released(drive_entity_probes::<_, NoAddressLink, _>(
+            server_conn.clone(),
+            CountingAddressStub::default(),
+        ));
         source.assert_untouched();
         observe_client();
         client_source.assert_untouched();
@@ -162,7 +165,10 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
 
         // The address wait returns Ready(None) without retaining a waker.
         observe(source.clone());
-        assert_released(drive_entity_probes(server_conn.clone()));
+        assert_released(drive_entity_probes::<_, NoAddressLink, _>(
+            server_conn.clone(),
+            CountingAddressStub::default(),
+        ));
         assert!(source.total_visit_calls() > 0);
         assert_eq!(source.total_wait_calls(), 1);
         observe_client();

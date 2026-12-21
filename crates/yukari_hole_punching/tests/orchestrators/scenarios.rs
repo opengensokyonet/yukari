@@ -24,7 +24,8 @@ use yukari_connection::negotiation::NegotiationState;
 use yukari_hole_punching::{
     NoAddressLink,
     external_driver::{
-        drive_client_beside, drive_client_orchestrator, drive_entity_probes, drive_entity_publisher,
+        drive_client_beside, drive_client_orchestrator, drive_client_with_locals,
+        drive_entity_probes, drive_entity_publisher,
     },
     policy::OrchestratorConfig,
 };
@@ -154,7 +155,13 @@ fn external_client_rejects_a_link_from_another_local_and_retries_after_backoff()
     drive_case(Connector::WrongLocalOnce);
 }
 
+#[test]
+fn host_can_pair_from_a_new_binding_without_an_existing_connection_link() {
+    drive_case(Connector::NewBinding);
+}
+
 enum Connector {
+    NewBinding,
     Beside,
     External(Option<pending_connect::Case>),
     WrongLocalOnce,
@@ -168,6 +175,7 @@ fn drive_case(connector: Connector) {
     run(async {
         let beside = matches!(connector, Connector::Beside);
         let wrong_local = matches!(connector, Connector::WrongLocalOnce);
+        let new_binding = matches!(connector, Connector::NewBinding);
         let case = match connector {
             Connector::External(case) => case,
             _ => None,
@@ -276,6 +284,7 @@ fn drive_case(connector: Connector) {
 
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
             server_conn.clone(),
+            server_table.reader.clone(),
         )));
         let entity_task = tokio::task::spawn_local(drive_entity_publisher(
             server_conn.clone(),
@@ -294,7 +303,49 @@ fn drive_case(connector: Connector) {
             Rc::new(handle)
         });
         let source = Rc::new(client_table.writer.register_source());
-        let client_orch_task = if beside {
+        let new_local = addr("192.0.2.2:50001");
+        let client_orch_task = if new_binding {
+            let (handle, driver) = client_endpoint
+                .add_connect_only_binding(net.bind(new_local), BindingDeclarations::default())
+                .unwrap();
+            tasks.push(spawn_binding_driver(driver));
+            let handle = Rc::new(handle);
+            // The host exposes this binding only after the initial handshake.
+            let locals = Rc::new(RefCell::new(Vec::new()));
+            let available = Rc::clone(&locals);
+            let queried = Rc::new(std::cell::Cell::new(false));
+            let queried_by_host = Rc::clone(&queried);
+            let task = tokio::task::spawn_local(drive_client_with_locals(
+                client_conn.clone(),
+                OrchestratorConfig::standard(),
+                client_table.reader.clone(),
+                client_table.reader.clone(),
+                move || {
+                    queried_by_host.set(true);
+                    available.borrow().clone()
+                },
+                move |local, peer| {
+                    assert_eq!(local, new_local);
+                    let handle = Rc::clone(&handle);
+                    async move {
+                        handle.connect_link(peer).await.map(|outgoing| {
+                            assert_eq!(outgoing.link().id().local, Sum1::V0(new_local));
+                            outgoing.link().clone()
+                        })
+                    }
+                },
+            ));
+            within(
+                "handshake before new local",
+                client_conn.handshake_completed(),
+            )
+            .await
+            .unwrap();
+            wait_until("initial local lookup", || queried.get()).await;
+            locals.borrow_mut().push(new_local);
+            client_table.writer.notify_network_change();
+            task
+        } else if beside {
             tokio::task::spawn_local(drive_client_beside(
                 client_conn.clone(),
                 OrchestratorConfig::standard(),
@@ -369,7 +420,25 @@ fn drive_case(connector: Connector) {
             .await
             .unwrap();
 
-        if let Some(handle) = &alternate_binding {
+        if new_binding {
+            server_table
+                .writer
+                .set_local_punch_addresses([LocalPunchAddress {
+                    address: server_addr_2,
+                    local: server_addr_2,
+                }]);
+            let path = PathId::new(1);
+            wait_until("host-selected binding opens a direct path", || {
+                path_state(&client_state, path) == Some(PathState::Open)
+                    && path_state(&server_state, path) == Some(PathState::Open)
+            })
+            .await;
+            assert!(!net.sent_to(new_local).is_empty());
+            assert_eq!(
+                path_state(&client_state, PathId::ZERO),
+                Some(PathState::Open)
+            );
+        } else if let Some(handle) = &alternate_binding {
             super::fixtures::attach_client_source(&client_state, handle).await;
             server_table
                 .writer
@@ -552,7 +621,10 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             let server_conn = ConnectionHandle::new(server_state.clone());
             tasks.push(crate::host::spawn(server_work));
 
-            let probes = tokio::task::spawn_local(drive_entity_probes(server_conn.clone()));
+            let probes = tokio::task::spawn_local(drive_entity_probes::<_, NoAddressLink, _>(
+                server_conn.clone(),
+                server_stub.clone(),
+            ));
             let entity_task =
                 tokio::task::spawn_local(drive_entity_publisher::<_, NoAddressLink, _>(
                     server_conn.clone(),

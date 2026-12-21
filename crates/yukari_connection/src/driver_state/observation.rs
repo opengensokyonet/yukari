@@ -86,7 +86,7 @@ impl Observations {
     }
 }
 
-impl<I, Local> YukariState<I, Local> {
+impl<I> YukariState<I> {
     pub(crate) fn observer_changed(&mut self) -> ObserverChanged {
         self.observations.subscribe()
     }

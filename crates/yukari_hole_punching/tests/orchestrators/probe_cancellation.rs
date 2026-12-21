@@ -19,7 +19,7 @@ use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::{driver::ViewField, need::Cap};
-use nitori_hetero::{list::List, list::list, sum::Sum, sum::Sum1};
+use nitori_hetero::{list::List, list::list, sum::Sum};
 use sakuya_connection::{
     kind::Open,
     v1::{
@@ -67,8 +67,12 @@ use super::fixtures::{
     ServerStarts, addr, aead_tokens, endpoint_config, multipath_args, run, spawn_binding_driver,
     standard_client_yukari, standard_entity_yukari, target, thresholds, wait_until, within,
 };
-use yukari_connection::capabilities::{EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
-use yukari_hole_punching::external_driver::drive_entity_probes;
+use yukari_address::shared::{LocalPunchAddress, shared_address_table};
+use yukari_connection::capabilities::{EntityProbeObservation, EntityProbeOutcome};
+use yukari_hole_punching::{
+    NoAddressLink,
+    external_driver::{drive_entity_probes, drive_entity_probes_with},
+};
 
 fn pair_addrs(
     entity: SocketAddr,

@@ -23,14 +23,11 @@ pub const fn reachability_from_candidate_kind(kind: CandidateKind) -> Reachabili
     }
 }
 
-/// An entity candidate address along with optional local socket metadata.
+/// An entity candidate address and its advertised reachability.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishedCandidate<Local = SocketAddr> {
+pub struct PublishedCandidate {
     /// Advertised candidate socket address.
     pub address: SocketAddr,
-    /// Local socket endpoint associated with this candidate, used for active
-    /// probing on `Punch` candidates when present.
-    pub local: Option<Local>,
     /// Reachability class advertised to the client.
     pub reachability: Reachability,
 }
@@ -67,9 +64,9 @@ enum SlotTransmission {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PublishedSlot<Local> {
+struct PublishedSlot {
     generation: VarInt,
-    candidate: Option<PublishedCandidate<Local>>,
+    candidate: Option<PublishedCandidate>,
     transmission: SlotTransmission,
 }
 
@@ -79,13 +76,13 @@ struct PublishedSlot<Local> {
 /// Only the newest generation per slot is ever queued or retransmitted; loss of
 /// a superseded generation is ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishTable<Local = SocketAddr> {
+pub struct PublishTable {
     peer_limit: MaxCandidateAddresses,
     next_generation: u64,
-    slots: BTreeMap<u64, PublishedSlot<Local>>,
+    slots: BTreeMap<u64, PublishedSlot>,
 }
 
-impl<Local> PublishTable<Local> {
+impl PublishTable {
     /// Creates an empty publish table bounded by the peer's `peer_limit`.
     pub fn new(peer_limit: MaxCandidateAddresses) -> Self {
         Self {
@@ -132,8 +129,7 @@ impl<Local> PublishTable<Local> {
 
     /// Sets slot `index` to `candidate`.
     ///
-    /// If the slot already holds the same wire `(address, reachability)`, only
-    /// local metadata is updated without allocating a new generation or queuing
+    /// An unchanged candidate keeps its generation without queuing
     /// a frame. Otherwise a new generation is allocated and the slot transitions
     /// to pending send, superseding any in-flight older generation.
     ///
@@ -144,15 +140,10 @@ impl<Local> PublishTable<Local> {
     pub fn set_slot(
         &mut self,
         index: VarInt,
-        candidate: PublishedCandidate<Local>,
+        candidate: PublishedCandidate,
     ) -> Result<(), PublishSlotError> {
         let idx = self.check_index(index)?;
-        if let Some(existing) = self.slots.get_mut(&idx)
-            && let Some(prev) = &existing.candidate
-            && prev.address == candidate.address
-            && prev.reachability == candidate.reachability
-        {
-            existing.candidate = Some(candidate);
+        if self.slots.get(&idx).and_then(|s| s.candidate.as_ref()) == Some(&candidate) {
             return Ok(());
         }
         let generation = self.allocate_generation()?;
@@ -210,15 +201,9 @@ impl<Local> PublishTable<Local> {
     ///
     /// Returns [`PublishSlotError::GenerationExhausted`] if the monotonic
     /// generation counter reaches `VarInt::MAX`.
-    pub fn sync_desired(
-        &mut self,
-        desired: &[PublishedCandidate<Local>],
-    ) -> Result<(), PublishSlotError>
-    where
-        Local: Clone + PartialEq,
-    {
+    pub fn sync_desired(&mut self, desired: &[PublishedCandidate]) -> Result<(), PublishSlotError> {
         // Deduplicate by SocketAddr keeping best Reachability (Relay < Open < Punch).
-        let mut deduped: Vec<PublishedCandidate<Local>> = Vec::new();
+        let mut deduped: Vec<PublishedCandidate> = Vec::new();
         let mut addr_index: BTreeMap<SocketAddr, usize> = BTreeMap::new();
         for item in desired {
             if let Some(&pos) = addr_index.get(&item.address) {
@@ -238,7 +223,7 @@ impl<Local> PublishTable<Local> {
                 .values()
                 .filter_map(|slot| slot.candidate.as_ref().map(|c| c.address))
                 .collect();
-            let mut indexed: Vec<(usize, PublishedCandidate<Local>)> =
+            let mut indexed: Vec<(usize, PublishedCandidate)> =
                 deduped.into_iter().enumerate().collect();
             indexed.sort_by_key(|(order, item)| {
                 (
@@ -251,7 +236,7 @@ impl<Local> PublishTable<Local> {
             deduped = indexed.into_iter().map(|(_, item)| item).collect();
         }
 
-        let mut desired_by_addr: BTreeMap<SocketAddr, PublishedCandidate<Local>> = BTreeMap::new();
+        let mut desired_by_addr: BTreeMap<SocketAddr, PublishedCandidate> = BTreeMap::new();
         for item in deduped {
             desired_by_addr.insert(item.address, item);
         }
@@ -259,7 +244,7 @@ impl<Local> PublishTable<Local> {
         // First pass: keep unchanged addresses in their existing slots; collect
         // slots to update and slots to withdraw.
         let existing_indices: Vec<u64> = self.slots.keys().copied().collect();
-        let mut to_update: Vec<(u64, PublishedCandidate<Local>)> = Vec::new();
+        let mut to_update: Vec<(u64, PublishedCandidate)> = Vec::new();
         let mut to_withdraw: Vec<u64> = Vec::new();
 
         for idx in existing_indices {
@@ -275,17 +260,8 @@ impl<Local> PublishTable<Local> {
             }
         }
 
-        let new_candidates: Vec<PublishedCandidate<Local>> =
-            desired_by_addr.into_values().collect();
-        let gens_for_updates = to_update
-            .iter()
-            .filter(|(idx, target)| {
-                self.slots
-                    .get(idx)
-                    .and_then(|s| s.candidate.as_ref())
-                    .is_some_and(|cur| cur.reachability != target.reachability)
-            })
-            .count();
+        let new_candidates: Vec<PublishedCandidate> = desired_by_addr.into_values().collect();
+        let gens_for_updates = to_update.len();
         let needed_gens =
             gens_for_updates.saturating_add(to_withdraw.len().max(new_candidates.len()));
         self.ensure_generations_available(needed_gens)?;
@@ -343,10 +319,7 @@ impl<Local> PublishTable<Local> {
         Ok(())
     }
 
-    fn build_pending_frame(
-        idx: u64,
-        slot: &PublishedSlot<Local>,
-    ) -> Option<OutboundCandidateFrame> {
+    fn build_pending_frame(idx: u64, slot: &PublishedSlot) -> Option<OutboundCandidateFrame> {
         // invariant: `idx` was checked against `peer_limit` (`<= VarInt::MAX`).
         let index_var = VarInt::new(idx).ok()?;
         let index_field = VarIntField::shortest(index_var);
@@ -463,8 +436,8 @@ impl<Local> PublishTable<Local> {
     ///
     /// If multiple slots currently advertise `address`, returns the entry with
     /// the best reachability (`Relay < Open < Punch`).
-    pub fn lookup_current(&self, address: SocketAddr) -> Option<&PublishedCandidate<Local>> {
-        let mut best: Option<&PublishedCandidate<Local>> = None;
+    pub fn lookup_current(&self, address: SocketAddr) -> Option<&PublishedCandidate> {
+        let mut best: Option<&PublishedCandidate> = None;
         for slot in self.slots.values() {
             let Some(candidate) = slot.candidate.as_ref() else {
                 continue;

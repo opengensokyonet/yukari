@@ -1,4 +1,4 @@
-//! Reading a [`SocketAddr`] out of a link's local-endpoint type.
+//! Reading a [`SocketAddr`] out of a link endpoint.
 
 use core::net::SocketAddr;
 
@@ -7,7 +7,7 @@ use nitori_hetero::{
     sum::{FullSum, Sum0},
 };
 
-/// Extracts a [`SocketAddr`] from a link's local-endpoint type.
+/// Extracts a [`SocketAddr`] from a local or peer endpoint.
 pub trait LocalSocketAddr {
     /// Returns the underlying [`SocketAddr`], if this endpoint carries one.
     fn as_socket_addr(&self) -> Option<SocketAddr>;

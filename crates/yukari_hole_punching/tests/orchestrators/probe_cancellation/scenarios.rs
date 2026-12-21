@@ -9,12 +9,12 @@ fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
 }
 
 #[test]
-fn entity_skips_an_unavailable_link_and_probes_the_next_client_address() {
+fn another_driver_can_take_over_an_unavailable_link() {
     entity_probes(FirstProbe::Unavailable);
 }
 
 #[test]
-fn failed_probe_link_is_skipped_once_without_blocking_other_requests() {
+fn failed_probe_allows_parallel_progress_and_takeover() {
     entity_probes(FirstProbe::Failed);
 }
 
@@ -174,9 +174,16 @@ fn entity_probes(first: FirstProbe) {
         })
         .await;
 
+        let table = shared_address_table::<NoAddressLink>();
+        let set_local = |local| {
+            table.writer.set_local_punch_addresses([LocalPunchAddress {
+                address: server_addr,
+                local,
+            }])
+        };
+        set_local(server_addr);
         let punch = PublishedCandidate {
             address: server_addr,
-            local: Some(Sum1::V0(server_addr)),
             reachability: Reachability::Punch,
         };
         server_conn.lend_connection::<Cap<YukariEntityCap<PendingServerChoices, Parts>>, (), _>(
@@ -265,7 +272,7 @@ fn entity_probes(first: FirstProbe) {
                 },
             )
         };
-        wait_until("entity has the prepaid request", || read().is_some()).await;
+        wait_until("entity has the pending request", || read().is_some()).await;
         let first_request = read().unwrap();
         let EntityProbeObservation::Waiting(wait) = first_request.observe() else {
             panic!("the first probe should not have a decision yet");
@@ -275,9 +282,97 @@ fn entity_probes(first: FirstProbe) {
         };
         drop(cancelled);
         if let FirstProbe::Pending = first {
+            // A host connector can consult the connection. Replacing only
+            // the local mapping cancels the old wait without settling the request.
+            let other = addr("198.51.100.2:443");
+            let called = std::cell::RefCell::new(Vec::new());
+            let mut custom = Box::pin(drive_entity_probes_with(
+                server_conn.clone(),
+                &table.reader,
+                |local, peer| {
+                    assert!(read().unwrap().same_request(&first_request));
+                    assert_eq!(peer, client_addr_2);
+                    called.borrow_mut().push(local);
+                    let polled = blocked_polled.clone();
+                    let dropped = blocked_dropped.clone();
+                    async move {
+                        if local == other {
+                            return Err(());
+                        }
+                        let pending = PendOrReady::Pending { polled, dropped };
+                        let _ = pending.await;
+                        Err(())
+                    }
+                },
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(custom.as_mut().poll(&mut cx).is_pending());
+            assert!(blocked_polled.load(Ordering::Acquire));
+            assert!(!blocked_dropped.load(Ordering::Acquire));
+            set_local(other);
+            assert!(custom.as_mut().poll(&mut cx).is_pending());
+            assert!(blocked_dropped.load(Ordering::Acquire));
+            assert!(custom.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(*called.borrow(), [server_addr, other]);
+            drop(custom);
+            // Return a valid link from a new binding, changing the mapping
+            // during the very poll that completes the old attempt.
+            let (other_handle, other_driver) = server_endpoint
+                .add_connect_only_binding(
+                    GatedBinding {
+                        inner: net.bind(other),
+                        blocked: BlockedConnectBeside::Pending {
+                            peer: client_addr_2,
+                            polled: blocked_polled.clone(),
+                            dropped: blocked_dropped.clone(),
+                        },
+                        gate: gate.clone(),
+                    },
+                    BindingDeclarations::default(),
+                )
+                .unwrap();
+            tasks.push(spawn_binding_driver(other_driver));
+            let old = within(
+                "alternate server link",
+                other_handle.connect_link(client_addr_2),
+            )
+            .await
+            .unwrap()
+            .link()
+            .clone();
+            let selections = std::cell::RefCell::new(Vec::new());
+            let mut remapped = Box::pin(drive_entity_probes_with(
+                server_conn.clone(),
+                &table.reader,
+                |local, peer| {
+                    assert_eq!(peer, client_addr_2);
+                    selections.borrow_mut().push(local);
+                    let old = old.clone();
+                    let set_local = &set_local;
+                    async move {
+                        if local == other {
+                            set_local(server_addr);
+                            Ok(old)
+                        } else {
+                            Err(())
+                        }
+                    }
+                },
+            ));
+            assert!(
+                remapped
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_eq!(*selections.borrow(), [other, server_addr]);
+            assert!(read().unwrap().same_request(&first_request));
+            drop(remapped);
+            blocked_polled.store(false, Ordering::Release);
+            blocked_dropped.store(false, Ordering::Release);
             // Losing the task while taking a link only cancels its attempt.
             // No other task runs between the poll and the ownership checks.
-            let mut original = Box::pin(drive_entity_probes(server_conn.clone()));
+            let mut original = Box::pin(drive_entity_probes(server_conn.clone(), &table.reader));
             assert!(
                 original
                     .as_mut()
@@ -297,6 +392,7 @@ fn entity_probes(first: FirstProbe) {
         }
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
             server_conn.clone(),
+            table.reader.clone(),
         )));
 
         match first {
@@ -395,34 +491,33 @@ fn entity_probes(first: FirstProbe) {
         })
         .await;
 
+        if let FirstProbe::Unavailable | FirstProbe::Failed = first {
+            // The second pairing progressed without releasing the first client's packets.
+            assert_eq!(attempts.lock().unwrap().len(), 1);
+            assert!(net.sent_to(client_addr_2).is_empty());
+            assert_eq!(server_path_state(p1), Some(PathState::Prepared));
+            assert!(read().unwrap().same_request(&first_request));
+            assert!(matches!(
+                first_request.observe(),
+                EntityProbeObservation::Waiting(_)
+            ));
+            tasks.push(tokio::task::spawn_local(drive_entity_probes(
+                server_conn.clone(),
+                table.reader.clone(),
+            )));
+        }
         within("independent probe decision", wait).await;
         let EntityProbeObservation::Decided(outcome) = first_request.observe() else {
             panic!("the first decision must be retained");
         };
         match first {
             FirstProbe::Pending => assert!(matches!(outcome, EntityProbeOutcome::PathOpened)),
-            FirstProbe::Unavailable => assert!(matches!(
-                outcome,
-                EntityProbeOutcome::Skipped {
-                    reason: ProbeFailure::Unavailable,
-                    ..
-                }
-            )),
-            FirstProbe::Failed => assert!(matches!(
-                outcome,
-                EntityProbeOutcome::Skipped {
-                    reason: ProbeFailure::ConnectFailed,
-                    ..
-                }
-            )),
+            FirstProbe::Unavailable | FirstProbe::Failed => {
+                assert!(matches!(outcome, EntityProbeOutcome::Started { .. }));
+                assert_eq!(attempts.lock().unwrap().len(), 2);
+                gate.release(client_addr_2);
+            }
             FirstProbe::Close => unreachable!(),
-        }
-        if let FirstProbe::Unavailable | FirstProbe::Failed = first {
-            // No packet from the first address was needed to unblock the second probe.
-            assert_eq!(attempts.lock().unwrap().len(), 1);
-            assert!(net.sent_to(client_addr_2).is_empty());
-            assert_eq!(server_path_state(p1), Some(PathState::Prepared));
-            gate.release(client_addr_2);
         }
         gate.release(client_addr_3);
 

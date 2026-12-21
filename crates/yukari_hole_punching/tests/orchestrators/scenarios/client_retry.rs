@@ -11,7 +11,7 @@ use core::{
 };
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::need::Cap;
-use nitori_hetero::sum::{Sum, Sum1};
+use nitori_hetero::sum::Sum;
 use sakuya_connection::v1::{self, application_handles::entry::ConnectionLoan};
 use sakuya_connection_multipath as mp;
 use sakuya_datagram_routing_v1::route::recognizer::ConnectionIdLengths;
@@ -335,8 +335,16 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 
+        let published = shared_address_table::<NoAddressLink>();
+        published
+            .writer
+            .set_local_punch_addresses([LocalPunchAddress {
+                address: candidate,
+                local: server_addr,
+            }]);
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
             server_conn.clone(),
+            published.reader,
         )));
         tasks.push(tokio::task::spawn_local(drive_client_beside::<
             _,
@@ -365,7 +373,6 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
 
         let punch = PublishedCandidate {
             address: candidate,
-            local: Some(Sum1::V0(server_addr)),
             reachability: Reachability::Punch,
         };
         server_conn.lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(

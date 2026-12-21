@@ -492,25 +492,33 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.try_charge_entity_with(now, |at, by| clock.checked_add(at, by))
+        self.check_charge_entity_with(now, |at, by| clock.checked_add(at, by))?;
+        Ok(self.commit_entity_charge())
     }
 
-    pub(crate) fn try_charge_entity_with(
+    pub(crate) fn check_charge_entity_with(
         &mut self,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<ProbePrepayment, QuotaExhaustedError> {
+    ) -> Result<u64, QuotaExhaustedError> {
         self.refill_with(now, checked_add);
-        let prepaid = self.config.prepaid_per_probe();
-        let Some(after_charge) = self.tokens.checked_sub(prepaid) else {
+        let required = self.config.prepaid_per_probe();
+        if self.tokens < required {
             return Err(QuotaExhaustedError {
                 available: self.tokens,
-                required: prepaid,
+                required,
                 retry_after: self.next_refill_delay(now),
             });
-        };
-        self.tokens = after_charge;
-        Ok(ProbePrepayment { bytes: prepaid })
+        }
+        Ok(required)
+    }
+
+    /// The same loan checked the balance before claiming the path.
+    pub(crate) fn commit_entity_charge(&mut self) -> ProbePrepayment {
+        let bytes = self.config.prepaid_per_probe();
+        debug_assert!(self.tokens >= bytes);
+        self.tokens -= bytes;
+        ProbePrepayment { bytes }
     }
 
     /// Refills up to `now` and returns the current available bytes.
@@ -546,8 +554,8 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
-        self.refill(clock, now);
-        self.tokens >= self.config.prepaid_per_probe()
+        self.check_charge_entity_with(now, |at, by| clock.checked_add(at, by))
+            .is_ok()
     }
 
     /// Returns the instant at which the next discrete refill will add bytes,

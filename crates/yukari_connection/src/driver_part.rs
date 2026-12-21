@@ -9,7 +9,6 @@ use nitori_driver::{
     nitori_hetero::List,
     react::{NodeEnding, NodeStarted},
 };
-use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     connection_driver::FindPartRetained,
     dispatch::FrameReceivers,
@@ -38,7 +37,6 @@ use sakuya_connection::{
     },
 };
 use sakuya_connection_multipath::{MultipathChoices, paths::PathAdmissions};
-use sakuya_link::Link;
 use sakuya_wire::parts::{Alternative, Lookup};
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::{
@@ -53,7 +51,6 @@ use crate::{
     driver_state::YukariStateOf,
     error::ConnectionError,
     feedback::ReturnYukariControl,
-    local_addr::LocalSocketAddr,
     negotiation_driver::{
         NegotiateYukari, ScheduleYukariNegotiation, ValidateLocalYukariOffer,
         YukariNegotiationCheck,
@@ -81,7 +78,6 @@ nitori_driver::part! {
         T: Choices<
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: Sum + 'static>,
         >,
         P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
             + PartStarts<T, P>

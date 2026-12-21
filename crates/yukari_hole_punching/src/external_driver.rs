@@ -11,9 +11,8 @@ use nitori_driver::{
     driver::Lend,
     need::{Cap, Ref},
 };
-use nitori_hetero::{List, list_pat, sum::Sum};
+use nitori_hetero::{List, list_pat};
 use sakuya_connection::{
-    clock::ConnectionChoices,
     connection_driver::{ConnectionComposition, FindPartRetained},
     error::ConnectionErrorsOf,
     kind,
@@ -41,7 +40,6 @@ use yukari_connection::{
 
 type ChoicesOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Choices;
 type ProtocolOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Protocol;
-type LocalOf<S> = <<ChoicesOf<S> as ConnectionChoices>::Link as Link>::Local;
 
 type PublisherNeeds<T, P> = List![
     Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
@@ -57,7 +55,7 @@ type PublisherNeeds<T, P> = List![
 /// [`yukari_connection::Part`].
 pub trait YukariEntityAccess:
     ConnectionAccess<
-        Choices: Choices<Side: ServerSideTypes, Clock: 'static, Link: Link<Local: Sum + 'static>>,
+        Choices: Choices<Side: ServerSideTypes, Clock: 'static>,
         Protocol: LogicalPathKeys
                       + PartStarts<Self::Choices, Self::Protocol>
                       + ConnectionErrorsOf
@@ -73,11 +71,7 @@ pub trait YukariEntityAccess:
 
 impl<C> YukariEntityAccess for C where
     C: ConnectionAccess<
-            Choices: Choices<
-                Side: ServerSideTypes,
-                Clock: 'static,
-                Link: Link<Local: Sum + 'static>,
-            >,
+            Choices: Choices<Side: ServerSideTypes, Clock: 'static>,
             Protocol: LogicalPathKeys
                           + PartStarts<Self::Choices, Self::Protocol>
                           + ConnectionErrorsOf
@@ -111,12 +105,12 @@ where
     )
 }
 
-struct PublishedSnapshot<Local> {
-    desired: Vec<PublishedCandidate<Local>>,
+struct PublishedSnapshot {
+    desired: Vec<PublishedCandidate>,
     version: u64,
 }
 
-impl<Local: Sum + 'static> PublishedSnapshot<Local> {
+impl PublishedSnapshot {
     fn collect<AL>(published: &impl PublishedCandidateAddresses<AL>) -> Self
     where
         AL: Link<Local = SocketAddr, Peer = SocketAddr>,
@@ -125,12 +119,6 @@ impl<Local: Sum + 'static> PublishedSnapshot<Local> {
         let version = published.visit_published_candidates(|candidate| {
             desired.push(PublishedCandidate {
                 address: *candidate.address(),
-                // Keep the candidate even when the connection has no
-                // local link alternative for this socket address.
-                local: candidate
-                    .local()
-                    .copied()
-                    .and_then(|local| Local::try_inject(local).ok()),
                 reachability: reachability_from_candidate_kind(candidate.kind()),
             });
         });
@@ -202,7 +190,7 @@ where
             Some(PublisherStep::Publish(epoch)) => epoch,
         };
         let PublishedSnapshot { desired, version } =
-            PublishedSnapshot::<LocalOf<S>>::collect::<AL>(&published_addresses);
+            PublishedSnapshot::collect::<AL>(&published_addresses);
         // Reading the external source can itself let the connection advance.
         // Subscribe in the same loan as the final generation check.
         let Some(Ok(wait)) = with_open_entity(&handle, |guard| {
@@ -225,10 +213,11 @@ where
 mod client;
 pub use client::{
     ClockOf, LinkOf, YukariClientAccess, drive_client_beside, drive_client_orchestrator,
+    drive_client_with_locals,
 };
 
 #[cfg(test)]
 mod tests;
 
 mod probes;
-pub use probes::{YukariEntityProbeAccess, drive_entity_probes};
+pub use probes::{YukariEntityProbeAccess, drive_entity_probes, drive_entity_probes_with};

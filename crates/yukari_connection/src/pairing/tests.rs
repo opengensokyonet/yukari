@@ -105,13 +105,12 @@ fn request_pairing_only_escalates_and_never_downgrades() {
 #[test]
 fn entity_pairing_all_eight_branches() {
     let limit = MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap();
-    let mut published = PublishTable::<SocketAddr>::new(limit);
+    let mut published = PublishTable::new(limit);
     published
         .set_slot(
             VarInt::from(0u8),
             PublishedCandidate {
                 address: "1.1.1.1:443".parse().unwrap(),
-                local: None,
                 reachability: Reachability::Relay,
             },
         )
@@ -121,7 +120,6 @@ fn entity_pairing_all_eight_branches() {
             VarInt::from(1u8),
             PublishedCandidate {
                 address: "8.8.8.8:443".parse().unwrap(),
-                local: Some("10.0.0.1:443".parse().unwrap()),
                 reachability: Reachability::Open,
             },
         )
@@ -131,7 +129,6 @@ fn entity_pairing_all_eight_branches() {
             VarInt::from(2u8),
             PublishedCandidate {
                 address: "9.9.9.9:5000".parse().unwrap(),
-                local: Some("10.0.0.2:5000".parse().unwrap()),
                 reachability: Reachability::Punch,
             },
         )
@@ -141,7 +138,6 @@ fn entity_pairing_all_eight_branches() {
             VarInt::from(3u8),
             PublishedCandidate {
                 address: "4.4.4.4:5000".parse().unwrap(),
-                local: None,
                 reachability: Reachability::Punch,
             },
         )
@@ -317,56 +313,29 @@ fn entity_pairing_all_eight_branches() {
         tokens_before
     );
 
-    // 8b. Punch with local = None -> AcceptWithoutActiveProbe without charging bucket
-    assert_eq!(
-        core.on_pair_path(
-            &pair_frame(6, "4.4.4.4:5000", "5.5.5.5:1000"),
-            EntityPathStatus::UnusedOrPrepared,
-            &published,
-            &mut quota,
-            &filter,
-            &clock,
-            TestInstant::ZERO,
-        ),
-        Ok(EntityPairAction::AcceptWithoutActiveProbe {
-            path_id: PathId::new(6)
-        })
-    );
-    assert_eq!(
-        quota.available_bytes(&clock, TestInstant::ZERO),
-        tokens_before
-    );
-
-    // 8c. Punch with local = Some -> ActiveProbe charges bucket
-    match core
-        .on_pair_path(
-            &pair_frame(7, "9.9.9.9:5000", "5.5.5.5:1000"),
-            EntityPathStatus::UnusedOrPrepared,
-            &published,
-            &mut quota,
-            &filter,
-            &clock,
-            TestInstant::ZERO,
-        )
-        .unwrap()
-    {
-        EntityPairAction::ActiveProbe {
-            path_id,
-            local,
-            client,
-            prepayment,
-        } => {
-            assert_eq!(path_id, PathId::new(7));
-            assert_eq!(local, "10.0.0.2:5000".parse::<SocketAddr>().unwrap());
-            assert_eq!(client, "5.5.5.5:1000".parse::<SocketAddr>().unwrap());
-            assert_eq!(prepayment.bytes(), 512);
-        }
-        other => panic!("unexpected action: {other:?}"),
+    // Punch requests carry the pair and leave the entire balance available.
+    for (id, addr) in [(6, "4.4.4.4:5000"), (7, "9.9.9.9:5000")] {
+        let frame = pair_frame(id, addr, "5.5.5.5:1000");
+        assert_eq!(
+            core.on_pair_path(
+                &frame,
+                EntityPathStatus::UnusedOrPrepared,
+                &published,
+                &mut quota,
+                &filter,
+                &clock,
+                TestInstant::ZERO
+            ),
+            Ok(EntityPairAction::ActiveProbe {
+                path_id: frame.path_id().get(),
+                addresses: frame.addresses(),
+            })
+        );
+        assert_eq!(
+            quota.available_bytes(&clock, TestInstant::ZERO),
+            tokens_before
+        );
     }
-    assert_eq!(
-        quota.available_bytes(&clock, TestInstant::ZERO),
-        tokens_before - 512
-    );
 
     // 8d. Drain bucket -> Punch degrades gracefully to AcceptWithoutActiveProbe
     while quota.try_charge_entity(&clock, TestInstant::ZERO).is_ok() {}
@@ -389,13 +358,12 @@ fn entity_pairing_all_eight_branches() {
 #[test]
 fn entity_pairing_filters_disallowed_client_addresses_without_charging_quota() {
     let limit = MaxCandidateAddresses::new(VarInt::from(4u8)).unwrap();
-    let mut published = PublishTable::<SocketAddr>::new(limit);
+    let mut published = PublishTable::new(limit);
     published
         .set_slot(
             VarInt::from(0u8),
             PublishedCandidate {
                 address: "9.9.9.9:5000".parse().unwrap(),
-                local: Some("10.0.0.2:5000".parse().unwrap()),
                 reachability: Reachability::Punch,
             },
         )
@@ -405,7 +373,6 @@ fn entity_pairing_filters_disallowed_client_addresses_without_charging_quota() {
             VarInt::from(1u8),
             PublishedCandidate {
                 address: "[2001:db8::1]:5000".parse().unwrap(),
-                local: Some("[2001:db8::2]:5000".parse().unwrap()),
                 reachability: Reachability::Punch,
             },
         )
@@ -463,7 +430,24 @@ fn entity_pairing_filters_disallowed_client_addresses_without_charging_quota() {
         initial_tokens
     );
 
-    // Private client address is rejected when allow_private = false, without debiting quota.
+    let private = pair_frame(12, "9.9.9.9:5000", "192.168.1.50:5000");
+    assert_eq!(
+        core.on_pair_path(
+            &private,
+            EntityPathStatus::UnusedOrPrepared,
+            &published,
+            &mut quota,
+            &default_filter,
+            &clock,
+            TestInstant::ZERO
+        ),
+        Ok(EntityPairAction::ActiveProbe {
+            path_id: private.path_id().get(),
+            addresses: private.addresses(),
+        })
+    );
+
+    // The same destination is filtered when private probes are disabled.
     let no_private = AddressFilterPolicy::new(false);
     assert_eq!(
         core.on_pair_path(
@@ -686,13 +670,12 @@ fn path_retirement_and_bounded_withdrawn_blocks_prevent_unbounded_growth() {
     // 1. EntityPairingCore::on_path_retired removes seen_pairs entry so path_id
     //    can be reused cleanly after retirement.
     let limit = MaxCandidateAddresses::new(VarInt::from(2u8)).unwrap();
-    let mut published = PublishTable::<SocketAddr>::new(limit);
+    let mut published = PublishTable::new(limit);
     published
         .set_slot(
             VarInt::from(0u8),
             PublishedCandidate {
                 address: "1.1.1.1:443".parse().unwrap(),
-                local: None,
                 reachability: Reachability::Relay,
             },
         )

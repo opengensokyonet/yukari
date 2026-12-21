@@ -1,6 +1,6 @@
 //! Short loans for observing an entity probe's link choices and submitting it.
 
-use core::marker::PhantomData;
+use core::{marker::PhantomData, net::SocketAddr};
 use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
@@ -32,12 +32,9 @@ use snafu::Snafu;
 use super::{
     EntityProbe, EntityProbeOutcome, LocalSocketAddr, PairedPath, ProbeFailure, operations,
 };
-use crate::{
-    Part, YUKARI_AUTH,
-    driver_state::{LocalOf, YukariStateOf},
-};
+use crate::{Part, YUKARI_AUTH, driver_state::YukariStateOf, quota::QuotaExhaustedError};
 
-type Request<T> = EntityProbe<InstantOf<T>, LocalOf<T>>;
+type Request<T> = EntityProbe<InstantOf<T>>;
 
 /// Why a supplied link was not accepted for an entity probe.
 #[derive(Debug, Snafu)]
@@ -46,9 +43,15 @@ pub enum StartEntityProbeError<C> {
     /// This connection no longer needs or cannot accept this request.
     #[snafu(display("entity probe no longer pending on a prepared path"))]
     Stale,
-    /// No live link on the same binding and local end matches this peer.
+    /// The supplied peer is not the requested client socket address.
     #[snafu(display("link does not match the requested entity probe"))]
     LinkMismatch,
+    /// The remaining budget cannot cover this probe. The request is closed.
+    #[snafu(display("insufficient entity probe quota"))]
+    QuotaExhausted {
+        /// Budget at submission.
+        source: QuotaExhaustedError,
+    },
     /// Multipath could not claim the path or add the candidate.
     #[snafu(display("failed to claim the entity probe path and add the link"))]
     ClaimAndAdd {
@@ -73,7 +76,7 @@ pub type YukariEntityProbeNeeds<T, P> = SequentialNeeds<
     ],
 >;
 
-/// Submit a link or give up one specific prepaid entity probe.
+/// Submit a link or give up one specific pending entity probe.
 pub struct YukariEntityProbeCap<T, P>(PhantomData<fn() -> (T, P)>);
 
 /// A short loan for an entity's outstanding active probes.
@@ -91,12 +94,7 @@ where
 
 impl<T, P, I> YukariEntityProbeGuard<'_, T, P, I>
 where
-    T: Choices<
-            Side: ServerSideTypes,
-            Host: MultipathChoices,
-            Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: Sum + 'static>,
-        >,
+    T: Choices<Side: ServerSideTypes, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -104,15 +102,9 @@ where
         + 'static,
     I: Pos<Inner: Pos<Tail: Pos<Tail: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>>>,
 {
-    fn matches_local(probe: &Request<T>, id: &LinkIdOf<T>) -> bool {
-        &id.local == probe.local()
-            || matches!((id.local.as_socket_addr(), probe.local().as_socket_addr()),
-                (Some(a), Some(b)) if a == b)
-    }
-
     // The state and the path table belong to different levels of the
     // driver. Inspect both during the same loan, releasing each view in turn.
-    fn pending(&mut self, probe: &Request<T>) -> Option<(u64, InstantOf<T>)> {
+    fn pending(&mut self, probe: &Request<T>) -> Option<InstantOf<T>> {
         let (live, next) = self
             .steps
             .reborrow()
@@ -120,19 +112,22 @@ where
                 if closing.is_written() {
                     return None;
                 }
-                Some((state.entity()?.prepaid_bytes(probe)?, clock.now()))
+                state.entity()?.is_pending(probe).then(|| clock.now())
             });
-        let prepayment = live?;
+        let at = live?;
         next.next(|tables| {
             let state = tables.iter().next()?.1.paths()?.state(probe.path_id())?;
-            (state == State::Prepared).then_some(prepayment)
+            (state == State::Prepared).then_some(at)
         })
         .0
     }
 
     /// Live link identities at the requested local end, in entry order.
     /// Reading them neither takes the request nor starts any link operation.
-    pub fn links(&mut self, probe: &Request<T>) -> Vec<LinkIdOf<T>> {
+    pub fn links(&mut self, probe: &Request<T>, local: SocketAddr) -> Vec<LinkIdOf<T>>
+    where
+        <T::Link as Link>::Local: LocalSocketAddr,
+    {
         if self.pending(probe).is_none() {
             return Vec::new();
         }
@@ -142,7 +137,7 @@ where
                 .iter()
                 .filter_map(|(_, entry)| {
                     let id = entry.id();
-                    Self::matches_local(probe, id).then(|| id.clone())
+                    (id.local.as_socket_addr() == Some(local)).then(|| id.clone())
                 })
                 .collect()
         })
@@ -155,11 +150,11 @@ where
         &mut self,
         probe: &Request<T>,
         source: &LinkIdOf<T>,
-    ) -> Option<<T::Link as Link>::ConnectBeside> {
+    ) -> Option<<T::Link as Link>::ConnectBeside>
+    where
+        <T::Link as Link>::Peer: Sum + 'static,
+    {
         self.pending(probe)?;
-        if !Self::matches_local(probe, source) {
-            return None;
-        }
         self.steps
             .reborrow()
             .skip()
@@ -176,7 +171,7 @@ where
     /// Stop trying this request, leaving the path available to direct traffic.
     /// A superseded or already resolved request has no effect.
     pub fn skip(mut self, probe: &Request<T>, reason: ProbeFailure) -> bool {
-        let Some((_, at)) = self.pending(probe) else {
+        let Some(at) = self.pending(probe) else {
             return false;
         };
         self.steps
@@ -194,26 +189,35 @@ where
     /// # Errors
     ///
     /// Returns [`StartEntityProbeError`] if the request is stale, the link
-    /// does not match, or multipath rejects the claim or candidate.
+    /// does not match, quota is exhausted, or multipath rejects the operation.
     pub fn submit(
         mut self,
         probe: &Request<T>,
         link: T::Link,
-    ) -> Result<PairedPath<InstantOf<T>>, StartEntityProbeError<CloseCauseOf<T, P>>> {
+    ) -> Result<PairedPath<InstantOf<T>>, StartEntityProbeError<CloseCauseOf<T, P>>>
+    where
+        <T::Link as Link>::Peer: LocalSocketAddr,
+    {
         let id = probe.path_id();
-        let (prepaid, at) = self.pending(probe).ok_or(StartEntityProbeError::Stale)?;
-        let next = self.steps.skip().skip();
-        let (matches, next) = next.next(|entries| {
-            let candidate = link.id();
-            entries.iter().any(|(_, entry)| {
-                let source = entry.id();
-                Self::matches_local(probe, source)
-                    && operations::matches_beside(source, candidate, probe.addresses().client())
-            })
-        });
-        if !matches {
+        let at = self.pending(probe).ok_or(StartEntityProbeError::Stale)?;
+        if link.id().peer.as_socket_addr() != Some(probe.addresses().client()) {
             return Err(StartEntityProbeError::LinkMismatch);
         }
+        let (checked, next) = self.steps.next(|list_pat![_closing, state, clock]| {
+            let entity = state.entity_mut().expect("pending entity probe");
+            match entity
+                .quota
+                .check_charge_entity_with(at, |at, by| clock.checked_add(at, by))
+            {
+                Ok(bytes) => Ok(bytes),
+                Err(source) => {
+                    state.finish_probe(probe, EntityProbeOutcome::QuotaExhausted { at, source });
+                    Err(StartEntityProbeError::QuotaExhausted { source })
+                }
+            }
+        });
+        let prepaid = checked?;
+        let next = next.skip().skip();
         let options = CandidateLinkOptions {
             peer_address_may_change: false,
             ..operations::candidate_link_options(prepaid)
@@ -223,6 +227,13 @@ where
         claimed.map_err(|source| StartEntityProbeError::ClaimAndAdd { source })?;
         let path = PairedPath::new(id, probe.addresses().entity());
         next.next(|state| {
+            // No other charge can intervene during this connection loan.
+            let charged = state
+                .entity_mut()
+                .expect("claimed entity probe")
+                .quota
+                .commit_entity_charge();
+            debug_assert_eq!(charged.bytes(), prepaid);
             let recorded = state.finish_probe(
                 probe,
                 EntityProbeOutcome::Started {

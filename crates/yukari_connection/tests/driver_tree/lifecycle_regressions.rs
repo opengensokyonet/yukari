@@ -11,7 +11,7 @@ use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::{driver::ViewField, need::Cap};
-use nitori_hetero::{list::list, sum::Sum2};
+use nitori_hetero::list::list;
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
     connection_driver::ConnectionDriver,
@@ -333,7 +333,6 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
 
         let candidate = PublishedCandidate {
             address: server_addr,
-            local: Some(Sum2::V0(server_addr)),
             reachability: Reachability::Open,
         };
         server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
@@ -505,7 +504,6 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         let mut h = Harness::connect_enabled().await;
         let candidate = PublishedCandidate {
             address: h.server_addr,
-            local: Some(Sum2::V0(h.server_addr)),
             reachability: Reachability::Open,
         };
         h.lend_entity(|g| g.sync_desired(&[candidate])).unwrap();
@@ -612,7 +610,6 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
 
         let punch = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -672,7 +669,9 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .unwrap();
 
         assert_eq!(path.path_id(), PathId::new(1));
-        let entity = super::support::submit_entity_probe(&c.server_conn, path.path_id()).await;
+        let entity =
+            super::support::submit_entity_probe(&c.server_conn, path.path_id(), c.server_addr)
+                .await;
         wait_until("paired path abandoned as unstable", || {
             matches!(
                 path.snapshot().abandoned,

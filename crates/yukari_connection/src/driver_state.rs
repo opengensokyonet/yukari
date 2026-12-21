@@ -1,6 +1,6 @@
 //! Connection-tree driver state for the Yukari extension.
 
-use core::{net::SocketAddr, ops::Sub, task::Waker, time::Duration};
+use core::{ops::Sub, task::Waker, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nitori_driver::{
@@ -11,14 +11,13 @@ use nitori_driver::{
 };
 use nitori_hetero::list::List0;
 use sakuya_connection::{
-    clock::{ConnectionChoices, InstantOf},
+    clock::InstantOf,
     kind,
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
     v1::Choices,
 };
 use sakuya_connection_multipath::paths::{PathIdStatus, Paths, State as PathState};
-use sakuya_link::Link;
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::{role::Role, transport_error::TransportErrorCode};
 use yukari_wire::{
@@ -60,11 +59,8 @@ pub(crate) fn entity_path_status<F>(paths: &Paths<F>, path_id: PathId) -> Entity
     }
 }
 
-/// Local endpoint type for links in connection choices `T`.
-pub type LocalOf<T> = <<T as ConnectionChoices>::Link as Link>::Local;
-
 /// Connection-tree [`YukariState`] specialized for choices `T`.
-pub type YukariStateOf<T> = YukariState<InstantOf<T>, LocalOf<T>>;
+pub type YukariStateOf<T> = YukariState<InstantOf<T>>;
 
 /// Client-side protocol state active once Yukari is negotiated on a client.
 #[derive(Debug)]
@@ -82,21 +78,21 @@ pub(crate) struct ClientMechanismState<I> {
 
 /// Entity-side protocol state active once Yukari is negotiated on a server.
 #[derive(Debug)]
-pub(crate) struct EntityMechanismState<I, Local = SocketAddr> {
+pub(crate) struct EntityMechanismState<I> {
     pub(crate) max_candidate_addresses: MaxCandidateAddresses,
-    pub(crate) publish_table: PublishTable<Local>,
-    pub(crate) pairing: EntityPairingCore<Local>,
+    pub(crate) publish_table: PublishTable,
+    pub(crate) pairing: EntityPairingCore,
     pub(crate) request_pairing: RequestPairingSender,
     pub(crate) quota: ProbeTokenBucket<I>,
     pub(crate) address_filter: AddressFilterPolicy,
     pub(crate) pending_abandons: BTreeMap<PathId, TransportErrorCode>,
     pub(crate) pending_ready_pairs: BTreeMap<PathId, PairPathFrame>,
-    pub(crate) pending_probes: VecDeque<PendingProbe<I, Local>>,
+    pub(crate) pending_probes: VecDeque<PendingProbe<I>>,
     pub(crate) probe_paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) started_paths: BTreeSet<PathId>,
 }
 
-impl<I, Local> EntityMechanismState<I, Local> {
+impl<I> EntityMechanismState<I> {
     pub(crate) fn insert_pending_abandon(&mut self, path_id: PathId, error: TransportErrorCode) {
         self.pending_abandons.insert(path_id, error);
     }
@@ -109,17 +105,17 @@ impl<I, Local> EntityMechanismState<I, Local> {
     }
 }
 
-pub(crate) enum MechanismPhase<I, Local = SocketAddr> {
+pub(crate) enum MechanismPhase<I> {
     Negotiating { args: YukariArgs },
     Disabled,
     Client(ClientMechanismState<I>),
-    Entity(EntityMechanismState<I, Local>),
+    Entity(EntityMechanismState<I>),
 }
 
 /// Connection-node component holding the live Yukari protocol state,
 /// signaling queues, and internal wakeups.
-pub struct YukariState<I, Local = SocketAddr> {
-    pub(crate) phase: MechanismPhase<I, Local>,
+pub struct YukariState<I> {
+    pub(crate) phase: MechanismPhase<I>,
     pub(crate) actor_waker: Option<ComponentWaker>,
     pub(crate) control_pending: bool,
     pub(crate) pairing_required_close: bool,
@@ -143,21 +139,21 @@ mod number {
     pub struct YukariState;
 }
 
-impl<I, Local> Numbered for YukariState<I, Local> {
+impl<I> Numbered for YukariState<I> {
     type Number = <number::YukariState as Numbered>::Number;
 }
 
-impl<I, Local> ExternalAuthority for YukariState<I, Local> {
+impl<I> ExternalAuthority for YukariState<I> {
     type Authority = YukariAuth;
 }
 
-impl<I, Local> Drop for YukariState<I, Local> {
+impl<I> Drop for YukariState<I> {
     fn drop(&mut self) {
         self.wake_observers();
     }
 }
 
-impl<I, Local> YukariState<I, Local> {
+impl<I> YukariState<I> {
     pub(crate) fn new(args: YukariArgs) -> Self {
         Self {
             phase: MechanismPhase::Negotiating { args },
@@ -208,14 +204,14 @@ impl<I, Local> YukariState<I, Local> {
         }
     }
 
-    pub(crate) fn entity(&self) -> Option<&EntityMechanismState<I, Local>> {
+    pub(crate) fn entity(&self) -> Option<&EntityMechanismState<I>> {
         match &self.phase {
             MechanismPhase::Entity(entity) => Some(entity),
             _ => None,
         }
     }
 
-    pub(crate) fn entity_mut(&mut self) -> Option<&mut EntityMechanismState<I, Local>> {
+    pub(crate) fn entity_mut(&mut self) -> Option<&mut EntityMechanismState<I>> {
         match &mut self.phase {
             MechanismPhase::Entity(entity) => Some(entity),
             _ => None,
@@ -618,7 +614,6 @@ impl<I, Local> YukariState<I, Local> {
     ) -> Option<TransportErrorCode>
     where
         I: Ord + Copy + Sub<Output = Duration>,
-        Local: Clone,
     {
         if path_id == PathId::ZERO {
             return None;
@@ -659,19 +654,10 @@ impl<I, Local> YukariState<I, Local> {
         };
         match action {
             Ok(EntityPairAction::AbandonPath { error, .. }) => Some(error),
-            Ok(EntityPairAction::ActiveProbe {
-                path_id,
-                local,
-                client,
-                prepayment,
-            }) => {
-                debug_assert_eq!(client, pending.addresses().client());
-                entity.pending_probes.push_back(PendingProbe::new(
-                    path_id,
-                    pending.addresses(),
-                    local,
-                    prepayment,
-                ));
+            Ok(EntityPairAction::ActiveProbe { path_id, addresses }) => {
+                entity
+                    .pending_probes
+                    .push_back(PendingProbe::new(path_id, addresses));
                 self.wake_observers();
                 None
             }
@@ -728,7 +714,7 @@ impl<I, Local> YukariState<I, Local> {
     }
 }
 
-impl<I: core::fmt::Debug, Local: core::fmt::Debug> core::fmt::Debug for YukariState<I, Local> {
+impl<I: core::fmt::Debug> core::fmt::Debug for YukariState<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("YukariState")
             .field("is_negotiating", &self.is_negotiating())

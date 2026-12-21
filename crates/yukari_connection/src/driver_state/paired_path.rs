@@ -198,7 +198,7 @@ impl<I> Drop for ClientMechanismState<I> {
     }
 }
 
-impl<I, Local> YukariState<I, Local> {
+impl<I> YukariState<I> {
     pub(crate) fn record_client_pair_started(&mut self, path_id: PathId, entity: SocketAddr) {
         if path_id != PathId::ZERO
             && let Some(client) = self.client_mut()

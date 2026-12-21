@@ -201,7 +201,7 @@ pub enum EntityPathStatus {
 
 /// Action required on the entity side after validating a `PAIR_PATH` frame.
 #[derive(Debug, PartialEq, Eq)]
-pub enum EntityPairAction<Local = SocketAddr> {
+pub enum EntityPairAction {
     /// Duplicate or abandoned path pairing; ignore without error.
     Ignore,
     /// Candidate address is absent from the entity's current publish table;
@@ -218,17 +218,12 @@ pub enum EntityPairAction<Local = SocketAddr> {
         /// Path identifier from the `PAIR_PATH` frame.
         path_id: PathId,
     },
-    /// Send an active probe from `local` toward `client` using the debited
-    /// [`ProbePrepayment`] voucher.
+    /// Request a link for an active probe. No quota is reserved yet.
     ActiveProbe {
         /// Path identifier from the `PAIR_PATH` frame.
         path_id: PathId,
-        /// Entity local socket associated with the candidate address.
-        local: Local,
-        /// Target client socket address from `PAIR_PATH`.
-        client: SocketAddr,
-        /// Capability voucher proving probe quota was debited.
-        prepayment: ProbePrepayment,
+        /// Paired candidate and target client addresses.
+        addresses: PairAddresses,
     },
 }
 
@@ -273,23 +268,21 @@ impl PairPathProtocolError {
 
 /// Entity-side protocol state machine validating incoming `PAIR_PATH` frames.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntityPairingCore<Local = SocketAddr> {
+pub struct EntityPairingCore {
     seen_pairs: BTreeMap<PathId, PairAddresses>,
-    _marker: core::marker::PhantomData<fn() -> Local>,
 }
 
-impl<Local> Default for EntityPairingCore<Local> {
+impl Default for EntityPairingCore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<Local> EntityPairingCore<Local> {
+impl EntityPairingCore {
     /// Creates an empty entity pairing state machine.
     pub fn new() -> Self {
         Self {
             seen_pairs: BTreeMap::new(),
-            _marker: core::marker::PhantomData,
         }
     }
 
@@ -305,14 +298,13 @@ impl<Local> EntityPairingCore<Local> {
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
-        published: &PublishTable<Local>,
+        published: &PublishTable,
         quota: &mut ProbeTokenBucket<C::Instant>,
         filter: &AddressFilterPolicy,
         clock: &C,
         now: C::Instant,
-    ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
+    ) -> Result<EntityPairAction, PairPathProtocolError>
     where
-        Local: Clone,
         C: MonotonicClock,
     {
         self.on_pair_path_with(
@@ -340,9 +332,8 @@ impl<Local> EntityPairingCore<Local> {
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
-        published: &'p PublishTable<Local>,
-    ) -> Result<Result<&'p PublishedCandidate<Local>, EntityPairAction<Local>>, PairPathProtocolError>
-    {
+        published: &'p PublishTable,
+    ) -> Result<Result<&'p PublishedCandidate, EntityPairAction>, PairPathProtocolError> {
         let path_id = frame.path_id().get();
         if path_id == PathId::ZERO {
             return Err(PairPathProtocolError::InitialPathForbidden {
@@ -390,8 +381,8 @@ impl<Local> EntityPairingCore<Local> {
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
-        published: &PublishTable<Local>,
-    ) -> Result<EntityPairAction<Local>, PairPathProtocolError> {
+        published: &PublishTable,
+    ) -> Result<EntityPairAction, PairPathProtocolError> {
         match self.validate_and_record_pair(frame, path_status, published)? {
             Ok(_) => Ok(EntityPairAction::AcceptWithoutActiveProbe {
                 path_id: frame.path_id().get(),
@@ -405,14 +396,13 @@ impl<Local> EntityPairingCore<Local> {
         &mut self,
         frame: &PairPathFrame,
         path_status: EntityPathStatus,
-        published: &PublishTable<Local>,
+        published: &PublishTable,
         quota: &mut ProbeTokenBucket<I>,
         filter: &AddressFilterPolicy,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<EntityPairAction<Local>, PairPathProtocolError>
+    ) -> Result<EntityPairAction, PairPathProtocolError>
     where
-        Local: Clone,
         I: Ord + Copy + Sub<Output = Duration>,
     {
         let candidate = match self.validate_and_record_pair(frame, path_status, published)? {
@@ -430,16 +420,8 @@ impl<Local> EntityPairingCore<Local> {
                 if !filter.is_allowed(addresses.client()) {
                     return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
                 }
-                let Some(local) = candidate.local.clone() else {
-                    return Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id });
-                };
-                match quota.try_charge_entity_with(now, checked_add) {
-                    Ok(prepayment) => Ok(EntityPairAction::ActiveProbe {
-                        path_id,
-                        local,
-                        client: addresses.client(),
-                        prepayment,
-                    }),
+                match quota.check_charge_entity_with(now, checked_add) {
+                    Ok(_) => Ok(EntityPairAction::ActiveProbe { path_id, addresses }),
                     Err(_) => Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id }),
                 }
             }

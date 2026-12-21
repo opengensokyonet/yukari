@@ -27,7 +27,7 @@ use snafu::{ResultExt as _, Snafu};
 use crate::{
     Part, YUKARI_AUTH,
     capabilities::{EntityProbe, PairedPath},
-    driver_state::{LocalOf, YukariStateOf},
+    driver_state::YukariStateOf,
     negotiation::NegotiationState,
     pairing::RequestPairingSender,
     publish_table::{PublishSlotError, PublishTable, PublishedCandidate},
@@ -82,7 +82,7 @@ where
 
     /// Snapshot of active probes still needed by this connection. No request
     /// is consumed. Independent readers can follow the same decision.
-    pub fn pending_probes(&self) -> Vec<EntityProbe<InstantOf<T>, LocalOf<T>>> {
+    pub fn pending_probes(&self) -> Vec<EntityProbe<InstantOf<T>>> {
         self.state.entity().map_or_else(Vec::new, |entity| {
             entity
                 .pending_probes
@@ -98,7 +98,7 @@ where
     }
 
     /// Returns the entity's [`PublishTable`] if Yukari is enabled as an entity.
-    pub fn publish_table(&self) -> Option<&PublishTable<LocalOf<T>>> {
+    pub fn publish_table(&self) -> Option<&PublishTable> {
         self.state.entity().map(|e| &e.publish_table)
     }
 
@@ -139,11 +139,8 @@ where
     /// generation counters are exhausted.
     pub fn sync_desired(
         &mut self,
-        desired: &[PublishedCandidate<LocalOf<T>>],
-    ) -> Result<(), EntityMutationError>
-    where
-        LocalOf<T>: Clone + PartialEq,
-    {
+        desired: &[PublishedCandidate],
+    ) -> Result<(), EntityMutationError> {
         crate::capabilities::operations::sync_entity_desired(self.state, desired)?;
         self.state.publication_changed();
         self.wake_if_pending();
@@ -160,7 +157,7 @@ where
     pub fn set_slot(
         &mut self,
         index: VarInt,
-        candidate: PublishedCandidate<LocalOf<T>>,
+        candidate: PublishedCandidate,
     ) -> Result<(), EntityMutationError> {
         let entity = self
             .state

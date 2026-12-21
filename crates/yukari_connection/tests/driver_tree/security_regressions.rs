@@ -1,7 +1,6 @@
 use core::time::Duration;
 
 use nitori_driver::{driver::ViewField, need::Cap};
-use nitori_hetero::sum::Sum2;
 use sakuya_connection::{
     kind::Open,
     part::FirstParameterPosition,
@@ -78,7 +77,6 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
 
         let punch_candidate = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -165,7 +163,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             Err(BeginPairAndProbeError::CandidateMismatch { address }) if address == c.server_addr
         ));
 
-        // (e) AddressFiltered: loopback and private address when allow_private=false.
+        // The fixed loopback exclusion applies to the client address.
         let loopback = addr("127.0.0.1:50001");
         assert!(matches!(
             pair_call(
@@ -176,15 +174,21 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             ),
             Err(BeginPairAndProbeError::AddressFiltered { address }) if address == loopback
         ));
-        let private_client = addr("10.0.0.2:50001");
+        // The private-address policy applies to the actual destination.
+        let private_target = addr("10.0.0.1:443");
+        let private_link = within("private target", handle_2.connect_link(private_target))
+            .await
+            .unwrap()
+            .link()
+            .clone();
         assert!(matches!(
             pair_call(
-                link_srv.clone(),
-                pair_addrs(c.server_addr, private_client),
+                private_link,
+                pair_addrs(private_target, client_addr_2),
                 Reachability::Punch,
                 VarInt::from(1u8),
             ),
-            Err(BeginPairAndProbeError::AddressFiltered { address }) if address == private_client
+            Err(BeginPairAndProbeError::AddressFiltered { address }) if address == private_target
         ));
 
         // (f) LinkPeerMismatch: link peer is server_addr while addresses.entity is other_addr.
@@ -203,9 +207,10 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             c.client_path_state(PathId::new(1)) == Some(PathState::Prepared)
         })
         .await;
+        // The caller may still disclose its private client address.
         let path_1 = pair_call(
             link_srv,
-            pair_addrs(c.server_addr, client_addr_2),
+            pair_addrs(c.server_addr, addr("10.0.0.2:50001")),
             Reachability::Punch,
             VarInt::from(1u8),
         )
@@ -247,7 +252,6 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
 
         let candidate = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -449,6 +453,189 @@ fn a_m4_server_misconfigured_with_client_args_strips_param_and_closes_internal_e
             .flatten();
         assert_eq!(peer_param, None);
 
+        c.shut_down(true).await;
+    });
+}
+
+#[test]
+fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charge() {
+    use yukari_connection::capabilities::{
+        EntityProbeObservation, EntityProbeOutcome, StartEntityProbeError, YukariEntityProbeCap,
+    };
+    type Inspect = Cap<YukariEntityCap<ServerChoices, Parts>>;
+    type Submit = Cap<YukariEntityProbeCap<ServerChoices, Parts>>;
+    run(async {
+        let quota = ProbeQuotaConfig::new(
+            512,
+            512,
+            Duration::from_secs(120),
+            512,
+            ReachabilityReserve::new(0, 0, 0).unwrap(),
+        )
+        .unwrap();
+        let mut c = CustomEndpoints::start(
+            25,
+            thresholds(),
+            thresholds(),
+            YukariArgs::entity(quota, AddressFilterPolicy::default()),
+            standard_client_yukari(8),
+        )
+        .await;
+        c.wait_handshakes_and_yukari().await;
+        c.server_conn.lend_connection::<Inspect, (), _>(|loan| {
+            let ConnectionLoan::Live(mut g) = loan else {
+                panic!("server ended")
+            };
+            g.sync_desired(&[PublishedCandidate {
+                address: c.server_addr,
+                reachability: Reachability::Punch,
+            }])
+            .unwrap();
+        });
+        wait_until("candidate received and both paths prepared", || {
+            c.client_conn
+                .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|loan| {
+                    let ConnectionLoan::Live(mut g) = loan else {
+                        panic!("client ended")
+                    };
+                    g.candidates().unwrap().effective_candidates().len() == 1
+                })
+                && [1, 2]
+                    .into_iter()
+                    .all(|id| c.client_path_state(PathId::new(id)) == Some(PathState::Prepared))
+        })
+        .await;
+
+        // Let PAIR_PATH arrive while withholding direct probes.
+        c.net.set_path_mtu(Direction::ToServer, Some(200));
+        let mut handles = Vec::new();
+        for (id, local) in [(1, addr("192.0.2.2:50001")), (2, addr("192.0.2.3:50002"))] {
+            let (handle, driver) = c
+                .client_endpoint
+                .add_connect_only_binding::<_, super::fixtures::Primary>(
+                    c.net.bind(local),
+                    BindingDeclarations::default(),
+                )
+                .unwrap();
+            c.tasks.push(spawn_binding_driver(driver));
+            let link = within("client probe link", handle.connect_link(c.server_addr))
+                .await
+                .unwrap()
+                .link()
+                .clone();
+            let path = c
+                .client_conn
+                .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|loan| {
+                    let ConnectionLoan::Live(g) = loan else {
+                        panic!("client ended")
+                    };
+                    g.begin_pair_and_probe(
+                        link,
+                        pair_addrs(c.server_addr, local),
+                        Reachability::Punch,
+                        VarInt::from(1u8),
+                    )
+                    .unwrap()
+                });
+            assert_eq!(path, PathId::new(id));
+            handles.push(handle);
+        }
+        let pending = || {
+            c.server_conn.lend_connection::<Inspect, (), _>(|loan| {
+                let ConnectionLoan::Live(g) = loan else {
+                    panic!("server ended")
+                };
+                g.pending_probes()
+            })
+        };
+        wait_until("two requests without reserving quota", || {
+            pending().len() == 2
+        })
+        .await;
+        let requests = pending();
+        let [first, second] = requests.as_slice() else {
+            panic!("expected two requests")
+        };
+        let EntityProbeObservation::Waiting(changed) = second.observe() else {
+            panic!("already decided")
+        };
+
+        // The server has never used this binding on the connection.
+        let (new, driver) = c
+            .server_endpoint
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(addr("198.51.100.2:444")),
+                BindingDeclarations::default(),
+            )
+            .unwrap();
+        c.tasks.push(spawn_binding_driver(driver));
+        let first_link = within(
+            "first entity link",
+            new.connect_link(first.addresses().client()),
+        )
+        .await
+        .unwrap()
+        .link()
+        .clone();
+        let second_link = within(
+            "second entity link",
+            new.connect_link(second.addresses().client()),
+        )
+        .await
+        .unwrap()
+        .link()
+        .clone();
+        let submit = |request: &_, link| {
+            c.server_conn.lend_connection::<Submit, (), _>(|loan| {
+                let ConnectionLoan::Live(g) = loan else {
+                    panic!("server ended")
+                };
+                g.submit(request, link)
+            })
+        };
+        assert!(matches!(
+            submit(first, second_link.clone()),
+            Err(StartEntityProbeError::LinkMismatch)
+        ));
+        assert_eq!(pending().len(), 2);
+        assert_eq!(
+            submit(first, first_link.clone()).unwrap().path_id(),
+            first.path_id()
+        );
+        assert!(matches!(
+            submit(first, first_link.clone()),
+            Err(StartEntityProbeError::Stale)
+        ));
+        // A wrong target cannot resolve a request even with an empty bucket.
+        assert!(matches!(
+            submit(second, first_link),
+            Err(StartEntityProbeError::LinkMismatch)
+        ));
+        assert!(matches!(
+            second.observe(),
+            EntityProbeObservation::Waiting(_)
+        ));
+        let Err(StartEntityProbeError::QuotaExhausted { source }) =
+            submit(second, second_link.clone())
+        else {
+            panic!("second request should exhaust the quota")
+        };
+        assert_eq!(source.available(), 0);
+        assert_eq!(source.required(), quota.prepaid_per_probe());
+        assert!(
+            matches!(second.observe(), EntityProbeObservation::Decided(EntityProbeOutcome::QuotaExhausted { source: reason, .. }) if reason == source)
+        );
+        assert!(pending().is_empty());
+        assert!(matches!(
+            submit(second, second_link),
+            Err(StartEntityProbeError::Stale)
+        ));
+        assert_eq!(
+            c.server_path_state(second.path_id()),
+            Some(PathState::Prepared)
+        );
+        within("quota decision", changed).await;
+        drop((new, handles));
         c.shut_down(true).await;
     });
 }

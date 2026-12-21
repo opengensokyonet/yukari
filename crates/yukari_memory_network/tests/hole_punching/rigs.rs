@@ -285,6 +285,7 @@ impl ExternalRig {
 
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
             server_conn.clone(),
+            server_table.reader.clone(),
         )));
         tasks.push(tokio::task::spawn_local(drive_entity_publisher(
             server_conn.clone(),

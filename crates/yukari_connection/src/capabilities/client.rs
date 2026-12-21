@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
-    need::{Cap, Clock, Keyed, Members, Mut, Pos, Ref, SequentialNeeds, Under, View},
+    need::{Cap, Clock, Keyed, Mut, Pos, Ref, SequentialNeeds, Under, View},
     nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
@@ -41,7 +41,7 @@ use crate::{
     candidate_table::CandidateTable,
     capabilities::operations::{
         candidate_link_options, commit_client_pair_started_prechecked, deduplicate_socket_addrs,
-        validate_and_precheck_client_pair, validate_client_source,
+        validate_and_precheck_client_pair,
     },
     driver_state::{PairedPath, YukariStateOf},
     local_addr::LocalSocketAddr,
@@ -411,10 +411,6 @@ pub enum BeginPairAndProbeError<C> {
         /// Expected entity address from `PAIR_PATH`.
         expected: SocketAddr,
     },
-    /// The connection no longer has a link with the supplied binding,
-    /// local endpoint and transport alternative.
-    #[snafu(display("the candidate link has no matching source on this connection"))]
-    LinkSourceMismatch,
     /// Client probe quota could not cover the probe prepayment and reserve floor.
     #[snafu(display("insufficient client probe quota to start pairing"))]
     QuotaExhausted {
@@ -437,7 +433,6 @@ pub type YukariClientPairCapNeeds<T, P> = SequentialNeeds<
             Mut<YukariStateOf<T>>,
             Clock<<T as ConnectionChoices>::Clock>
         ],
-        Under<DatagramAcceptance, Ref<LinkClone<<T as ConnectionChoices>::Link>>>,
         Cap<ClaimPathCap<T, P>>,
         List![
             Mut<YukariStateOf<T>>,
@@ -472,10 +467,7 @@ where
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<
-                Local: LocalSocketAddr,
-                Peer: LocalSocketAddr + nitori_hetero::sum::Sum + 'static,
-            >,
+            Link: Link<Peer: LocalSocketAddr>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -483,15 +475,14 @@ where
         + FindPartRetained<Part, T, P>
         + FindPartRetained<MultipathPart, T, P>
         + 'static,
-    I: Pos<Inner: Pos<Tail: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>>,
+    I: Pos<Inner: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>,
 {
     /// Atomically validates candidate/policy/link invariants, pre-checks client
     /// probe quota, claims the next prepared path and queues `link` as an
     /// unvalidated candidate, debits quota, queues `PAIR_PATH`, and schedules
-    /// control frame transmission. The link must use the binding, local
-    /// endpoint and peer alternative of an existing connection link. The
-    /// caller associates that local endpoint with the address reported
-    /// to the peer, which may be a translated address.
+    /// control frame transmission. The caller associates the supplied link with
+    /// the reported client address, which may be translated. Its peer must
+    /// match the entity address.
     ///
     /// # Errors
     ///
@@ -550,15 +541,6 @@ where
             )
         });
         let (prepaid, now) = prechecked?;
-        let (source, next) = next.next(|links| {
-            validate_client_source(
-                links.iter().map(|(_, entry)| entry.id()),
-                link.id(),
-                addresses.entity(),
-            )
-        });
-        source?;
-
         let (claimed, next) = next.next(|claim| {
             claim
                 .claim_next_and_add::<Part>(YUKARI_AUTH, link, candidate_link_options(prepaid))
@@ -612,6 +594,6 @@ where
         + 'static,
 {
     fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
-        list![list![YUKARI_AUTH, ()], (), (), list![YUKARI_AUTH, (), ()]]
+        list![list![YUKARI_AUTH, ()], (), list![YUKARI_AUTH, (), ()]]
     }
 }

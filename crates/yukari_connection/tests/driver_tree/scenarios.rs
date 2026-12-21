@@ -61,7 +61,6 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         let changed = h.lend_client(|g| g.observer_changed());
         let punch_candidate = PublishedCandidate {
             address: h.server_addr,
-            local: Some(Sum2::V0(h.server_addr)),
             reachability: Reachability::Punch,
         };
         h.lend_entity(|g| g.sync_desired(core::slice::from_ref(&punch_candidate)))
@@ -146,7 +145,8 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         let validation = second.observe();
         assert!(validation.snapshot.validated_at.is_none());
 
-        let submitted = super::support::submit_entity_probe(&h.server_conn, path_id).await;
+        let submitted =
+            super::support::submit_entity_probe(&h.server_conn, path_id, h.server_addr).await;
         wait_until("server sends probe to client_addr_2", || {
             !h.net.sent_to(client_addr_2).is_empty()
         })
@@ -202,21 +202,17 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
 }
 
 #[test]
-fn pairing_checks_the_client_binding_and_alternative_before_charging_or_claiming_a_path() {
+fn pairing_accepts_a_new_binding_in_another_peer_alternative() {
     use nitori_hetero::position::In;
     use sakuya_endpoint_v1::config::BindingDeclarations;
     use sakuya_link::{Link as _, LinkBinding as _};
 
     run(async {
-        let mut h = Harness::connect_enabled().await;
-        // The advertised endpoint differs from the initial route. Both
-        // bindings obtain a real link to this same peer and peer alternative.
-        let candidate = addr("198.51.100.1:444");
-        h.net.redirect(candidate, Some(h.server_addr));
+        let h = Harness::connect_enabled().await;
+        let candidate = h.server_addr;
         h.lend_entity(|g| {
             g.sync_desired(&[PublishedCandidate {
                 address: candidate,
-                local: Some(Sum2::V0(h.server_addr)),
                 reachability: Reachability::Punch,
             }])
         })
@@ -227,79 +223,29 @@ fn pairing_checks_the_client_binding_and_alternative_before_charging_or_claiming
                 && h.lend_client(|g| g.candidates().unwrap().effective_candidates().len() == 1)
         })
         .await;
-        let other = h.add_client_binding(addr("192.0.2.2:50001"));
-        let foreign = within("unattached binding", other.connect_link(candidate))
+        let local = addr("192.0.2.2:50001");
+        let (slot, driver) = h
+            .client_endpoint
+            .add_connect_only_binding::<_, In<1>>(h.net.bind(local), BindingDeclarations::default())
+            .unwrap();
+        let task = super::fixtures::spawn_binding_driver(driver);
+        let link = within("link in another slot", slot.connect_link(candidate))
             .await
             .unwrap()
             .link()
             .clone();
-        let original = within("original binding", h.client_handle.connect_link(candidate))
-            .await
-            .unwrap()
-            .link()
-            .clone();
-        assert_eq!(foreign.id().peer, original.id().peer);
-        assert_ne!(foreign.id().binding, original.id().binding);
+        assert_ne!(link.id().binding, *h.client_binding.id());
+        assert_eq!(link.id().local, Sum2::V1(local));
+        assert_eq!(link.id().peer, Sum2::V1(candidate));
         assert_eq!(h.lend_client(|g| g.local_addresses()), vec![h.client_addr]);
 
-        // A separate dispatch registry lets us inject the same live
-        // MemoryLink in the other slot. Never poll this second driver:
-        // only the original endpoint may receive from the binding.
-        let alternate =
-            crate::host::client(super::fixtures::endpoint_config(0xc11e_1000_0000_0000));
-        let (slot, idle_driver) = alternate
-            .add_connect_only_binding::<_, In<1>>(
-                h.client_binding.clone(),
-                BindingDeclarations::default(),
-            )
-            .unwrap();
-        let other_slot = within("same binding, other slot", slot.connect_link(candidate))
-            .await
-            .unwrap()
-            .link()
-            .clone();
-        // LinkId equality tests identity alone. Check both tagged ends too.
-        assert_eq!(other_slot.id(), original.id());
-        assert_eq!(other_slot.id().binding, original.id().binding);
-        assert_eq!(other_slot.id().binding, *h.client_binding.id());
-        assert_eq!(original.id().local, Sum2::V0(h.client_addr));
-        assert_eq!(original.id().peer, Sum2::V0(candidate));
-        assert_eq!(other_slot.id().local, Sum2::V1(h.client_addr));
-        assert_eq!(other_slot.id().peer, Sum2::V1(candidate));
-
-        let addresses = pair_addrs(candidate, h.client_addr);
-        let attempt = |link| {
-            h.lend_client_pair(|g| {
+        let addresses = pair_addrs(candidate, local);
+        let before = h.lend_client(|g| g.probe_quota().unwrap());
+        let accepted = h
+            .lend_client_pair(|g| {
                 g.begin_pair_and_track(link, addresses, Reachability::Punch, VarInt::from(1u8))
             })
-        };
-        let before = h.lend_client(|g| g.probe_quota().unwrap());
-        let pairing = h.lend_client(|g| g.pairing().unwrap());
-        assert!(!pairing.has_pending_frames());
-        // No driver poll between the rejected attempt and the retry: a
-        // queued PAIR_PATH cannot have left the pending state unnoticed.
-        for rejected in [foreign, other_slot] {
-            assert!(matches!(
-                attempt(rejected),
-                Err(BeginPairAndProbeError::LinkSourceMismatch)
-            ));
-            assert!(h.client_path_ready_to_claim(path));
-            h.lend_client(|g| {
-                assert_eq!(g.probe_quota(), Some(before));
-                assert_eq!(g.pairing().as_ref(), Some(&pairing));
-                assert!(g.client_path(path).is_none());
-            });
-        }
-        // Releasing this registration must not end the shared binding.
-        drop((idle_driver, slot, alternate));
-        assert!(
-            core::pin::pin!(h.client_binding.ended())
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-
-        let accepted = attempt(original).unwrap();
+            .unwrap();
         assert_eq!(accepted.path_id(), path);
         h.lend_client(|g| {
             let frame = g.pairing().unwrap().peek_pending_frame().unwrap();
@@ -311,6 +257,7 @@ fn pairing_checks_the_client_binding_and_alternative_before_charging_or_claiming
             );
         });
         h.shut_down().await;
+        within("new binding driver ended", task).await.unwrap();
     });
 }
 
@@ -358,7 +305,6 @@ fn disabled_without_multipath_and_rejects_server_max_candidate_addresses() {
                 .lend_entity(|g| {
                     g.sync_desired(&[PublishedCandidate {
                         address: h.server_addr,
-                        local: Some(Sum2::V0(h.server_addr)),
                         reachability: Reachability::Open,
                     }])
                 })
@@ -421,7 +367,6 @@ fn one_rtt_frame_loss_automatically_retransmits() {
         let mut h = Harness::connect_enabled().await;
         let candidate = PublishedCandidate {
             address: h.server_addr,
-            local: Some(Sum2::V0(h.server_addr)),
             reachability: Reachability::Punch,
         };
 
@@ -491,7 +436,8 @@ fn one_rtt_frame_loss_automatically_retransmits() {
         // client's padded challenges out until the entity has submitted
         // its probe, so a direct arrival cannot win this particular race.
         h.net.set_path_mtu(Direction::ToServer, Some(200));
-        let submitted = super::support::submit_entity_probe(&h.server_conn, path_id).await;
+        let submitted =
+            super::support::submit_entity_probe(&h.server_conn, path_id, h.server_addr).await;
         assert_eq!(submitted.path_id(), path_id);
         h.net.set_path_mtu(Direction::ToServer, None);
         wait_until("retransmitted PAIR_PATH and probe open path 1", || {
@@ -510,7 +456,6 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
         let mut h = Harness::connect_enabled().await;
         let candidate = PublishedCandidate {
             address: h.server_addr,
-            local: Some(Sum2::V0(h.server_addr)),
             reachability: Reachability::Punch,
         };
         h.lend_entity(|g| g.sync_desired(core::slice::from_ref(&candidate)))

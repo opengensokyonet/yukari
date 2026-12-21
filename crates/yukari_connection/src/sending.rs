@@ -186,10 +186,8 @@ where
     type Needs = Ref<YukariStateOf<T>>;
 }
 
-fn gather_into<I, Local, J, Idx>(
-    state: &crate::driver_state::YukariState<I, Local>,
-    out: &mut DriverContent<J>,
-) where
+fn gather_into<I, J, Idx>(state: &crate::driver_state::YukariState<I>, out: &mut DriverContent<J>)
+where
     J: Alternative<Sum1<YukariControlIntent>, Idx>,
 {
     for intent in state.peek_pending_intents() {
@@ -204,7 +202,7 @@ where
     J: Alternative<Sum1<YukariControlIntent>, <P as PartPosition<Part>>::Index>,
 {
     fn each_run<I: Pos>(state: View<'_, Self::Needs, I>, out: &mut DriverContent<J>) {
-        gather_into::<_, _, J, <P as PartPosition<Part>>::Index>(state, out);
+        gather_into::<_, J, <P as PartPosition<Part>>::Index>(state, out);
     }
 }
 
@@ -222,7 +220,7 @@ where
         _: &GatherPaths<'_, T, P>,
         out: &mut DriverContent<J>,
     ) {
-        gather_into::<_, _, J, <P as PartPosition<Part>>::Index>(slot, out);
+        gather_into::<_, J, <P as PartPosition<Part>>::Index>(slot, out);
     }
 }
 
@@ -244,12 +242,12 @@ where
 
 type PartIndex<P> = <P as PartPosition<Part>>::Index;
 
-struct YukariControlSource<'a, I, Local> {
-    state: &'a mut crate::driver_state::YukariState<I, Local>,
+struct YukariControlSource<'a, I> {
+    state: &'a mut crate::driver_state::YukariState<I>,
 }
 
-fn supply_publish_frame<Local, W, Position, Idx>(
-    publish_table: &mut crate::publish_table::PublishTable<Local>,
+fn supply_publish_frame<W, Position, Idx>(
+    publish_table: &mut crate::publish_table::PublishTable,
     expected: OutboundCandidateFrame,
     packet: &mut OpenPacket<W, InFlightClass, Position>,
     summary: YukariControlSummary,
@@ -287,7 +285,7 @@ fn supply_publish_frame<Local, W, Position, Idx>(
     }
 }
 
-impl<I, Local> FrameSource for YukariControlSource<'_, I, Local> {
+impl<I> FrameSource for YukariControlSource<'_, I> {
     type Summary = YukariControlSummary;
     type Class = InFlightClass;
     type Item<'a> = &'a YukariControlIntent;

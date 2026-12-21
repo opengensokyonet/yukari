@@ -14,10 +14,9 @@ fn limit(n: u64) -> MaxCandidateAddresses {
     MaxCandidateAddresses::new(VarInt::new(n).unwrap()).unwrap()
 }
 
-fn cand(addr: &str, reachability: Reachability, local: Option<&str>) -> PublishedCandidate {
+fn cand(addr: &str, reachability: Reachability) -> PublishedCandidate {
     PublishedCandidate {
         address: addr.parse().unwrap(),
-        local: local.map(|s| s.parse().unwrap()),
         reachability,
     }
 }
@@ -40,12 +39,9 @@ fn candidate_kind_conversion_matches() {
 
 #[test]
 fn sparse_max_limit_and_bounds_check() {
-    let mut small = PublishTable::<SocketAddr>::new(limit(2));
+    let mut small = PublishTable::new(limit(2));
     assert_eq!(
-        small.set_slot(
-            VarInt::from(2u8),
-            cand("1.1.1.1:443", Reachability::Open, None)
-        ),
+        small.set_slot(VarInt::from(2u8), cand("1.1.1.1:443", Reachability::Open)),
         Err(PublishSlotError::IndexOutOfRange {
             source: SlotIndexOutOfRangeError::new(VarInt::from(2u8), limit(2)).unwrap(),
         })
@@ -58,10 +54,9 @@ fn sparse_max_limit_and_bounds_check() {
     );
     assert!(SlotIndexOutOfRangeError::new(VarInt::from(1u8), limit(2)).is_none());
 
-    let mut huge =
-        PublishTable::<SocketAddr>::new(MaxCandidateAddresses::new(VarInt::MAX).unwrap());
+    let mut huge = PublishTable::new(MaxCandidateAddresses::new(VarInt::MAX).unwrap());
     let high = VarInt::new(VarInt::MAX.get() - 1).unwrap();
-    huge.set_slot(high, cand("1.1.1.1:443", Reachability::Open, None))
+    huge.set_slot(high, cand("1.1.1.1:443", Reachability::Open))
         .unwrap();
     assert_eq!(huge.active_count(), 1);
     assert!(
@@ -72,16 +67,9 @@ fn sparse_max_limit_and_bounds_check() {
 
 #[test]
 fn only_latest_generation_is_retransmitted_and_acked() {
-    let mut table = PublishTable::<SocketAddr>::new(limit(4));
+    let mut table = PublishTable::new(limit(4));
     table
-        .set_slot(
-            VarInt::ZERO,
-            cand(
-                "93.184.216.34:443",
-                Reachability::Punch,
-                Some("10.0.0.1:5000"),
-            ),
-        )
+        .set_slot(VarInt::ZERO, cand("93.184.216.34:443", Reachability::Punch))
         .unwrap();
 
     let peeked = table.peek_pending_frame().unwrap();
@@ -96,10 +84,7 @@ fn only_latest_generation_is_retransmitted_and_acked() {
 
     // Supersede slot 0 while generation 1 is in flight.
     table
-        .set_slot(
-            VarInt::ZERO,
-            cand("93.184.216.35:443", Reachability::Open, None),
-        )
+        .set_slot(VarInt::ZERO, cand("93.184.216.35:443", Reachability::Open))
         .unwrap();
     assert!(table.has_pending_frames());
 
@@ -146,10 +131,10 @@ fn only_latest_generation_is_retransmitted_and_acked() {
 
 #[test]
 fn sync_desired_preserves_slots_reuses_empty_and_truncates_by_priority() {
-    let mut table = PublishTable::<SocketAddr>::new(limit(2));
-    let relay = cand("1.1.1.1:443", Reachability::Relay, None);
-    let open = cand("8.8.8.8:443", Reachability::Open, None);
-    let punch = cand("9.9.9.9:5000", Reachability::Punch, Some("10.0.0.1:5000"));
+    let mut table = PublishTable::new(limit(2));
+    let relay = cand("1.1.1.1:443", Reachability::Relay);
+    let open = cand("8.8.8.8:443", Reachability::Open);
+    let punch = cand("9.9.9.9:5000", Reachability::Punch);
 
     // Truncate 3 desired down to 2, keeping Relay and Open over Punch.
     table
@@ -204,9 +189,9 @@ fn sync_desired_preserves_slots_reuses_empty_and_truncates_by_priority() {
 
 #[test]
 fn sync_desired_explicitly_withdraws_disappeared_addresses() {
-    let mut table = PublishTable::<SocketAddr>::new(limit(4));
-    let a = cand("1.1.1.1:443", Reachability::Open, None);
-    let b = cand("8.8.8.8:443", Reachability::Punch, None);
+    let mut table = PublishTable::new(limit(4));
+    let a = cand("1.1.1.1:443", Reachability::Open);
+    let b = cand("8.8.8.8:443", Reachability::Punch);
     table.sync_desired(&[a.clone(), b]).unwrap();
     while table.take_pending_frame().is_some() {}
 
@@ -218,7 +203,7 @@ fn sync_desired_explicitly_withdraws_disappeared_addresses() {
 
     // Reusing an explicitly emptied slot before claiming a higher unused index.
     table
-        .sync_desired(&[a, cand("9.9.9.9:5000", Reachability::Punch, None)])
+        .sync_desired(&[a, cand("9.9.9.9:5000", Reachability::Punch)])
         .unwrap();
     let frame = table.take_pending_frame().unwrap();
     match frame {
@@ -231,17 +216,17 @@ fn sync_desired_explicitly_withdraws_disappeared_addresses() {
 
 #[test]
 fn generation_exhausted_returns_error_and_sync_desired_is_atomic() {
-    let mut table = PublishTable::<SocketAddr>::new(limit(4));
-    let a = cand("1.1.1.1:443", Reachability::Open, None);
-    let b = cand("8.8.8.8:443", Reachability::Open, None);
+    let mut table = PublishTable::new(limit(4));
+    let a = cand("1.1.1.1:443", Reachability::Open);
+    let b = cand("8.8.8.8:443", Reachability::Open);
     table.sync_desired(&[a.clone(), b.clone()]).unwrap();
     while table.take_pending_frame().is_some() {}
 
     // With 1 generation remaining (VarInt::MAX), syncing 2 changes must fail
     // upfront without leaving a half-updated table.
     table.set_next_generation_for_test(VarInt::MAX.get());
-    let c = cand("9.9.9.9:5000", Reachability::Punch, None);
-    let d = cand("4.4.4.4:5000", Reachability::Punch, None);
+    let c = cand("9.9.9.9:5000", Reachability::Punch);
+    let d = cand("4.4.4.4:5000", Reachability::Punch);
     assert_eq!(
         table.sync_desired(&[c, d]),
         Err(PublishSlotError::GenerationExhausted)
@@ -253,16 +238,16 @@ fn generation_exhausted_returns_error_and_sync_desired_is_atomic() {
 
     table.set_next_generation_for_test(VarInt::MAX.get().saturating_add(1));
     assert_eq!(
-        table.set_slot(VarInt::ZERO, cand("2.2.2.2:443", Reachability::Open, None)),
+        table.set_slot(VarInt::ZERO, cand("2.2.2.2:443", Reachability::Open)),
         Err(PublishSlotError::GenerationExhausted)
     );
 }
 
 #[test]
 fn spurious_loss_followed_by_delayed_ack_syncs_slot_without_retransmission() {
-    let mut table = PublishTable::<SocketAddr>::new(limit(4));
+    let mut table = PublishTable::new(limit(4));
     table
-        .set_slot(VarInt::ZERO, cand("1.1.1.1:443", Reachability::Open, None))
+        .set_slot(VarInt::ZERO, cand("1.1.1.1:443", Reachability::Open))
         .unwrap();
 
     let frame = match table.take_pending_frame().unwrap() {

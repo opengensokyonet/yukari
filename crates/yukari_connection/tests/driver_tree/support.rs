@@ -709,11 +709,12 @@ impl CustomEndpoints {
     }
 }
 
-/// Drive one prepaid request through ordinary public loans, without an
+/// Drive one pending request through ordinary public loans, without an
 /// orchestration dependency. Other observers keep independent subscriptions.
 pub async fn submit_entity_probe(
     connection: &Handle<ServerComposition>,
     id: PathId,
+    local: core::net::SocketAddr,
 ) -> yukari_connection::capabilities::PairedPath<InstantOf<ServerChoices>> {
     use yukari_connection::capabilities::{
         EntityProbeObservation, EntityProbeOutcome, ProbeFailure, StartEntityProbeError,
@@ -732,7 +733,7 @@ pub async fn submit_entity_probe(
                 .find(|probe| probe.path_id() == id)
         })
     };
-    wait_until("prepaid entity probe", || read().is_some()).await;
+    wait_until("pending entity probe", || read().is_some()).await;
     let probe = read().unwrap();
     let other = read().unwrap();
     assert!(probe.same_request(&other));
@@ -743,7 +744,7 @@ pub async fn submit_entity_probe(
         let ConnectionLoan::Live(mut guard) = loan else {
             panic!("server ended")
         };
-        let source = guard.links(&probe).remove(0);
+        let source = guard.links(&probe, local).remove(0);
         guard.connect_beside(&probe, &source).unwrap()
     });
     let link = within("probe link", attempt).await.unwrap();
