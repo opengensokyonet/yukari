@@ -91,3 +91,23 @@ impl Selection {
         assert_eq!(after.available_bytes, before.available_bytes);
     }
 }
+
+pub(super) fn single_charge() -> yukari_connection::YukariArgs {
+    use yukari_connection::{
+        policy::AddressFilterPolicy,
+        quota::{ProbeQuotaConfig, ReachabilityReserve},
+    };
+    let quota = ProbeQuotaConfig::new(
+        512,
+        512,
+        Duration::from_secs(120),
+        512,
+        ReachabilityReserve::new(0, 0, 0).unwrap(),
+    )
+    .unwrap();
+    yukari_connection::YukariArgs::client(
+        crate::orchestrators::fixtures::max_candidates(8),
+        quota,
+        AddressFilterPolicy::default(),
+    )
+}

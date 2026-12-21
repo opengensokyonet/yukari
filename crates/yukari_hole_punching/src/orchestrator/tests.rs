@@ -743,3 +743,48 @@ fn delayed_validation_and_abandonment_use_their_own_times_once() {
     assert!(!slow.refresh_path(id, failed, add));
     assert_eq!(slow.next_deadline(&clock), orch.next_deadline(&clock));
 }
+
+#[test]
+fn sequential_choices_share_one_charge_and_skip_unrepresentable_retries() {
+    use super::{PairBudget, ProbeQuotaSnapshot};
+
+    let mut candidates = CandidateTable::new(max_candidates());
+    let first = "203.0.113.1:443";
+    let second = "203.0.113.2:443";
+    for (index, addr) in [(0, first), (1, second)] {
+        candidates
+            .apply_candidate(&cand_frame(Reachability::Punch, index, index + 1, addr))
+            .unwrap();
+    }
+    let now = TestInstant::ZERO;
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    let config = ProbeQuotaConfig::standard();
+    let snapshot = ProbeQuotaSnapshot {
+        observed_at: now,
+        available_bytes: config.reserve().punch() + config.prepaid_per_probe(),
+        config,
+        next_refill_at: None,
+    };
+    let select = |orch: &mut ClientOrchestrator<_>, budget| {
+        orch.poll_actions_with(
+            &candidates,
+            &ClientPairingCore::new(),
+            budget,
+            &AddressFilterPolicy::default(),
+            &locals(),
+            |_, _| None,
+        )
+    };
+    assert_eq!(select(&mut orch, PairBudget::Batch(snapshot)).len(), 1);
+    let sequential = || PairBudget::Sequential(snapshot);
+    assert_eq!(select(&mut orch, sequential()).len(), 2);
+    orch.on_pair_start_failed_with(first.parse().unwrap(), now, |_, _| None);
+    assert!(matches!(
+        select(&mut orch, sequential()).as_slice(),
+        [ClientOrchestratorAction::StartPair { addresses, .. }]
+            if addresses.entity() == second.parse().unwrap()
+    ));
+    orch.on_pair_start_failed_with(second.parse().unwrap(), now, |_, _| None);
+    assert!(select(&mut orch, sequential()).is_empty());
+    assert_eq!(orch.next_deadline_with(|_, _| None), None);
+}

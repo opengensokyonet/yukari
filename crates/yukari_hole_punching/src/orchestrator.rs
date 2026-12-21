@@ -88,7 +88,13 @@ struct ActiveDirectPath<I> {
     last_ping_sent_at: Option<I>,
 }
 
+pub(crate) enum PairBudget<I> {
+    Batch(ProbeQuotaSnapshot<I>),
+    Sequential(ProbeQuotaSnapshot<I>),
+}
+
 struct PairSelection<'a> {
+    reserve_batch: bool,
     pairing: &'a ClientPairingCore,
     filter: AddressFilterPolicy,
     locals: &'a [LocalSocketInfo],
@@ -261,7 +267,7 @@ where
             self.config.retry_backoff_max(),
             failures,
         );
-        let retry_after = checked_add(now, delay);
+        let retry_after = checked_add(now, delay).filter(|&at| at > now);
         self.backoffs.insert(
             entity_addr,
             BackoffState {
@@ -351,7 +357,7 @@ where
         self.poll_actions_with(
             candidates,
             pairing,
-            budget,
+            PairBudget::Batch(budget),
             address_filter,
             locals,
             |at, by| clock.checked_add(at, by),
@@ -413,11 +419,15 @@ where
         &mut self,
         candidates: &CandidateTable,
         pairing: &ClientPairingCore,
-        quota: ProbeQuotaSnapshot<I>,
+        budget: PairBudget<I>,
         address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Vec<ClientOrchestratorAction> {
+        let reserve_batch = matches!(budget, PairBudget::Batch(_));
+        let quota = match budget {
+            PairBudget::Batch(quota) | PairBudget::Sequential(quota) => quota,
+        };
         let now = quota.observed_at;
         let mut actions = Vec::new();
 
@@ -477,9 +487,26 @@ where
             !expired || candidate_addrs.contains(addr)
         });
 
-        sorted.sort_by_key(|entry| (orchestrator_priority(entry.reachability), entry.address));
+        sorted.sort_by_key(|entry| {
+            // In a sequential search, two slow failures could otherwise
+            // alternate forever ahead of a third address. Try fresh choices
+            // first, then the retries that have waited longest.
+            let retry = if reserve_batch {
+                None
+            } else {
+                self.backoffs
+                    .get(&entry.address)
+                    .and_then(|b| b.retry_after)
+            };
+            (
+                retry,
+                orchestrator_priority(entry.reachability),
+                entry.address,
+            )
+        });
 
         let selection = PairSelection {
+            reserve_batch,
             pairing,
             filter: *address_filter,
             locals,
@@ -507,6 +534,7 @@ where
         actions: &mut Vec<ClientOrchestratorAction>,
     ) -> Option<u64> {
         let PairSelection {
+            reserve_batch,
             pairing,
             filter,
             locals,
@@ -534,10 +562,12 @@ where
             if pairing.is_withdrawn_blocked(entry.address, entry.generation) {
                 continue;
             }
+            // An unrepresentable deadline cannot expire. Retrying on
+            // every refresh would loop between immediately failing links.
             if self
                 .backoffs
                 .get(&entry.address)
-                .is_some_and(|b| b.retry_after.is_some_and(|retry_after| now < retry_after))
+                .is_some_and(|b| b.retry_after.is_none_or(|retry_after| now < retry_after))
             {
                 continue;
             }
@@ -564,7 +594,11 @@ where
                 continue;
             }
 
-            virtual_tokens = after_virtual;
+            // Only a batch needs to fit as a whole. A sequential driver
+            // keeps one eligible request alive and refreshes after admission.
+            if reserve_batch {
+                virtual_tokens = after_virtual;
+            }
             actions.push(ClientOrchestratorAction::StartPair {
                 addresses,
                 local,

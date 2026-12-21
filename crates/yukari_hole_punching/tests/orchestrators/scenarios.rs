@@ -161,7 +161,13 @@ fn host_can_pair_from_a_new_binding_without_an_existing_connection_link() {
     drive_case(Connector::NewBinding);
 }
 
+#[test]
+fn slow_failed_candidates_leave_the_only_charge_for_a_third_address() {
+    drive_case(Connector::SingleCharge);
+}
+
 enum Connector {
+    SingleCharge,
     NewBinding,
     Beside,
     External(Option<pending_connect::Case>),
@@ -176,7 +182,8 @@ fn drive_case(connector: Connector) {
     run(async {
         let beside = matches!(connector, Connector::Beside);
         let wrong_local = matches!(connector, Connector::WrongLocalOnce);
-        let new_binding = matches!(connector, Connector::NewBinding);
+        let single_charge = matches!(connector, Connector::SingleCharge);
+        let new_binding = single_charge || matches!(connector, Connector::NewBinding);
         let case = match connector {
             Connector::External(case) => case,
             _ => None,
@@ -229,7 +236,11 @@ fn drive_case(connector: Connector) {
             list![
                 v1_config!(BaseClientChoices, BaseParts),
                 multipath_args(true),
-                standard_client_yukari(8),
+                if single_charge {
+                    local_changes::single_charge()
+                } else {
+                    standard_client_yukari(8)
+                },
             ],
             ClientTokens::new(),
             ContinueOnRetry,
@@ -308,6 +319,8 @@ fn drive_case(connector: Connector) {
         let source = Rc::new(client_table.writer.register_source());
         let new_local = addr("192.0.2.2:50001");
         let selection = local_changes::Selection::new();
+        let contacts = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&contacts);
         let client_orch_task = if new_binding {
             let (handle, driver) = client_endpoint
                 .add_connect_only_binding(net.bind(new_local), BindingDeclarations::default())
@@ -325,15 +338,32 @@ fn drive_case(connector: Connector) {
                 move |local, peer| {
                     let handle = Rc::clone(&handle);
                     let attempts = attempts.clone();
+                    let log = Rc::clone(&log);
                     async move {
                         if local == client_addr {
                             attempts.block().await;
                         }
                         assert_eq!(local, new_local);
-                        handle.connect_link(peer).await.map(|outgoing| {
-                            assert_eq!(outgoing.link().id().local, Sum1::V0(new_local));
-                            outgoing.link().clone()
-                        })
+                        if single_charge {
+                            log.borrow_mut().push(peer);
+                            if peer == server_addr {
+                                return Err(());
+                            }
+                            // The previous address becomes eligible while we wait.
+                            let delay = OrchestratorConfig::standard().retry_backoff_initial();
+                            tokio::time::sleep(delay + Duration::from_millis(10)).await;
+                            if peer != server_addr_2 {
+                                return Err(());
+                            }
+                        }
+                        handle
+                            .connect_link(peer)
+                            .await
+                            .map_err(|_| ())
+                            .map(|outgoing| {
+                                assert_eq!(outgoing.link().id().local, Sum1::V0(new_local));
+                                outgoing.link().clone()
+                            })
                     }
                 },
             ))
@@ -413,12 +443,20 @@ fn drive_case(connector: Connector) {
             .unwrap();
 
         if new_binding {
-            server_table
-                .writer
-                .set_local_punch_addresses([LocalPunchAddress {
-                    address: server_addr_2,
-                    local: server_addr_2,
-                }]);
+            let second = addr("198.51.100.1:444");
+            let mut candidates = vec![LocalPunchAddress {
+                address: server_addr_2,
+                local: server_addr_2,
+            }];
+            if single_charge {
+                for address in [server_addr, second] {
+                    candidates.push(LocalPunchAddress {
+                        address,
+                        local: server_addr,
+                    });
+                }
+            }
+            server_table.writer.set_local_punch_addresses(candidates);
             selection.replace_pending(client_addr, new_local).await;
             let path = PathId::new(1);
             wait_until("host-selected binding opens a direct path", || {
@@ -427,6 +465,9 @@ fn drive_case(connector: Connector) {
             })
             .await;
             assert!(!net.sent_to(new_local).is_empty());
+            if single_charge {
+                assert_eq!(*contacts.borrow(), [server_addr, second, server_addr_2]);
+            }
             selection.verify_quota(&client_conn).await;
             assert_eq!(
                 path_state(&client_state, PathId::ZERO),

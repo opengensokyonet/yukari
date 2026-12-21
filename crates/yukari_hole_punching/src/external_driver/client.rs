@@ -52,7 +52,9 @@ use yukari_connection::{
     negotiation::NegotiationState,
 };
 
-use crate::orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo};
+use crate::orchestrator::{
+    ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairBudget,
+};
 use crate::policy::OrchestratorConfig;
 
 type ChoicesOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Choices;
@@ -461,7 +463,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             actions = orchestrator.poll_actions_with(
                 &facts.candidates,
                 &facts.pairing,
-                facts.quota,
+                PairBudget::Sequential(facts.quota),
                 &facts.filter,
                 &collected.locals,
                 |at, by| clock.checked_add(at, by),
@@ -605,7 +607,8 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 }) {
                     return;
                 }
-                continue;
+                yield_after_failure().await;
+                continue 'refresh;
             };
 
             let outcome = handle
@@ -666,6 +669,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 PairOutcome::Started(path) => {
                     orchestrator.started(path.path_id(), path.entity());
                     paths.insert(path.path_id(), path);
+                    continue 'refresh;
                 }
                 PairOutcome::QuotaBlocked(wait) => {
                     if !with_client_clock(&handle, |clock, now| {
@@ -686,11 +690,28 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }) {
                         return;
                     }
+                    yield_after_failure().await;
+                    continue 'refresh;
                 }
                 PairOutcome::Skipped => {}
             }
         }
     }
+}
+
+// A very short backoff can already be due before the next timer poll.
+// Give other tasks a turn even when every connector fails immediately.
+async fn yield_after_failure() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 struct ClientFacts<I> {
