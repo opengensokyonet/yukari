@@ -562,7 +562,7 @@ fn path_retired_event_clears_probing_and_active_without_backoff() {
     let p1 = PathId::new(1);
     orch.on_pair_started(p1, entity, TestInstant::ZERO);
     state.record_client_pair_started(p1, entity);
-    state.on_path_retired(p1);
+    state.on_path_retired(p1, TestInstant::from_secs(1));
     let actions = step_client_orchestrator(
         &mut state,
         &mut orch,
@@ -583,7 +583,7 @@ fn path_retired_event_clears_probing_and_active_without_backoff() {
     let p2 = PathId::new(2);
     orch.on_pair_started(p2, entity, TestInstant::from_secs(1));
     state.record_client_pair_started(p2, entity);
-    state.on_path_validated(p2);
+    state.on_path_validated(p2, TestInstant::from_secs(2));
     let actions = step_client_orchestrator(
         &mut state,
         &mut orch,
@@ -595,7 +595,7 @@ fn path_retired_event_clears_probing_and_active_without_backoff() {
     assert!(actions.is_empty());
     assert!(orch.active_paths.contains_key(&p2));
 
-    state.on_path_retired(p2);
+    state.on_path_retired(p2, TestInstant::from_secs(3));
     let actions = step_client_orchestrator(
         &mut state,
         &mut orch,

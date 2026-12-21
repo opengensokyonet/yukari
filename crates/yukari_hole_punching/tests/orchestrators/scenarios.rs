@@ -281,6 +281,7 @@ fn builtin_orchestrator_part_auto_pairs_keepalives_and_abandons_after_consent_ti
 }
 
 mod pending_connect;
+mod publisher_cancellation;
 
 #[test]
 fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {

@@ -1,4 +1,10 @@
-use core::net::SocketAddr;
+use core::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Waker},
+};
+use std::{sync::Arc, task::Wake};
 
 use nitori_hetero::sum::Sum1;
 use sakuya_connection::prelude::*;
@@ -10,7 +16,9 @@ use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 use yukari_connection::{
     YukariMechanismEvent,
-    capabilities::{BeginPairAndProbeError, EntityMutationError},
+    capabilities::{
+        BeginPairAndProbeError, ClientPathAbandonment, ClientPathEnd, EntityMutationError,
+    },
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
     policy::OrchestratorConfig,
@@ -33,6 +41,15 @@ fn pair_addrs(entity: SocketAddr, client: SocketAddr) -> PairAddresses {
         (SocketAddr::V4(entity), SocketAddr::V4(client)) => PairAddresses::V4 { entity, client },
         (SocketAddr::V6(entity), SocketAddr::V6(client)) => PairAddresses::V6 { entity, client },
         _ => panic!("mismatched address families"),
+    }
+}
+
+#[derive(Default)]
+struct PathWake(AtomicBool);
+
+impl Wake for PathWake {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -112,9 +129,18 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         let link_2 = outgoing_2.link().clone();
         drop(outgoing_2);
 
-        let path_id = h
+        let before = h.lend_client(|g| {
+            assert!(g.client_path(PathId::ZERO).is_none());
+            assert!(g.client_path(PathId::new(1)).is_none());
+            let budget = g.probe_quota().unwrap();
+            assert_eq!(budget.observed_at, g.clock_now());
+            assert_eq!(budget.available_bytes, budget.config.capacity());
+            assert!(budget.next_refill_at.is_none());
+            budget
+        });
+        let path = h
             .lend_client_pair(|g| {
-                g.begin_pair_and_probe(
+                g.begin_pair_and_track(
                     link_2,
                     pair_addrs(h.server_addr, client_addr_2),
                     Reachability::Punch,
@@ -122,7 +148,24 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
                 )
             })
             .unwrap();
+        let path_id = path.path_id();
         assert_eq!(path_id, PathId::new(1));
+        assert_eq!(path.entity(), h.server_addr);
+        let second = h.lend_client(|g| {
+            let budget = g.probe_quota().unwrap();
+            assert_eq!(
+                budget.available_bytes,
+                before.available_bytes - before.config.prepaid_per_probe()
+            );
+            assert_eq!(
+                budget.next_refill_at,
+                Some(budget.observed_at + budget.config.refill_interval())
+            );
+            assert_eq!(g.probe_quota(), Some(budget));
+            g.client_path(path_id).unwrap()
+        });
+        let validation = second.observe();
+        assert!(validation.snapshot.validated_at.is_none());
 
         wait_until(
             "server EntityActiveProbeCall sends probe to client_addr_2",
@@ -144,6 +187,10 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
             "expected PathValidated event, got {post_events:?}"
         );
 
+        within("paired path validated", validation.changed.unwrap()).await;
+        assert!(path.snapshot().validated_at.is_some());
+        assert_eq!(second.snapshot(), path.snapshot());
+
         let acked_before = h.client_largest_acked(path_id);
         h.lend_client(|g| g.ping_path(path_id));
         wait_until("client ping_path on path 1 is acknowledged", || {
@@ -151,7 +198,30 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         })
         .await;
 
+        assert!(h.lend_client(|g| g.active_ack_times().contains_key(&path_id)));
+
+        // Observe the wake separately from readiness after all drivers
+        // stop. The shutdown future must not supply our task's wake.
+        let mut changed = second.observe().changed.unwrap();
+        let task = Arc::new(PathWake::default());
+        let waker = Waker::from(Arc::clone(&task));
+        assert!(
+            Pin::new(&mut changed)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
         h.shut_down().await;
+        assert!(task.0.load(Ordering::Relaxed));
+        assert!(
+            Pin::new(&mut changed)
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready()
+        );
+        assert!(matches!(
+            path.snapshot().end,
+            Some(ClientPathEnd::ConnectionClosed { at: Some(_) })
+        ));
+        assert!(second.observe().changed.is_none());
     });
 }
 
@@ -193,6 +263,10 @@ fn disabled_without_multipath_and_rejects_server_max_candidate_addresses() {
                 })
                 .unwrap_err();
             assert!(matches!(pair_err, BeginPairAndProbeError::NotEnabled));
+            h.lend_client(|g| {
+                assert!(g.probe_quota().is_none());
+                assert!(g.client_path(PathId::new(1)).is_none());
+            });
 
             let entity_sync_err = h
                 .lend_entity(|g| {
@@ -383,7 +457,10 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
             })
             .unwrap();
         assert_eq!(path_id, PathId::new(1));
-        let _ = h.lend_client(|g| g.drain_events());
+        let retained = h.lend_client(|g| {
+            let _ = g.drain_events();
+            g.client_path(path_id).unwrap()
+        });
         h.net.set_path_mtu(Direction::ToClient, None);
 
         wait_until(
@@ -398,6 +475,13 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
         .await;
 
         let (pairing, events) = h.lend_client(|g| (g.pairing().unwrap(), g.drain_events()));
+        assert!(matches!(
+            retained.snapshot().abandoned,
+            Some(ClientPathAbandonment::Peer {
+                error: CANDIDATE_ADDRESS_WITHDRAWN,
+                ..
+            })
+        ));
         assert!(pairing.is_withdrawn_blocked(h.server_addr, VarInt::from(1u8)));
         assert!(!pairing.is_withdrawn_blocked(h.server_addr, VarInt::from(2u8)));
         assert!(

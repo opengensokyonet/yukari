@@ -29,7 +29,7 @@ use yukari_wire::{
     transport_parameter::MaxCandidateAddresses,
 };
 
-use super::{YukariMechanismEvent, YukariState};
+use super::{ClientPathAbandonment, YukariMechanismEvent, YukariState};
 use crate::{
     Part, YukariArgs,
     error::ConnectionError,
@@ -143,7 +143,7 @@ fn client_abandon_uses_latest_candidate_generation_and_entity_flushes_pending_ab
         )
         .unwrap();
     client.record_client_pair_started(path_id, entity_addr);
-    client.on_path_abandoned(path_id, Some(CANDIDATE_ADDRESS_WITHDRAWN));
+    client.on_path_abandoned(path_id, CANDIDATE_ADDRESS_WITHDRAWN, TestInstant::ZERO);
 
     let c_ref = client.client().unwrap();
     assert!(
@@ -247,8 +247,8 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
         },
     };
 
-    assert!(!client.on_opening_candidates_exhausted(PathId::ZERO));
-    assert!(!client.on_opening_candidates_exhausted(PathId::new(1)));
+    assert!(!client.on_opening_candidates_exhausted(PathId::ZERO, TestInstant::ZERO));
+    assert!(!client.on_opening_candidates_exhausted(PathId::new(1), TestInstant::ZERO));
 
     let p1 = PathId::new(1);
     let p2 = PathId::new(2);
@@ -272,18 +272,24 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
     client.record_client_pair_started(p2, entity_addr);
 
     // Validated path must not be treated as opening-exhausted.
-    client.on_path_validated(p1);
+    client.on_path_validated(p1, TestInstant::ZERO);
     client.drain_events();
-    assert!(!client.on_opening_candidates_exhausted(p1));
+    assert!(!client.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
     assert!(client.drain_events().is_empty());
 
     // Unvalidated tracked path transitions to abandoned and wakes observers.
     let flag = Arc::new(TestWake::default());
     client.register_observer_waker(&Waker::from(Arc::clone(&flag)));
-    assert!(client.on_opening_candidates_exhausted(p2));
+    assert!(client.on_opening_candidates_exhausted(p2, TestInstant::ZERO));
     assert!(flag.0.load(Ordering::Relaxed));
     assert!(!client.client().unwrap().tracked_paths.contains(&p2));
     assert!(client.client().unwrap().pairing.is_abandoned(p2));
+    assert_eq!(
+        client.client_path(p2).unwrap().snapshot().abandoned,
+        Some(ClientPathAbandonment::CandidatesExhausted {
+            at: TestInstant::ZERO
+        })
+    );
     assert_eq!(
         client.drain_events(),
         [YukariMechanismEvent::PathAbandoned {
@@ -293,7 +299,7 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
     );
 
     // Idempotent once already abandoned.
-    assert!(!client.on_opening_candidates_exhausted(p2));
+    assert!(!client.on_opening_candidates_exhausted(p2, TestInstant::ZERO));
 }
 
 #[test]
@@ -369,11 +375,11 @@ fn baton1_mechanism_state_transitions_and_pruning() {
 
     // 3. active_probe_paths drives entity on_opening_candidates_exhausted and clears on validation.
     entity.record_entity_active_probe_started(p1);
-    assert!(entity.on_opening_candidates_exhausted(p1));
-    assert!(!entity.on_opening_candidates_exhausted(p1));
+    assert!(entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
+    assert!(!entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
     entity.record_entity_active_probe_started(p1);
-    entity.on_path_validated(p1);
-    assert!(!entity.on_opening_candidates_exhausted(p1));
+    entity.on_path_validated(p1, TestInstant::ZERO);
+    assert!(!entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
 
     // 4. prune_ended_entity_paths + on_local_path_abandoned + on_path_entry_ended.
     let frame2 = PairPathFrame::new(VarIntField::shortest(p2), addrs);
@@ -384,7 +390,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         ent.insert_pending_abandon(p2, CANDIDATE_ADDRESS_WITHDRAWN);
         ent.pending_ready_pairs.insert(p2, frame2);
     }
-    entity.on_local_path_abandoned(p2);
+    entity.on_local_path_abandoned(p2, PAIRING_REQUIRED, TestInstant::ZERO);
     assert!(!entity.is_entity_probe_still_relevant(p2));
     assert!(entity.entity().unwrap().pending_abandons.is_empty());
     assert!(entity.entity().unwrap().pending_ready_pairs.is_empty());
@@ -398,7 +404,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         }
     });
     assert!(!entity.is_entity_probe_still_relevant(p2));
-    entity.on_path_entry_ended(p1);
+    entity.on_path_entry_ended(p1, TestInstant::ZERO);
     assert!(!entity.is_entity_probe_still_relevant(p1));
     assert!(
         entity
@@ -430,7 +436,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
             .seen_addresses(p3)
             .is_some()
     );
-    entity.on_path_entry_ended(p3);
+    entity.on_path_entry_ended(p3, TestInstant::ZERO);
     assert!(
         entity
             .entity()
@@ -471,8 +477,15 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         )
         .unwrap();
     client.record_client_pair_started(p1, entity_addr);
-    client.on_local_path_abandoned(p1);
+    client.on_local_path_abandoned(p1, PAIRING_REQUIRED, TestInstant::ZERO);
     assert!(client.client().unwrap().pairing.is_abandoned(p1));
+    assert_eq!(
+        client.client_path(p1).unwrap().snapshot().abandoned,
+        Some(ClientPathAbandonment::Local {
+            at: TestInstant::ZERO,
+            error: PAIRING_REQUIRED,
+        })
+    );
     assert!(!client.client().unwrap().pairing.has_pending_frames());
     assert!(
         !client
@@ -489,7 +502,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         }]
     );
     // Idempotent on subsequent local abandon.
-    client.on_local_path_abandoned(p1);
+    client.on_local_path_abandoned(p1, PAIRING_REQUIRED, TestInstant::ZERO);
     assert!(client.drain_events().is_empty());
 }
 

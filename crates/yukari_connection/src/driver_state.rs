@@ -15,7 +15,7 @@ use sakuya_connection::{
     kind,
     share::LogicalPathKeys,
     start::{ConnectionStartOf, PartStarts},
-    v1::{Choices, path_validation::PathValidationOutcome},
+    v1::Choices,
 };
 use sakuya_connection_multipath::paths::{PathIdStatus, Paths, State as PathState};
 use sakuya_link::Link;
@@ -122,9 +122,10 @@ pub(crate) struct ClientMechanismState<I> {
     pub(crate) request_pairing: RequestPairingReceiver,
     pub(crate) quota: ProbeTokenBucket<I>,
     pub(crate) address_filter: AddressFilterPolicy,
-    pub(crate) path_entities: BTreeMap<PathId, SocketAddr>,
+    // Keep every committed pairing until retirement. Only paths that
+    // have not yet been abandoned remain eligible for pings and ACKs.
+    paths: BTreeMap<PathId, ClientPath<I>>,
     pub(crate) tracked_paths: BTreeSet<PathId>,
-    pub(crate) validated_paths: BTreeSet<PathId>,
 }
 
 /// Entity-side protocol state active once Yukari is negotiated on a server.
@@ -172,10 +173,18 @@ pub struct YukariState<I, Local = SocketAddr> {
     pub(crate) actor_waker: Option<ComponentWaker>,
     pub(crate) control_pending: bool,
     pub(crate) pairing_required_close: bool,
+    observations: observation::Observations,
     pub(crate) observer_wakers: Vec<Waker>,
     pub(crate) observer_epoch: u64,
     pub(crate) probe_waker: Option<Waker>,
 }
+
+mod client_path;
+mod observation;
+pub use client_path::{
+    ClientPath, ClientPathAbandonment, ClientPathEnd, ClientPathObservation, ClientPathSnapshot,
+};
+pub use observation::ObserverChanged;
 
 mod number {
     #[derive(nitori_driver::id::Numbered)]
@@ -205,6 +214,7 @@ impl<I, Local> YukariState<I, Local> {
             actor_waker: None,
             control_pending: false,
             pairing_required_close: false,
+            observations: observation::Observations::default(),
             observer_wakers: Vec::new(),
             observer_epoch: 0,
             probe_waker: None,
@@ -293,9 +303,8 @@ impl<I, Local> YukariState<I, Local> {
                             request_pairing: RequestPairingReceiver::new(),
                             quota: ProbeTokenBucket::new(args.quota(), now),
                             address_filter: args.address_filter(),
-                            path_entities: BTreeMap::new(),
+                            paths: BTreeMap::new(),
                             tracked_paths: BTreeSet::new(),
-                            validated_paths: BTreeSet::new(),
                         });
                     }
                     Role::Server => {
@@ -349,6 +358,7 @@ impl<I, Local> YukariState<I, Local> {
 
     pub(crate) fn wake_observers(&mut self) {
         self.observer_epoch = self.observer_epoch.wrapping_add(1);
+        self.observations.notify();
         for waker in self.observer_wakers.drain(..) {
             waker.wake();
         }
@@ -444,14 +454,6 @@ impl<I, Local> YukariState<I, Local> {
         core::mem::take(&mut self.pairing_required_close)
     }
 
-    pub(crate) fn record_client_pair_started(&mut self, path_id: PathId, entity_addr: SocketAddr) {
-        if let Some(client) = self.client_mut() {
-            client.path_entities.insert(path_id, entity_addr);
-            client.tracked_paths.insert(path_id);
-            client.validated_paths.remove(&path_id);
-        }
-    }
-
     pub(crate) fn peek_pending_intents(&self) -> Vec<YukariControlIntent> {
         let mut intents = Vec::new();
         match &self.phase {
@@ -532,47 +534,49 @@ impl<I, Local> YukariState<I, Local> {
         self.has_pending_control()
     }
 
-    pub(crate) fn on_path_abandoned(&mut self, path_id: PathId, error: Option<TransportErrorCode>) {
-        if path_id == PathId::ZERO {
-            return;
-        }
+    pub(crate) fn on_path_abandoned(&mut self, path_id: PathId, error: TransportErrorCode, at: I) {
         let Some(client) = self.client_mut() else {
             return;
         };
-        if let Some(code) = error {
-            let current_max_generation = client.path_entities.get(&path_id).and_then(|&addr| {
-                client
-                    .candidates
-                    .effective_candidates()
-                    .into_iter()
-                    .find(|entry| entry.address == addr)
-                    .map(|entry| entry.generation)
+        let Some(path) = client.paths.get(&path_id) else {
+            return;
+        };
+        let current_max_generation = client
+            .candidates
+            .effective_candidates()
+            .into_iter()
+            .find(|entry| entry.address == path.entity())
+            .map(|entry| entry.generation);
+        client
+            .pairing
+            .on_path_abandoned(path_id, error, current_max_generation);
+        if client.tracked_paths.remove(&path_id) {
+            path.abandon(ClientPathAbandonment::Peer { at, error });
+            self.push_event(YukariMechanismEvent::PathAbandoned {
+                path_id,
+                error: Some(error),
             });
-            client
-                .pairing
-                .on_path_abandoned(path_id, code, current_max_generation);
-        }
-        let was_tracked = client.tracked_paths.remove(&path_id);
-        client.validated_paths.remove(&path_id);
-        if was_tracked {
-            self.push_event(YukariMechanismEvent::PathAbandoned { path_id, error });
         }
     }
 
-    pub(crate) fn on_local_path_abandoned(&mut self, path_id: PathId) {
+    pub(crate) fn on_local_path_abandoned(
+        &mut self,
+        path_id: PathId,
+        error: TransportErrorCode,
+        at: I,
+    ) {
         if path_id == PathId::ZERO {
             return;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
-                let was_tracked = client.tracked_paths.remove(&path_id);
-                client.validated_paths.remove(&path_id);
                 if !client.pairing.is_abandoned(path_id) {
                     client
                         .pairing
                         .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
                 }
-                if was_tracked {
+                if client.tracked_paths.remove(&path_id) {
+                    client.paths[&path_id].abandon(ClientPathAbandonment::Local { at, error });
                     self.push_event(YukariMechanismEvent::PathAbandoned {
                         path_id,
                         error: None,
@@ -587,14 +591,13 @@ impl<I, Local> YukariState<I, Local> {
         }
     }
 
-    pub(crate) fn on_path_validated(&mut self, path_id: PathId) {
+    pub(crate) fn on_path_validated(&mut self, path_id: PathId, at: I) {
         if path_id == PathId::ZERO {
             return;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
-                if client.tracked_paths.contains(&path_id) && client.validated_paths.insert(path_id)
-                {
+                if client.tracked_paths.contains(&path_id) && client.paths[&path_id].validate(at) {
                     self.push_event(YukariMechanismEvent::PathValidated { path_id });
                 }
             }
@@ -615,7 +618,7 @@ impl<I, Local> YukariState<I, Local> {
     pub(crate) fn on_path_validation_failed(
         &mut self,
         path_id: PathId,
-        _outcome: PathValidationOutcome,
+        reason: ClientPathAbandonment<I>,
     ) {
         if path_id == PathId::ZERO {
             return;
@@ -627,8 +630,9 @@ impl<I, Local> YukariState<I, Local> {
             client
                 .pairing
                 .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
-            client.tracked_paths.remove(&path_id);
-            client.validated_paths.remove(&path_id);
+            if client.tracked_paths.remove(&path_id) {
+                client.paths[&path_id].abandon(reason);
+            }
             self.push_event(YukariMechanismEvent::PathAbandoned {
                 path_id,
                 error: Some(PATH_UNSTABLE_OR_POOR),
@@ -636,19 +640,24 @@ impl<I, Local> YukariState<I, Local> {
         }
     }
 
-    pub(crate) fn on_opening_candidates_exhausted(&mut self, path_id: PathId) -> bool {
+    pub(crate) fn on_opening_candidates_exhausted(&mut self, path_id: PathId, at: I) -> bool
+    where
+        I: Copy,
+    {
         if path_id == PathId::ZERO {
             return false;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
                 if !client.tracked_paths.contains(&path_id)
-                    || client.validated_paths.contains(&path_id)
+                    || client.paths[&path_id].snapshot().validated_at.is_some()
                 {
                     return false;
                 }
-                client.tracked_paths.remove(&path_id);
-                self.on_path_validation_failed(path_id, PathValidationOutcome::AddressFailed);
+                self.on_path_validation_failed(
+                    path_id,
+                    ClientPathAbandonment::CandidatesExhausted { at },
+                );
                 true
             }
             MechanismPhase::Entity(entity) => entity.active_probe_paths.remove(&path_id),
@@ -726,16 +735,17 @@ impl<I, Local> YukariState<I, Local> {
         }
     }
 
-    pub(crate) fn on_path_retired(&mut self, path_id: PathId) {
+    pub(crate) fn on_path_retired(&mut self, path_id: PathId, at: I) {
         if path_id == PathId::ZERO {
             return;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
                 client.pairing.on_path_retired(path_id);
-                client.path_entities.remove(&path_id);
                 client.tracked_paths.remove(&path_id);
-                client.validated_paths.remove(&path_id);
+                if let Some(path) = client.paths.remove(&path_id) {
+                    path.end(ClientPathEnd::Retired { at });
+                }
                 self.push_event(YukariMechanismEvent::PathRetired { path_id });
             }
             MechanismPhase::Entity(entity) => {
@@ -747,16 +757,14 @@ impl<I, Local> YukariState<I, Local> {
         }
     }
 
-    pub(crate) fn on_path_entry_ended(&mut self, path_id: PathId) {
+    pub(crate) fn on_path_entry_ended(&mut self, path_id: PathId, at: I) {
         if path_id == PathId::ZERO {
             return;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
-                if client.path_entities.contains_key(&path_id)
-                    || client.tracked_paths.contains(&path_id)
-                {
-                    self.on_path_retired(path_id);
+                if client.paths.contains_key(&path_id) {
+                    self.on_path_retired(path_id, at);
                 }
             }
             MechanismPhase::Entity(entity) => {

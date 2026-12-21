@@ -39,7 +39,7 @@ use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 use crate::{
     Part, YUKARI_AUTH,
     candidate_table::CandidateTable,
-    driver_state::{YukariMechanismEvent, YukariStateOf},
+    driver_state::{ClientPath, YukariMechanismEvent, YukariStateOf},
     local_addr::LocalSocketAddr,
     negotiation::NegotiationState,
     orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
@@ -49,11 +49,25 @@ use crate::{
     },
     pairing::{ClientPairingCore, RequestPairingReceiver},
     policy::AddressFilterPolicy,
-    quota::QuotaExhaustedError,
+    quota::{ProbeQuotaConfig, QuotaExhaustedError},
 };
 
 pub(crate) type TimedPairResult<T, P> =
     Result<(PathId, InstantOf<T>), BeginPairAndProbeError<CloseCauseOf<T, P>>>;
+
+/// Probe budget at a single reading of the connection clock. A snapshot
+/// grants no reservation. Each submitted pairing checks the live budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeQuotaSnapshot<I> {
+    /// Driver instant used for the time-based refill calculation.
+    pub observed_at: I,
+    /// Available bytes before applying the chosen reachability reserve.
+    pub available_bytes: u64,
+    /// Capacity, refill, prepayment and reserve rules used by the connection.
+    pub config: ProbeQuotaConfig,
+    /// Next discrete refill, absent at capacity or on clock overflow.
+    pub next_refill_at: Option<I>,
+}
 
 /// Position bounds required by [`YukariClientGuard`].
 #[doc(hidden)]
@@ -175,6 +189,30 @@ where
         self.with_state(|state, _, _| state.client().map(|c| c.request_pairing))
     }
 
+    /// Returns the results of an accepted pairing until its logical path
+    /// retires. A retained record stays readable after retirement or close.
+    /// Unpaired paths, including the initial path, have no record.
+    pub fn client_path(&mut self, path_id: PathId) -> Option<ClientPath<InstantOf<T>>> {
+        self.with_state(|state, _, _| state.client_path(path_id))
+    }
+
+    /// Reads the enabled client's probe budget at this loan's instant.
+    /// Applies elapsed refill intervals to a copy of the live bucket, so
+    /// observation never changes its balance or its refill schedule.
+    pub fn probe_quota(&mut self) -> Option<ProbeQuotaSnapshot<InstantOf<T>>> {
+        self.with_state(|state, clock, _| {
+            let mut quota = state.client()?.quota.clone();
+            let observed_at = clock.now();
+            Some(ProbeQuotaSnapshot {
+                observed_at,
+                available_bytes: quota
+                    .available_bytes_with(observed_at, |at, by| clock.checked_add(at, by)),
+                config: *quota.config(),
+                next_refill_at: quota.next_refill_at_with(|at, by| clock.checked_add(at, by)),
+            })
+        })
+    }
+
     /// Returns the client's configured [`AddressFilterPolicy`] if Yukari is
     /// enabled as a client.
     pub fn address_filter(&mut self) -> Option<AddressFilterPolicy> {
@@ -204,20 +242,31 @@ where
             .0
     }
 
-    /// Returns the monotonic observer wake epoch, incremented whenever Yukari
-    /// wakes registered observers.
+    /// The observer epoch advances on each notification, wrapping at the
+    /// counter limit. Compare it in the same loan as [`Self::observer_changed`]
+    /// to detect changes since a previous snapshot.
     pub fn observer_epoch(&mut self) -> u64 {
         self.with_state(|state, _, _| state.observer_epoch())
     }
 
+    /// Subscribes to the next observer notification, including connection
+    /// close. Check that the connection is still open, inspect the state and
+    /// subscribe in the same loan. Poll the returned future outside the loan.
+    /// Dropping it cancels only this subscription.
+    pub fn observer_changed(&mut self) -> super::ObserverChanged {
+        self.with_state(|state, _, _| state.observer_changed())
+    }
+
     /// Registers `waker` to be notified on future Yukari mechanism events or
-    /// connection close.
+    /// connection close. This retains the task until notification. Prefer
+    /// [`Self::observer_changed`] for waits that can be moved or cancelled.
     pub fn register_waker(&mut self, waker: &Waker) {
         self.with_state(|state, _, _| state.register_observer_waker(waker));
     }
 
     /// Returns `true` if `waker` (or an equivalent waker) is currently
-    /// registered in the Yukari observer waker list.
+    /// registered through [`Self::register_waker`]. Independent subscriptions
+    /// do not participate in this check.
     pub fn is_waker_registered(&mut self, waker: &Waker) -> bool {
         self.with_state(|state, _, _| state.has_observer_waker(waker))
     }
@@ -233,13 +282,9 @@ where
         self.with_state(|state, _, _| state.drain_events())
     }
 
-    /// Atomically drains pending events, feeds active-path `last_new_ack_at`
-    /// timestamps from the tree, and polls [`ClientOrchestrator::poll_actions`].
-    pub fn step_orchestrator(
-        &mut self,
-        orchestrator: &mut ClientOrchestrator<InstantOf<T>>,
-        locals: &[LocalSocketInfo],
-    ) -> Vec<ClientOrchestratorAction> {
+    /// Latest new acknowledgment on each logical path's current active
+    /// link. Omits paths without an active link or a recorded acknowledgment.
+    pub fn active_ack_times(&mut self) -> BTreeMap<PathId, InstantOf<T>> {
         let (active_links, rest) = self.steps.reborrow().skip().next(|actives| {
             actives
                 .iter()
@@ -248,7 +293,7 @@ where
                 })
                 .collect::<Vec<_>>()
         });
-        let (ack_times, rest) = rest.next(|migrations| {
+        rest.next(|migrations| {
             let mut times = BTreeMap::new();
             for (path_id, link_id) in active_links {
                 if let Some(ack_at) = migrations
@@ -259,15 +304,24 @@ where
                 }
             }
             times
-        });
+        })
+        .0
+    }
 
-        rest.next(|list_pat![state, clock, _]| {
+    /// Atomically drains pending events, feeds active-path `last_new_ack_at`
+    /// timestamps from the tree, and polls [`ClientOrchestrator::poll_actions`].
+    pub fn step_orchestrator(
+        &mut self,
+        orchestrator: &mut ClientOrchestrator<InstantOf<T>>,
+        locals: &[LocalSocketInfo],
+    ) -> Vec<ClientOrchestratorAction> {
+        let ack_times = self.active_ack_times();
+        self.with_state(|state, clock, _| {
             let now = clock.now();
             step_client_orchestrator(state, orchestrator, locals, ack_times, now, |at, by| {
                 clock.checked_add(at, by)
             })
         })
-        .0
     }
 
     /// Requests a keepalive `PING` on the active link path of `path`.
@@ -461,6 +515,27 @@ where
             .map(|(path_id, _)| path_id)
     }
 
+    /// Performs [`Self::begin_pair_and_probe`] and takes a read-only record
+    /// of this pairing before releasing the connection loan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::begin_pair_and_probe`]. No record
+    /// is created for a rejected pairing.
+    pub fn begin_pair_and_track(
+        self,
+        link: T::Link,
+        addresses: PairAddresses,
+        reachability: Reachability,
+        generation: VarInt,
+    ) -> Result<ClientPath<InstantOf<T>>, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
+        self.begin_pair_with(link, addresses, reachability, generation, |state, id, _| {
+            // The claim gives a fresh additional path ID. Commit records it
+            // before this loan can process any path-ending request.
+            state.client_path(id).expect("freshly committed pairing")
+        })
+    }
+
     pub(crate) fn begin_pair_and_probe_timed(
         self,
         link: T::Link,
@@ -468,6 +543,19 @@ where
         reachability: Reachability,
         generation: VarInt,
     ) -> TimedPairResult<T, P> {
+        self.begin_pair_with(link, addresses, reachability, generation, |_, id, now| {
+            (id, now)
+        })
+    }
+
+    fn begin_pair_with<R>(
+        self,
+        link: T::Link,
+        addresses: PairAddresses,
+        reachability: Reachability,
+        generation: VarInt,
+        result: impl FnOnce(&YukariStateOf<T>, PathId, InstantOf<T>) -> R,
+    ) -> Result<R, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
         let link_peer_addr = link.id().peer.as_socket_addr();
         let (prechecked, next) = self.steps.next(|list_pat![state, clock]| {
             validate_and_precheck_client_pair(
@@ -502,7 +590,7 @@ where
             if let Some(waker) = state.mark_control_pending() {
                 wake.wake::<Part>(YUKARI_AUTH, &waker);
             }
-            Ok((path_id, now))
+            Ok(result(state, path_id, now))
         })
         .0
     }

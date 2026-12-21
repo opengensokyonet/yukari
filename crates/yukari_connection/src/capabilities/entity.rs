@@ -88,14 +88,24 @@ where
         self.state.entity().map(|e| &e.request_pairing)
     }
 
-    /// Returns the monotonic observer wake epoch, incremented whenever Yukari
-    /// wakes registered observers.
+    /// The observer epoch advances on each notification, wrapping at the
+    /// counter limit. Compare it in the same loan as [`Self::observer_changed`]
+    /// to detect changes since a previous snapshot.
     pub fn observer_epoch(&self) -> u64 {
         self.state.observer_epoch()
     }
 
+    /// Subscribes to the next observer notification, including connection
+    /// close. Check that the connection is still open, inspect the state and
+    /// subscribe in the same loan. Poll the returned future outside the loan.
+    /// Dropping it cancels only this subscription.
+    pub fn observer_changed(&mut self) -> super::ObserverChanged {
+        self.state.observer_changed()
+    }
+
     /// Registers `waker` to be notified on future Yukari mechanism events or
-    /// connection close.
+    /// connection close. This retains the task until notification. Prefer
+    /// [`Self::observer_changed`] for waits that can be moved or cancelled.
     pub fn register_waker(&mut self, waker: &Waker) {
         self.state.register_observer_waker(waker);
     }

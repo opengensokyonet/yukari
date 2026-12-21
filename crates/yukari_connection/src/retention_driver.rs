@@ -39,6 +39,7 @@ use sakuya_connection::{
 };
 use sakuya_connection_multipath::{
     MultipathChoices,
+    driver_declarations::LocalAbandonRecord,
     paths::{PathIdStatus, PathTableOf, State as PathState},
 };
 use sakuya_stream_v1::connection::CloseReason;
@@ -48,7 +49,7 @@ use sakuya_wire_v1::transport_error::TransportErrorCode;
 
 use crate::{
     Part,
-    driver_state::{YukariStateOf, entity_path_status},
+    driver_state::{ClientPathAbandonment, YukariStateOf, entity_path_status},
     error::ConnectionError,
     pairing::EntityPathStatus,
     sending::YukariControlPending,
@@ -103,17 +104,18 @@ pub struct ObserveRetentionAbandon<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeStarted<kind::Retention<T, P>>> for ObserveRetentionAbandon<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
     type Needs = List![
         Ref<PathEntryKey<P>>,
         Ref<RetentionAbandonError>,
         Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
     ];
 
-    fn run<I: Pos>(list_pat![key, error, state]: View<'_, Self::Needs, I>, (): ()) {
-        state.on_path_abandoned(key.0, Some(error.0));
+    fn run<I: Pos>(list_pat![key, error, state, clock]: View<'_, Self::Needs, I>, (): ()) {
+        state.on_path_abandoned(key.0, error.0, clock.now());
     }
 }
 
@@ -124,17 +126,21 @@ pub struct ObserveValidationOutcome<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<ValidationOutcomeReached> for ObserveValidationOutcome<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + 'static,
 {
-    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+    type Needs = List![
+        Ref<PathEntryKey<P>>,
+        Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
+    ];
 
     fn run<I: Pos>(
-        list_pat![key, state]: View<'_, Self::Needs, I>,
+        list_pat![key, state, clock]: View<'_, Self::Needs, I>,
         outcome: PathValidationOutcome,
     ) {
         if outcome == PathValidationOutcome::Validated {
-            state.on_path_validated(key.0);
+            state.on_path_validated(key.0, clock.now());
         }
     }
 }
@@ -146,16 +152,26 @@ pub struct ObserveValidationFailed<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<AdditionalPathValidationFailed> for ObserveValidationFailed<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + 'static,
 {
-    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+    type Needs = List![
+        Ref<PathEntryKey<P>>,
+        Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
+    ];
 
     fn run<I: Pos>(
-        list_pat![key, state]: View<'_, Self::Needs, I>,
+        list_pat![key, state, clock]: View<'_, Self::Needs, I>,
         outcome: PathValidationOutcome,
     ) {
-        state.on_path_validation_failed(key.0, outcome);
+        state.on_path_validation_failed(
+            key.0,
+            ClientPathAbandonment::ValidationFailed {
+                at: clock.now(),
+                outcome,
+            },
+        );
     }
 }
 
@@ -183,7 +199,7 @@ pub struct ObserveLinkPathEnding<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeEnding<kind::LinkPath<T, P>>> for ObserveLinkPathEnding<T, P>
 where
-    T: Choices<Host: MultipathChoices>,
+    T: Choices<Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + ConnectionErrorsOf + 'static,
 {
     type Needs = List![
@@ -193,15 +209,21 @@ where
         Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
         Under<PacketNumbers, List![OwnKey<LinkIdOf<T>>, Ref<PendingProbePings>]>,
         Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
         Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
     ];
 
     fn run<I: Pos>(
-        list_pat![close_reason, own_link, key, tables, links, state, requests]: View<
-            '_,
-            Self::Needs,
-            I,
-        >,
+        list_pat![
+            close_reason,
+            own_link,
+            key,
+            tables,
+            links,
+            state,
+            clock,
+            requests
+        ]: View<'_, Self::Needs, I>,
         (): (),
     ) {
         if close_reason.is_written() {
@@ -220,7 +242,7 @@ where
         if has_other_links {
             return;
         }
-        if state.on_opening_candidates_exhausted(key.0) {
+        if state.on_opening_candidates_exhausted(key.0, clock.now()) {
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionRequest::AbandonPath {
@@ -283,23 +305,25 @@ pub struct ObserveLocalAbandon<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeStarted<kind::LocalAbandon<T, P>>> for ObserveLocalAbandon<T, P>
 where
-    T: Choices<Host: MultipathChoices>,
+    T: Choices<Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
     type Needs = List![
         Ref<PathEntryKey<P>>,
+        Ref<LocalAbandonRecord>,
         Under<DatagramAcceptance, Ref<PathTableOf<T>>>,
         Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
     ];
 
-    fn run<I: Pos>(list_pat![key, tables, state]: View<'_, Self::Needs, I>, (): ()) {
+    fn run<I: Pos>(list_pat![key, record, tables, state, clock]: View<'_, Self::Needs, I>, (): ()) {
         let is_live = tables
             .iter()
             .next()
             .and_then(|(_, table)| table.paths())
             .is_some_and(|paths| matches!(paths.target(key.0), PathIdStatus::Live(_)));
         if state.entity().is_some() || is_live {
-            state.on_local_path_abandoned(key.0);
+            state.on_local_path_abandoned(key.0, record.error(), clock.now());
         } else if let Some(client) = state.client_mut()
             && !client.pairing.is_abandoned(key.0)
         {
@@ -320,13 +344,17 @@ pub struct ObservePathEntryEnding<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeEnding<kind::PathEntry<T, P>>> for ObservePathEntryEnding<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
-    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+    type Needs = List![
+        Ref<PathEntryKey<P>>,
+        Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
+    ];
 
-    fn run<I: Pos>(list_pat![key, state]: View<'_, Self::Needs, I>, (): ()) {
-        state.on_path_entry_ended(key.0);
+    fn run<I: Pos>(list_pat![key, state, clock]: View<'_, Self::Needs, I>, (): ()) {
+        state.on_path_entry_ended(key.0, clock.now());
     }
 }
 
@@ -388,13 +416,17 @@ pub struct ObserveLogicalPathEnding<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeEnding<kind::LogicalPath<T, P>>> for ObserveLogicalPathEnding<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
-    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
+    type Needs = List![
+        Ref<PathEntryKey<P>>,
+        Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>,
+    ];
 
-    fn run<I: Pos>(list_pat![key, state]: View<'_, Self::Needs, I>, (): ()) {
-        state.on_path_retired(key.0);
+    fn run<I: Pos>(list_pat![key, state, clock]: View<'_, Self::Needs, I>, (): ()) {
+        state.on_path_retired(key.0, clock.now());
     }
 }
 
@@ -405,12 +437,16 @@ pub struct WakeYukariOnClose<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<CloseReasonWritten> for WakeYukariOnClose<T, P>
 where
-    T: Choices,
+    T: Choices<Clock: 'static>,
     P: 'static,
 {
-    type Needs = Mut<YukariStateOf<T>>;
+    type Needs = List![
+        Mut<YukariStateOf<T>>,
+        Clock<<T as ConnectionChoices>::Clock>
+    ];
 
-    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
+    fn run<I: Pos>(list_pat![state, clock]: View<'_, Self::Needs, I>, (): ()) {
+        state.close_client_paths(clock.now());
         state.wake_observers();
         state.wake_probe();
     }

@@ -1,6 +1,11 @@
 //! Drivers that the host runs alongside a shared Yukari connection.
 
-use core::{future::poll_fn, net::SocketAddr, pin::pin, task::Poll};
+use core::{
+    future::poll_fn,
+    net::SocketAddr,
+    pin::{Pin, pin},
+    task::Poll,
+};
 
 use nitori_driver::need::{Cap, Ref};
 use nitori_hetero::{List, list_pat, sum::Sum};
@@ -17,7 +22,7 @@ use sakuya_connection::{
 use sakuya_link::Link;
 use yukari_address::published::PublishedCandidateAddresses;
 use yukari_connection::{
-    capabilities::{YukariEntityCap, YukariEntityGuard},
+    capabilities::{ObserverChanged, YukariEntityCap, YukariEntityGuard},
     external_driver::YukariEntityAccess,
     negotiation::NegotiationState,
     publish_table::{PublishedCandidate, reachability_from_candidate_kind},
@@ -79,47 +84,34 @@ impl<Local: Sum + 'static> PublishedSnapshot<Local> {
     }
 }
 
-enum PublisherWake {
-    Refresh,
+enum PublisherStep {
     Stop,
+    Wait(ObserverChanged),
+    Publish(u64),
 }
 
-async fn wait_for_change<S, AL>(
-    handle: &ConnectionHandle<S>,
+async fn wait_for_change<AL>(
+    mut observer: ObserverChanged,
     published: &impl PublishedCandidateAddresses<AL>,
     seen_version: u64,
-    seen_observer_epoch: u64,
-) -> PublisherWake
-where
-    S: SharedConnection<Composition: YukariEntityAccess>,
+    source_open: &mut bool,
+) where
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
 {
-    let mut change = pin!(Some(published.wait_published_change(seen_version)));
+    let mut change = pin!((*source_open).then(|| published.wait_published_change(seen_version)));
     poll_fn(|cx| {
-        let connection = with_open_entity(handle, |guard| {
-            if !guard.negotiation().is_some_and(|n| n.is_enabled()) {
-                return Poll::Ready(PublisherWake::Stop);
-            }
-            if guard.observer_epoch() != seen_observer_epoch {
-                return Poll::Ready(PublisherWake::Refresh);
-            }
-            guard.register_waker(cx.waker());
-            Poll::Pending
-        });
-        match connection {
-            None => return Poll::Ready(PublisherWake::Stop),
-            Some(Poll::Ready(wake)) => return Poll::Ready(wake),
-            Some(Poll::Pending) => {}
+        if Pin::new(&mut observer).poll(cx).is_ready() {
+            return Poll::Ready(());
         }
         if let Some(wait) = change.as_mut().as_pin_mut()
             && let Poll::Ready(version) = wait.poll(cx)
         {
-            // A source with no further updates leaves only the connection
-            // to wake us. Never poll the completed wait again.
             change.set(None);
             if version.is_some() {
-                return Poll::Ready(PublisherWake::Refresh);
+                return Poll::Ready(());
             }
+            // No later refresh can produce another address update.
+            *source_open = false;
         }
         Poll::Pending
     })
@@ -138,35 +130,40 @@ where
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     P: PublishedCandidateAddresses<AL>,
 {
-    let enabled = poll_fn(|cx| {
-        with_open_entity(&handle, |guard| match guard.negotiation() {
-            Some(NegotiationState::Enabled { .. }) => Poll::Ready(true),
-            Some(NegotiationState::Disabled) => Poll::Ready(false),
-            None => {
-                guard.register_waker(cx.waker());
-                Poll::Pending
-            }
-        })
-        .unwrap_or(Poll::Ready(false))
-    })
-    .await;
-    if !enabled {
-        return;
-    }
-
+    let mut source_open = true;
     loop {
+        let step = with_open_entity(&handle, |guard| match guard.negotiation() {
+            Some(NegotiationState::Enabled { .. }) => {
+                PublisherStep::Publish(guard.observer_epoch())
+            }
+            Some(NegotiationState::Disabled) => PublisherStep::Stop,
+            None => PublisherStep::Wait(guard.observer_changed()),
+        });
+        let epoch = match step {
+            None | Some(PublisherStep::Stop) => return,
+            Some(PublisherStep::Wait(wait)) => {
+                wait.await;
+                continue;
+            }
+            Some(PublisherStep::Publish(epoch)) => epoch,
+        };
         let PublishedSnapshot { desired, version } =
             PublishedSnapshot::<LocalOf<S>>::collect::<AL>(&published_addresses);
-        let Some(Ok(epoch)) = with_open_entity(&handle, |guard| {
-            let epoch = guard.observer_epoch();
-            guard.sync_desired(&desired).map(|()| epoch)
+        // Reading the external source can itself let the connection advance.
+        // Subscribe in the same loan as the final generation check.
+        let Some(Ok(wait)) = with_open_entity(&handle, |guard| {
+            if guard.observer_epoch() != epoch {
+                return Ok(None);
+            }
+            guard
+                .sync_desired(&desired)
+                .map(|()| (guard.observer_epoch() == epoch).then(|| guard.observer_changed()))
         }) else {
             return;
         };
         drop(desired);
-        match wait_for_change::<S, AL>(&handle, &published_addresses, version, epoch).await {
-            PublisherWake::Refresh => {}
-            PublisherWake::Stop => return,
+        if let Some(observer) = wait {
+            wait_for_change::<AL>(observer, &published_addresses, version, &mut source_open).await;
         }
     }
 }

@@ -57,11 +57,16 @@
 mod client;
 mod entity;
 
+pub use crate::driver_state::{
+    ClientPath, ClientPathAbandonment, ClientPathEnd, ClientPathObservation, ClientPathSnapshot,
+    ObserverChanged,
+};
 pub use crate::local_addr::LocalSocketAddr;
 pub(crate) use client::begin_pair_and_probe_error;
 pub use client::{
-    BeginPairAndProbeError, YukariClientCap, YukariClientCapNeeds, YukariClientGuard,
-    YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard, YukariClientPosition,
+    BeginPairAndProbeError, ProbeQuotaSnapshot, YukariClientCap, YukariClientCapNeeds,
+    YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard,
+    YukariClientPosition,
 };
 pub(crate) use entity::entity_mutation_error;
 pub use entity::{EntityMutationError, YukariEntityCap, YukariEntityGuard};

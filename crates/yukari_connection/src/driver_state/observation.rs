@@ -1,0 +1,255 @@
+//! One independent task registration per observation.
+
+use core::{
+    mem,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use super::YukariState;
+
+enum State {
+    Waiting(Option<Waker>),
+    Finished,
+}
+
+struct Slot(Mutex<State>);
+
+impl Slot {
+    fn finish(&self) -> Option<Waker> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match mem::replace(&mut *state, State::Finished) {
+            State::Waiting(task) => task,
+            State::Finished => None,
+        }
+    }
+}
+
+/// One notification that Yukari state may have changed since subscription.
+///
+/// This does not consume events or keep the connection alive. Once notified,
+/// borrow the connection again to check its status. A notification before
+/// the first poll makes that poll ready. Polling with another task replaces
+/// the previous registration. Dropping this future releases its task unless
+/// a concurrent notification has already taken the task to wake it.
+#[must_use = "dropping the future cancels this observation"]
+pub struct ObserverChanged {
+    slot: Arc<Slot>,
+}
+
+impl Future for ObserverChanged {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // Waker callbacks (including clone and drop) can run host code.
+        // Hold the slot lock only while transferring ownership.
+        let next = cx.waker().clone();
+        let old = {
+            let mut state = self.slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match &mut *state {
+                State::Finished => return Poll::Ready(()),
+                State::Waiting(task) => task.replace(next),
+            }
+        };
+        drop(old);
+        Poll::Pending
+    }
+}
+
+impl Drop for ObserverChanged {
+    fn drop(&mut self) {
+        // A notifier might already hold a temporary strong reference.
+        drop(self.slot.finish());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Observations(Vec<Weak<Slot>>);
+
+impl Observations {
+    pub(super) fn subscribe(&mut self) -> ObserverChanged {
+        self.0.retain(|slot| slot.strong_count() != 0);
+        let slot = Arc::new(Slot(Mutex::new(State::Waiting(None))));
+        self.0.push(Arc::downgrade(&slot));
+        ObserverChanged { slot }
+    }
+
+    pub(super) fn notify(&mut self) {
+        for weak in self.0.drain(..) {
+            if let Some(slot) = weak.upgrade()
+                && let Some(task) = slot.finish()
+            {
+                task.wake();
+            }
+        }
+    }
+}
+
+impl<I, Local> YukariState<I, Local> {
+    pub(crate) fn observer_changed(&mut self) -> ObserverChanged {
+        self.observations.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        YukariArgs, policy::AddressFilterPolicy, quota::ProbeQuotaConfig, test_support::TestInstant,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Wake,
+    };
+
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn state() -> YukariState<TestInstant> {
+        YukariState::new(YukariArgs::entity(
+            ProbeQuotaConfig::standard(),
+            AddressFilterPolicy::default(),
+        ))
+    }
+
+    fn poll(wait: &mut ObserverChanged, waker: &Waker) -> Poll<()> {
+        Pin::new(wait).poll(&mut Context::from_waker(waker))
+    }
+
+    #[test]
+    fn notification_before_poll_is_retained_only_for_current_subscribers() {
+        let mut state = state();
+        let mut earlier = state.observer_changed();
+        state.wake_observers();
+        let mut later = state.observer_changed();
+        assert!(poll(&mut earlier, Waker::noop()).is_ready());
+        assert!(poll(&mut later, Waker::noop()).is_pending());
+        drop(state);
+        assert!(poll(&mut later, Waker::noop()).is_ready());
+    }
+
+    #[test]
+    fn replacement_and_cancellation_release_the_task_without_an_event() {
+        let mut state = state();
+        let mut wait = state.observer_changed();
+        let register = |wait: &mut ObserverChanged| {
+            let task = Arc::new(Task::default());
+            let weak = Arc::downgrade(&task);
+            assert!(poll(wait, &Waker::from(task)).is_pending());
+            assert!(weak.upgrade().is_some());
+            weak
+        };
+        let old = register(&mut wait);
+        let current = register(&mut wait);
+        assert!(old.upgrade().is_none());
+        drop(wait);
+        assert!(current.upgrade().is_none());
+        let _live = state.observer_changed();
+        assert_eq!(state.observations.0.len(), 1);
+        state.wake_observers();
+        assert!(state.observations.0.is_empty());
+    }
+
+    #[test]
+    fn cancelling_one_wait_on_the_same_task_leaves_the_other_registered() {
+        let mut state = state();
+        let mut a = state.observer_changed();
+        let mut b = state.observer_changed();
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(Arc::clone(&task));
+        assert!(poll(&mut a, &waker).is_pending());
+        assert!(poll(&mut b, &waker).is_pending());
+        drop(a);
+        assert_eq!(task.0.load(Ordering::Relaxed), 0);
+        state.wake_observers();
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut b, &waker).is_ready());
+    }
+
+    #[test]
+    fn cancellation_beats_a_notifier_that_has_only_upgraded_the_slot() {
+        let mut state = state();
+        let mut wait = state.observer_changed();
+        let task = Arc::new(Task::default());
+        let weak = Arc::downgrade(&task);
+        assert!(poll(&mut wait, &Waker::from(task)).is_pending());
+
+        // Pause notification between upgrading the weak reference and
+        // taking the task. Cancellation must release it even in that gap.
+        let notifying = state.observations.0.pop().unwrap().upgrade().unwrap();
+        drop(wait);
+        assert!(weak.upgrade().is_none());
+        assert!(notifying.finish().is_none());
+    }
+
+    #[test]
+    fn host_callbacks_run_outside_the_slot_lock() {
+        struct Check {
+            slot: Weak<Slot>,
+            unlocked: Arc<AtomicUsize>,
+        }
+
+        impl Check {
+            fn record(&self) {
+                if self.slot.upgrade().unwrap().0.try_lock().is_ok() {
+                    self.unlocked.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        impl Wake for Check {
+            fn wake(self: Arc<Self>) {
+                self.record();
+            }
+        }
+
+        impl Drop for Check {
+            fn drop(&mut self) {
+                self.record();
+            }
+        }
+
+        let mut state = state();
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let register = |wait: &mut ObserverChanged| {
+            let task = Arc::new(Check {
+                slot: Arc::downgrade(&wait.slot),
+                unlocked: Arc::clone(&unlocked),
+            });
+            assert!(poll(wait, &Waker::from(task)).is_pending());
+        };
+        let mut cancelled = state.observer_changed();
+        register(&mut cancelled);
+        register(&mut cancelled);
+        drop(cancelled);
+        let mut notified = state.observer_changed();
+        register(&mut notified);
+        state.wake_observers();
+        assert!(poll(&mut notified, Waker::noop()).is_ready());
+        // Replacement, cancellation, wake, and drop of the notified task.
+        assert_eq!(unlocked.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn dropping_state_wakes_the_replacement_and_completes_an_unpolled_wait() {
+        let mut state = state();
+        let mut wait = state.observer_changed();
+        let mut unpolled = state.observer_changed();
+        let old = Arc::new(Task::default());
+        let new = Arc::new(Task::default());
+        assert!(poll(&mut wait, &Waker::from(Arc::clone(&old))).is_pending());
+        assert!(poll(&mut wait, &Waker::from(Arc::clone(&new))).is_pending());
+        drop(state);
+        assert_eq!(old.0.load(Ordering::Relaxed), 0);
+        assert_eq!(new.0.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut wait, Waker::noop()).is_ready());
+        assert!(poll(&mut unpolled, Waker::noop()).is_ready());
+    }
+}
