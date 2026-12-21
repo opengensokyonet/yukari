@@ -1,4 +1,4 @@
-//! Taking another candidate link must not suspend timers on a validated path.
+//! Keep a pending connect through timer work, but cancel it when selection changes.
 
 use super::*;
 use crate::orchestrators::fixtures::{BaseClientComposition, BaseServerComposition};
@@ -6,13 +6,25 @@ use sakuya_connection::connection_driver::ConnectionDriver;
 use sakuya_connection_multipath::application::AwaitPathValidation;
 use std::cell::Cell;
 use tokio::time::{Instant, sleep_until, timeout_at};
-use yukari_address::shared::SharedAddressTable;
+use yukari_address::{
+    ExternalAddressChange,
+    shared::{SharedAddressTable, SourceRegistration},
+};
+
+type Observation = SourceRegistration<MemoryLink<TokioClock>>;
+
+fn replacement() -> SocketAddr {
+    addr("192.0.2.91:50101")
+}
 
 #[derive(Clone, Copy)]
 enum Check {
     Keepalive,
     Consent,
     Resume,
+    Withdraw,
+    ReplaceObservation,
+    ReplaceOnReady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +62,13 @@ impl Case {
     }
 
     pub(super) async fn before_connect(&self, peer: SocketAddr) {
-        if peer == self.blocked {
+        if peer == self.blocked && !matches!(self.check, Check::ReplaceOnReady) {
+            if matches!(self.check, Check::ReplaceObservation)
+                && self.attempt.get() == Attempt::Cancelled
+            {
+                self.attempt.set(Attempt::Returned);
+                return;
+            }
             // This runs on the first poll, not on construction of the future.
             assert_eq!(
                 self.attempt.replace(Attempt::Waiting),
@@ -70,16 +88,121 @@ impl Case {
         }
     }
 
+    // Called after obtaining a real link, in the very poll that returns it.
+    pub(super) fn link_ready(&self, local: SocketAddr, source: &Observation) {
+        if matches!(self.check, Check::ReplaceOnReady)
+            && self.attempt.replace(Attempt::Returned) == Attempt::NotPolled
+        {
+            source.apply(ExternalAddressChange::Observed {
+                local,
+                external: replacement(),
+            });
+        }
+    }
+
     pub(super) fn second_address(&self) -> Option<SocketAddr> {
         matches!(self.check, Check::Resume).then_some(self.blocked)
     }
 
     pub(super) fn verify_finished(&self) {
         let expected = match self.check {
-            Check::Resume => Attempt::Returned,
-            Check::Keepalive | Check::Consent => Attempt::Cancelled,
+            Check::Resume | Check::ReplaceObservation | Check::ReplaceOnReady => Attempt::Returned,
+            Check::Keepalive | Check::Consent | Check::Withdraw => Attempt::Cancelled,
         };
         assert_eq!(self.attempt.get(), expected);
+    }
+
+    pub(super) fn reselection_local(
+        &self,
+        primary: SocketAddr,
+        direct: SocketAddr,
+    ) -> Option<SocketAddr> {
+        match self.check {
+            // The unbound advertised address cannot deliver a packet
+            // first. The entity needs a link on the advertised local end
+            // to initiate its own probe from there.
+            Check::ReplaceObservation | Check::ReplaceOnReady => Some(primary),
+            Check::Withdraw => Some(direct),
+            Check::Keepalive | Check::Consent | Check::Resume => None,
+        }
+    }
+
+    pub(super) async fn verify_reselection(
+        &self,
+        net: &MemoryNetwork<TokioClock>,
+        probe_local: SocketAddr,
+        table: &SharedAddressTable<MemoryLink<TokioClock>>,
+        local: SocketAddr,
+        source: &Observation,
+        client: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    ) {
+        let old = addr("192.0.2.90:50100");
+        let new = replacement();
+        if matches!(
+            self.check,
+            Check::ReplaceObservation | Check::ReplaceOnReady
+        ) {
+            source.apply(ExternalAddressChange::Observed {
+                local,
+                external: old,
+            });
+        }
+        let publish = |address| {
+            table.writer.set_local_punch_addresses([LocalPunchAddress {
+                address,
+                local: probe_local,
+            }]);
+        };
+        publish(self.blocked);
+        if !matches!(self.check, Check::ReplaceOnReady) {
+            wait_until("the original connect is pending", || {
+                self.attempt.get() == Attempt::Waiting
+            })
+            .await;
+            assert!(net.sent_to(self.blocked).is_empty());
+        }
+
+        // Neither a network epoch change nor a failed-connect timer should
+        // be needed to replace a request that no longer matches selection.
+        let deadline = Instant::now() + OrchestratorConfig::standard().retry_backoff_initial();
+        timeout_at(deadline, async {
+            match self.check {
+                Check::Withdraw => {
+                    table.writer.set_local_punch_addresses([]);
+                    wait_until("withdrawal alone drops the old connect", || {
+                        self.attempt.get() == Attempt::Cancelled
+                    })
+                    .await;
+                    publish(probe_local);
+                    wait_until("the replacement candidate opens a path", || {
+                        path_state(client, PathId::new(1)) == Some(PathState::Open)
+                    })
+                    .await;
+                    assert!(!net.sent_to(probe_local).is_empty());
+                    assert!(net.sent_to(self.blocked).is_empty());
+                }
+                Check::ReplaceObservation | Check::ReplaceOnReady => {
+                    // No listener at the candidate: only PAIR_PATH can tell
+                    // the entity which observed address it should probe.
+                    if matches!(self.check, Check::ReplaceObservation) {
+                        source.apply(ExternalAddressChange::Observed {
+                            local,
+                            external: new,
+                        });
+                    }
+                    wait_until("the entity probes the replacement observation", || {
+                        !net.sent_to(new).is_empty()
+                    })
+                    .await;
+                    assert_eq!(self.attempt.get(), Attempt::Returned);
+                    assert!(net.sent_to(old).is_empty());
+                    assert!(!net.sent_to(self.blocked).is_empty());
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await
+        .expect("selection changes must not wait for the pending request or backoff");
     }
 
     pub(super) async fn verify(
@@ -169,6 +292,7 @@ impl Case {
                     assert!(!net.sent_to(self.blocked).is_empty());
                 }
             }
+            Check::Withdraw | Check::ReplaceObservation | Check::ReplaceOnReady => unreachable!(),
             Check::Consent => {
                 let due = start + config.consent_timeout();
                 sleep_until(due - margin).await;
@@ -202,4 +326,19 @@ fn abandons_the_validated_path_on_consent_timeout_while_another_connect_is_pendi
 #[test]
 fn uses_the_same_pending_request_after_the_first_paths_keepalive() {
     external_driver_case(Some(Case::new(Check::Resume)));
+}
+
+#[test]
+fn withdrawal_cancels_pending_connect_before_another_candidate_is_published() {
+    external_driver_case(Some(Case::new(Check::Withdraw)));
+}
+
+#[test]
+fn replacing_the_external_observation_restarts_connect_for_the_same_candidate() {
+    external_driver_case(Some(Case::new(Check::ReplaceObservation)));
+}
+
+#[test]
+fn observation_changed_by_the_ready_connector_is_reselected_before_pair_path() {
+    external_driver_case(Some(Case::new(Check::ReplaceOnReady)));
 }

@@ -1,7 +1,7 @@
 use core::time::Duration;
 
 use nitori_driver::{driver::ViewField, need::Cap};
-use nitori_hetero::sum::Sum1;
+use nitori_hetero::sum::Sum2;
 use sakuya_connection::{
     kind::Open,
     part::FirstParameterPosition,
@@ -78,7 +78,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
 
         let punch_candidate = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum1::V0(c.server_addr)),
+            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -102,9 +102,13 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
         let client_addr_2 = addr("192.0.2.2:50001");
         let (handle_2, driver_2) = c
             .client_endpoint
-            .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(client_addr_2),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_2));
+        super::support::attach_client_source(&c.client_state, &handle_2).await;
 
         let other_addr = addr("198.51.100.99:443");
         let link_other = within("other link", handle_2.connect_link(other_addr))
@@ -243,7 +247,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
 
         let candidate = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum1::V0(c.server_addr)),
+            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -284,9 +288,13 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
         let client_addr_2 = addr("192.0.2.2:50001");
         let (handle_2, driver_2) = c
             .client_endpoint
-            .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(client_addr_2),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_2));
+        super::support::attach_client_source(&c.client_state, &handle_2).await;
         let link_2 = within("link 2", handle_2.connect_link(c.server_addr))
             .await
             .unwrap()
@@ -336,9 +344,13 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
         let client_addr_3 = addr("192.0.2.3:50002");
         let (handle_3, driver_3) = c
             .client_endpoint
-            .add_connect_only_binding(c.net.bind(client_addr_3), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(client_addr_3),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_3));
+        super::support::attach_client_source(&c.client_state, &handle_3).await;
         let link_3 = within("link 3", handle_3.connect_link(c.server_addr))
             .await
             .unwrap()

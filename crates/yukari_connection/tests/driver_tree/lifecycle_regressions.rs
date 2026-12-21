@@ -11,7 +11,7 @@ use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::{driver::ViewField, need::Cap};
-use nitori_hetero::{list::list, sum::Sum1};
+use nitori_hetero::{list::list, sum::Sum2};
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
     connection_driver::ConnectionDriver,
@@ -231,7 +231,10 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             crate::driver_tree::fixtures::DEADLINE,
         );
         let (_, server_binding_driver) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, super::fixtures::Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         // Client advertises initial_max_path_id = 0 so server PathId(1) remains truly Unused.
@@ -269,7 +272,10 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_1100_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                net.bind(client_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let mut tasks = vec![
@@ -327,7 +333,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
 
         let candidate = PublishedCandidate {
             address: server_addr,
-            local: Some(Sum1::V0(server_addr)),
+            local: Some(Sum2::V0(server_addr)),
             reachability: Reachability::Open,
         };
         server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
@@ -433,9 +439,13 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         // retire PathId(1) through 3*PTO retention without ever creating LogicalPath(1).
         let client_addr_2 = addr("192.0.2.2:50001");
         let (handle_2, driver_2) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                net.bind(client_addr_2),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         tasks.push(spawn_binding_driver(driver_2));
+        super::support::attach_client_source(&client_state, &handle_2).await;
         let link_2 = within("link 2", handle_2.connect_link(server_addr))
             .await
             .unwrap()
@@ -477,6 +487,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         .await;
         assert_eq!(server_target(p1), Some(PathIdStatus::Ended));
 
+        super::support::assert_auxiliary_peer_unused(&net);
         client_conn.close(AppClose(0));
         let _ = within("client closed on shutdown", client_conn.closed()).await;
         drop((incoming, client_handle));
@@ -494,7 +505,7 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         let mut h = Harness::connect_enabled().await;
         let candidate = PublishedCandidate {
             address: h.server_addr,
-            local: Some(Sum1::V0(h.server_addr)),
+            local: Some(Sum2::V0(h.server_addr)),
             reachability: Reachability::Open,
         };
         h.lend_entity(|g| g.sync_desired(&[candidate])).unwrap();
@@ -514,6 +525,7 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         h.net.set_path_mtu(Direction::ToServer, Some(200));
         let client_addr_2 = addr("192.0.2.2:50001");
         let handle_2 = h.add_client_binding(client_addr_2);
+        super::support::attach_client_source(&h.client_state, &handle_2).await;
         let link_2 = within("link 2", handle_2.connect_link(h.server_addr))
             .await
             .unwrap()
@@ -553,6 +565,7 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         .await;
         let client_addr_3 = addr("192.0.2.3:50002");
         let handle_3 = h.add_client_binding(client_addr_3);
+        super::support::attach_client_source(&h.client_state, &handle_3).await;
         let link_3 = within("link 3", handle_3.connect_link(h.server_addr))
             .await
             .unwrap()
@@ -599,7 +612,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
 
         let punch = PublishedCandidate {
             address: c.server_addr,
-            local: Some(Sum1::V0(c.server_addr)),
+            local: Some(Sum2::V0(c.server_addr)),
             reachability: Reachability::Punch,
         };
         c.server_conn
@@ -630,9 +643,13 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
         let client_addr_2 = addr("192.0.2.2:50001");
         let (handle_2, driver_2) = c
             .client_endpoint
-            .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(client_addr_2),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_2));
+        super::support::attach_client_source(&c.client_state, &handle_2).await;
         let link_2 = within("link 2", handle_2.connect_link(c.server_addr))
             .await
             .unwrap()
@@ -707,9 +724,13 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
         let client_addr_3 = addr("192.0.2.3:50002");
         let (handle_3, driver_3) = c
             .client_endpoint
-            .add_connect_only_binding(c.net.bind(client_addr_3), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                c.net.bind(client_addr_3),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_3));
+        super::support::attach_client_source(&c.client_state, &handle_3).await;
         let link_3 = within("link 3", handle_3.connect_link(c.server_addr))
             .await
             .unwrap()

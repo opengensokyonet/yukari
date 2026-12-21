@@ -14,6 +14,7 @@ use nitori_driver::{
     need::{Cap, Clock, Pos, Ref, SequentialNeeds},
     nitori_hetero::List,
 };
+use nitori_hetero::sum::Sum;
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
     connection_driver::{ConnectionComposition, FindPartRetained},
@@ -98,7 +99,7 @@ where
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Peer: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -122,7 +123,7 @@ where
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Peer: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
         >,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
@@ -134,7 +135,8 @@ where
         + Lend<kind::Connection<T, P>, Cap<YukariClientPairCap<T, P>>>
         + Lend<kind::Connection<T, P>, Clock<<T as ConnectionChoices>::Clock>>,
     ClientGuardPos<Q, T, P>: YukariClientPosition<T, P>,
-    ClientPairPos<Q, T, P>: Pos<Inner: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>,
+    ClientPairPos<Q, T, P>:
+        Pos<Inner: Pos<Tail: Pos<Tail: Pos<Head: Pos<Inner: ClaimPathPosition<T, P>>>>>>,
     YukariClientCapNeeds<T, P>: Sized,
     YukariClientPairCapNeeds<T, P>: Sized,
 {
@@ -160,7 +162,7 @@ pub trait YukariClientAccess:
             Side: ClientSideTypes,
             Host: MultipathChoices,
             Clock: 'static,
-            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
+            Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
         >,
         Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                       + PartStarts<Self::Choices, Self::Protocol>
@@ -179,7 +181,7 @@ impl<C> YukariClientAccess for C where
                 Side: ClientSideTypes,
                 Host: MultipathChoices,
                 Clock: 'static,
-                Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
+                Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr + Sum + 'static>,
             >,
             Protocol: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
                           + PartStarts<Self::Choices, Self::Protocol>
@@ -207,30 +209,45 @@ enum PairOutcome<I> {
     Closed,
 }
 
-// Carry the exact candidate that led to a link request. A subsequent
-// snapshot can contain a different generation at the same address.
-struct PairLink<L, E> {
+// A link request may span observer changes, timer deadlines and a
+// replacement of a candidate by a new generation at the same address.
+struct PairLink<F, L> {
     addresses: PairAddresses,
+    local: SocketAddr,
     reachability: Reachability,
     generation: VarInt,
-    result: Result<L, E>,
+    request: LinkRequest<F, L>,
 }
 
-// A timer, network change or connection event interrupts this wait, not
-// the request for a link. Keep the request pinned in its caller.
+enum LinkRequest<F, L> {
+    Connecting(Pin<Box<F>>),
+    Connected(L),
+    Failed,
+}
+
+impl<F, L> PairLink<F, L> {
+    fn action(&self) -> ClientOrchestratorAction {
+        ClientOrchestratorAction::StartPair {
+            addresses: self.addresses,
+            local: self.local,
+            reachability: self.reachability,
+            generation: self.generation,
+        }
+    }
+}
+
+// Revisit the selection on a timer, network change or connection event.
+// The caller retains the pinned request while the selection still applies.
 async fn wait_for_client_work<F: Future>(
-    mut connecting: Option<Pin<&mut F>>,
+    mut connecting: Pin<&mut F>,
     changes: impl Future<Output = ()>,
 ) -> ControlFlow<(), F::Output> {
     let mut changes = pin!(changes);
     poll_fn(|cx| {
-        if let Poll::Ready(()) = changes.as_mut().poll(cx) {
+        if changes.as_mut().poll(cx).is_ready() {
             return Poll::Ready(ControlFlow::Break(()));
         }
-        match &mut connecting {
-            Some(attempt) => attempt.as_mut().poll(cx).map(ControlFlow::Continue),
-            None => Poll::Pending,
-        }
+        connecting.as_mut().poll(cx).map(ControlFlow::Continue)
     })
     .await
 }
@@ -296,7 +313,6 @@ pub async fn drive_client_beside<S, AL, N, E>(
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,
-    <LinkOf<S> as Link>::Peer: nitori_hetero::sum::Sum + 'static,
 {
     drive_client_orchestrator::<S, AL, _, _, _, _, _>(
         handle.clone(),
@@ -323,6 +339,10 @@ pub async fn drive_client_beside<S, AL, N, E>(
 /// Does not subscribe to `network_changes` or `external_lookup` until Yukari
 /// negotiation settles as `Enabled`; if Yukari is `Disabled` or the connection
 /// closes, returns cleanly without touching either address source.
+///
+/// A request must return a link from the selected local address to the
+/// selected peer. A mismatch follows the failed-attempt backoff. The
+/// request is cancelled if its pairing is no longer selected.
 pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
     handle: ConnectionHandle<S>,
     config: OrchestratorConfig,
@@ -351,7 +371,7 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
     let mut paths = BTreeMap::new();
     let mut orchestrator = ClientOrchestrator::new(config);
     let mut last_network_epoch = network_changes.network_epoch();
-    let mut connecting = pin!(None);
+    let mut connecting: Option<PairLink<Fut, LinkOf<S>>> = None;
 
     'refresh: loop {
         let seen_epoch = network_changes.network_epoch();
@@ -417,12 +437,18 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
             }
         }
 
-        // Try one pair at a time in selection order. If a timer or a
-        // change brought us here, finish the outstanding request first.
+        // Keep the outstanding request only for this exact selection.
+        // A new observation for the same local end changes PAIR_PATH.
+        if let Some(pair) = &connecting {
+            if let Some(index) = actions.iter().position(|action| *action == pair.action()) {
+                actions.remove(index);
+            } else {
+                connecting = None;
+            }
+        }
         actions.reverse();
         loop {
-            let resuming = connecting.is_some();
-            if !resuming {
+            if connecting.is_none() {
                 while let Some(action) = actions.pop() {
                     let ClientOrchestratorAction::StartPair {
                         addresses,
@@ -433,15 +459,16 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                     else {
                         continue;
                     };
-                    let request = connect(local, addresses.entity());
-                    connecting.set(Some(async move {
-                        PairLink {
-                            addresses,
-                            reachability,
-                            generation,
-                            result: request.await,
-                        }
-                    }));
+                    connecting = Some(PairLink {
+                        addresses,
+                        local,
+                        reachability,
+                        generation,
+                        request: LinkRequest::Connecting(Box::pin(connect(
+                            local,
+                            addresses.entity(),
+                        ))),
+                    });
                     break;
                 }
             }
@@ -474,29 +501,36 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                 sleep,
                 observer,
             );
+            let Some(mut pair) = connecting.take() else {
+                changes.await;
+                continue 'refresh;
+            };
+            let link = match pair.request {
+                LinkRequest::Connecting(mut request) => {
+                    pair.request = match wait_for_client_work(request.as_mut(), changes).await {
+                        ControlFlow::Break(()) => LinkRequest::Connecting(request),
+                        ControlFlow::Continue(Ok(link)) => LinkRequest::Connected(link),
+                        ControlFlow::Continue(Err(_)) => LinkRequest::Failed,
+                    };
+                    // The callback itself can change the observation or
+                    // the candidate. Re-select once even on immediate success.
+                    connecting = Some(pair);
+                    continue 'refresh;
+                }
+                LinkRequest::Connected(link)
+                    if link.id().local.as_socket_addr() == Some(pair.local) =>
+                {
+                    Some(link)
+                }
+                LinkRequest::Connected(_) | LinkRequest::Failed => None,
+            };
             let PairLink {
                 addresses,
                 reachability,
                 generation,
-                result,
-            } = match wait_for_client_work(connecting.as_mut().as_pin_mut(), changes).await {
-                ControlFlow::Break(()) => continue 'refresh,
-                ControlFlow::Continue(link) => link,
-            };
-            connecting.set(None);
-            if resuming {
-                // The refreshed selection may still contain this attempt.
-                actions.retain(|action| {
-                    !matches!(action,
-                        ClientOrchestratorAction::StartPair {
-                            addresses: other,
-                            generation: other_generation,
-                            ..
-                        } if other.entity() == addresses.entity() && *other_generation == generation
-                    )
-                });
-            }
-            let Ok(link) = result else {
+                ..
+            } = pair;
+            let Some(link) = link else {
                 if !with_client_clock(&handle, |clock, now| {
                     orchestrator.on_pair_start_failed_with(addresses.entity(), now, |at, by| {
                         clock.checked_add(at, by)
@@ -550,9 +584,12 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
                                     BeginPairAndProbeError::CandidateNotFound { .. }
                                     | BeginPairAndProbeError::CandidateMismatch { .. }
                                     | BeginPairAndProbeError::CandidateWithdrawnBlocked { .. }
-                                    | BeginPairAndProbeError::AddressFiltered { .. }
-                                    | BeginPairAndProbeError::LinkPeerMismatch { .. },
+                                    | BeginPairAndProbeError::AddressFiltered { .. },
                                 ) => PairOutcome::Skipped,
+                                Err(
+                                    BeginPairAndProbeError::LinkPeerMismatch { .. }
+                                    | BeginPairAndProbeError::LinkSourceMismatch,
+                                ) => PairOutcome::Failed,
                             }
                         }
                     },

@@ -1,6 +1,8 @@
 use super::*;
 use sakuya_connection::prelude::{AwaitHandshake as _, CloseConnection as _};
 
+use crate::orchestrators::fixtures::{attach_client_source, auxiliary_peer};
+
 #[test]
 fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
     entity_probes(FirstProbe::Pending);
@@ -201,6 +203,7 @@ fn entity_probes(first: FirstProbe) {
             .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
         tasks.push(spawn_binding_driver(driver_2));
+        attach_client_source(&client_state, &handle_2).await;
         let link_2 = within("link 2", handle_2.connect_link(server_addr))
             .await
             .unwrap()
@@ -211,6 +214,7 @@ fn entity_probes(first: FirstProbe) {
             .add_connect_only_binding(net.bind(client_addr_3), BindingDeclarations::default())
             .unwrap();
         tasks.push(spawn_binding_driver(driver_3));
+        attach_client_source(&client_state, &handle_3).await;
         let link_3 = within("link 3", handle_3.connect_link(server_addr))
             .await
             .unwrap()
@@ -312,6 +316,7 @@ fn entity_probes(first: FirstProbe) {
         }
 
         if let FirstProbe::Close = first {
+            assert!(net.sent_to(auxiliary_peer()).is_empty());
             server_conn.close(AppClose(1));
             within("probe observes close", wait).await;
             assert!(matches!(
@@ -429,6 +434,7 @@ fn entity_probes(first: FirstProbe) {
         })
         .await;
 
+        assert!(net.sent_to(auxiliary_peer()).is_empty());
         client_conn.close(AppClose(0));
         let _ = within("client closed on shutdown", client_conn.closed()).await;
         drop((incoming, client_handle));

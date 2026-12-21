@@ -69,13 +69,14 @@ use sakuya_endpoint_v1::{
     choices::EndpointChoices,
     client_token::BoundedAddressTokenStore,
     config::EndpointConfig,
+    endpoint::BindingHandle,
     handshake::{ClientHandshakeConfig, ServerHandshakeConfig},
     part::PassThroughPart,
     role::{AcceptingServer, ClientConnectionChoices, ConnectingClient, ServerConnectionChoices},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
 use sakuya_test_support::{
-    network::MemoryLink,
+    network::{MemoryBinding, MemoryLink},
     pki,
     verify::{TestRootsVerifier, test_roots_verifier},
 };
@@ -545,6 +546,96 @@ where
         })
         .unwrap()
         .flatten()
+}
+
+pub(super) fn auxiliary_peer() -> SocketAddr {
+    addr("203.0.113.254:4444")
+}
+
+// Register this binding on the existing connection without consuming either
+// prepared path or sending to the server through the gated client address.
+pub(super) async fn attach_client_source(
+    state: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    handle: &BindingHandle<MemoryBinding<TokioClock>, InMemory>,
+) {
+    use nitori_driver::{
+        need::{Ref, Requests, Under},
+        request::NodeRequest,
+        structure::KeyAddress,
+    };
+    use sakuya_connection::{
+        clock::LinkIdOf,
+        kind::{Connection, ConnectionRequest, LinkPathStart},
+        role::{ActiveLinkPath, LinkPathInitialRole},
+        v1::{amplification::AddressValidation, close_request::DatagramAcceptance},
+    };
+    use sakuya_link::Link as _;
+
+    type Root = Connection<BaseClientChoices, BaseParts>;
+    type Active = Under<DatagramAcceptance, Ref<ActiveLinkPath<LinkIdOf<BaseClientChoices>>>>;
+    let link = within("auxiliary link", handle.connect_link(auxiliary_peer()))
+        .await
+        .unwrap()
+        .link()
+        .clone();
+    let active = || {
+        state
+            .borrow_mut()
+            .lend::<Root, Active, _>(&KeyAddress::here(), |links| {
+                links.iter().find_map(|(&path, active)| {
+                    (path == PathId::ZERO)
+                        .then(|| active.link().cloned())
+                        .flatten()
+                })
+            })
+            .unwrap()
+            .flatten()
+            .expect("path zero has an active link")
+    };
+    let original = active();
+    assert_ne!(original.binding, link.id().binding);
+    state
+        .borrow_mut()
+        .lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
+            requests.push(NodeRequest::new(
+                KeyAddress::here(),
+                ConnectionRequest::AddLinkPath {
+                    path: PathId::ZERO,
+                    link: link.id().clone(),
+                    start: LinkPathStart {
+                        link,
+                        role: LinkPathInitialRole::Candidate {
+                            activate_on_validation: false,
+                        },
+                        peer_switched_local_id: false,
+                        amplification_prepayment: 0,
+                        validation: Some(AddressValidation::NotValidated),
+                        peer_address_may_change: false,
+                    },
+                },
+            ));
+        })
+        .unwrap()
+        .expect("live client root");
+    assert_eq!(active(), original);
+}
+
+pub(super) fn assert_live_source(
+    client: &sakuya_connection::v1::application_handles::connection::ConnectionHandle<
+        Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    >,
+    local: SocketAddr,
+) {
+    client.lend_connection::<nitori_driver::need::Cap<
+        yukari_connection::capabilities::YukariClientCap<BaseClientChoices, BaseParts>,
+    >, (), _>(|loan| {
+        let sakuya_connection::v1::application_handles::entry::ConnectionLoan::Live(mut guard) =
+            loan
+        else {
+            panic!("client ended while registering the auxiliary binding");
+        };
+        assert!(guard.local_addresses().contains(&local));
+    });
 }
 
 pub fn addr(s: &str) -> SocketAddr {

@@ -207,13 +207,8 @@ where
             let candidate = link.id();
             entries.iter().any(|(_, entry)| {
                 let source = entry.id();
-                source.binding == candidate.binding
-                    && source.local == candidate.local
-                    && Self::matches_local(probe, source)
-                    && source
-                        .peer
-                        .try_inject_same_alternative(probe.addresses().client())
-                        .is_ok_and(|peer| peer == candidate.peer)
+                Self::matches_local(probe, source)
+                    && operations::matches_beside(source, candidate, probe.addresses().client())
             })
         });
         if !matches {

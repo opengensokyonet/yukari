@@ -363,7 +363,10 @@ pub async fn connect_rogue_server_with_param(
         crate::driver_tree::fixtures::DEADLINE,
     );
     let (_, server_binding_driver) = server_endpoint
-        .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+        .add_accepting_binding::<_, super::fixtures::Primary>(
+            net.bind(server_addr),
+            BindingDeclarations::default(),
+        )
         .unwrap();
 
     let client_cfg = ClientConfig::new(
@@ -391,7 +394,10 @@ pub async fn connect_rogue_server_with_param(
     .unwrap();
     let client_endpoint = crate::host::client(endpoint_config(0xc11e_1000_0000_0000));
     let (client_handle, client_binding_driver) = client_endpoint
-        .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+        .add_connect_only_binding::<_, super::fixtures::Primary>(
+            net.bind(client_addr),
+            BindingDeclarations::default(),
+        )
         .unwrap();
 
     let mut tasks = vec![

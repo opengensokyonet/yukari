@@ -87,8 +87,12 @@ pub struct InMemory;
 pub type InMemorySynchronization =
     sakuya_endpoint_v1::synchronization::RefCellEndpointSynchronization<RandomState>;
 
+// All ordinary fixture bindings use the first slot. The second carries
+// the same transport so that a test can vary only the endpoint injection.
+pub type Primary = nitori_hetero::position::In<0>;
+
 impl EndpointChoices for InMemory {
-    type Links = Sum![MemoryLink<TokioClock>];
+    type Links = Sum![MemoryLink<TokioClock>, MemoryLink<TokioClock>];
     type Clock = TokioClock;
     type Crypto = AwsLcBackend;
     type Random = AwsLcBackend;

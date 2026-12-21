@@ -55,6 +55,7 @@ pub struct Harness {
     pub client_addr: SocketAddr,
     pub server_endpoint: Endpoint<InMemory>,
     pub client_endpoint: Endpoint<InMemory>,
+    pub client_binding: MemoryBinding<TokioClock>,
     pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
     pub incoming: crate::host::Incoming<InMemory>,
     pub server_state: SharedDriver<ServerComposition>,
@@ -107,7 +108,10 @@ impl Harness {
             crate::driver_tree::fixtures::DEADLINE,
         );
         let (_, server_binding_driver) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, super::fixtures::Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let client_cfg = ClientConfig::new(
@@ -134,8 +138,12 @@ impl Harness {
         )
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_0000_0000_0000));
+        let client_binding = net.bind(client_addr);
         let (client_handle, client_binding_driver) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                client_binding.clone(),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let mut tasks = vec![
@@ -191,6 +199,7 @@ impl Harness {
             server_endpoint,
             client_endpoint,
             client_handle,
+            client_binding,
             incoming,
             server_state,
             client_state,
@@ -216,7 +225,10 @@ impl Harness {
     ) -> BindingHandle<MemoryBinding<TokioClock>, InMemory> {
         let (handle, driver) = self
             .client_endpoint
-            .add_connect_only_binding(self.net.bind(bind_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                self.net.bind(bind_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         self.tasks.push(spawn_binding_driver(driver));
         handle
@@ -375,6 +387,7 @@ impl Harness {
     }
 
     pub async fn shut_down(self) {
+        assert_auxiliary_peer_unused(&self.net);
         let Self {
             net: _,
             server_addr: _,
@@ -382,6 +395,7 @@ impl Harness {
             server_endpoint,
             client_endpoint,
             client_handle,
+            client_binding,
             incoming,
             server_state: _,
             client_state: _,
@@ -391,13 +405,85 @@ impl Harness {
         } = self;
         client_conn.close(AppClose(0));
         let _ = within("client closed on shutdown", client_conn.closed()).await;
-        drop((incoming, client_handle));
+        drop((incoming, client_handle, client_binding));
         server_endpoint.close();
         client_endpoint.close();
         for task in tasks {
             within("driver task ended", task).await.unwrap();
         }
     }
+}
+
+fn auxiliary_peer() -> SocketAddr {
+    addr("203.0.113.254:4444")
+}
+
+/// Give another client binding a real connection entry without consuming
+/// the prepared path or validating the peer used by the pairing under test.
+pub async fn attach_client_source(
+    state: &SharedDriver<ClientComposition>,
+    handle: &BindingHandle<MemoryBinding<TokioClock>, InMemory>,
+) {
+    use nitori_driver::{need::Requests, request::NodeRequest, structure::KeyAddress};
+    use sakuya_connection::{
+        kind::{ConnectionRequest, LinkPathStart},
+        role::{ActiveLinkPath, LinkPathInitialRole},
+        v1::{amplification::AddressValidation, close_request::DatagramAcceptance},
+    };
+    use sakuya_link::Link as _;
+
+    type Root = RootOf<ClientComposition>;
+    type Active = Under<DatagramAcceptance, Ref<ActiveLinkPath<LinkIdOf<ClientChoices>>>>;
+
+    let link = within("auxiliary link", handle.connect_link(auxiliary_peer()))
+        .await
+        .unwrap()
+        .link()
+        .clone();
+    let active = || {
+        state
+            .borrow_mut()
+            .lend::<Root, Active, _>(&KeyAddress::here(), |links| {
+                links.iter().find_map(|(&path, active)| {
+                    (path == PathId::ZERO)
+                        .then(|| active.link().cloned())
+                        .flatten()
+                })
+            })
+            .unwrap()
+            .flatten()
+            .expect("path zero has an active link")
+    };
+    let original = active();
+    assert_ne!(original.binding, link.id().binding);
+    state
+        .borrow_mut()
+        .lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
+            requests.push(NodeRequest::new(
+                KeyAddress::here(),
+                ConnectionRequest::AddLinkPath {
+                    path: PathId::ZERO,
+                    link: link.id().clone(),
+                    start: LinkPathStart {
+                        link,
+                        role: LinkPathInitialRole::Candidate {
+                            activate_on_validation: false,
+                        },
+                        peer_switched_local_id: false,
+                        amplification_prepayment: 0,
+                        validation: Some(AddressValidation::NotValidated),
+                        peer_address_may_change: false,
+                    },
+                },
+            ));
+        })
+        .unwrap()
+        .expect("live client root");
+    assert_eq!(active(), original);
+}
+
+pub fn assert_auxiliary_peer_unused(net: &MemoryNetwork<TokioClock>) {
+    assert!(net.sent_to(auxiliary_peer()).is_empty());
 }
 
 pub fn pair_addrs(
@@ -468,7 +554,10 @@ impl CustomEndpoints {
             crate::driver_tree::fixtures::DEADLINE,
         );
         let (_, server_binding_driver) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, super::fixtures::Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let client_cfg = ClientConfig::new(
@@ -496,7 +585,10 @@ impl CustomEndpoints {
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_0000_0000_0000 + seed));
         let (client_handle, client_binding_driver) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, super::fixtures::Primary>(
+                net.bind(client_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let mut tasks = vec![
@@ -600,6 +692,7 @@ impl CustomEndpoints {
     }
 
     pub async fn shut_down_within(self, close_client: bool, task_deadline: Duration) {
+        assert_auxiliary_peer_unused(&self.net);
         if close_client {
             self.client_conn.close(AppClose(0));
             let _ = within("client closed on shutdown", self.client_conn.closed()).await;

@@ -133,7 +133,7 @@ async fn verify_auto_pair_keepalive_and_consent_abandon(
 
 #[test]
 fn beside_existing_link_pairs_keeps_alive_and_abandons_after_consent_timeout() {
-    drive_case(None, true);
+    drive_case(Connector::Beside);
 }
 
 mod client_retry;
@@ -146,11 +146,32 @@ fn external_driver_auto_pairs_keepalives_and_abandons_after_consent_timeout() {
 }
 
 fn external_driver_case(case: Option<pending_connect::Case>) {
-    drive_case(case, false);
+    drive_case(Connector::External(case));
 }
 
-fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
+#[test]
+fn external_client_rejects_a_link_from_another_local_and_retries_after_backoff() {
+    drive_case(Connector::WrongLocalOnce);
+}
+
+enum Connector {
+    Beside,
+    External(Option<pending_connect::Case>),
+    WrongLocalOnce,
+}
+
+fn drive_case(connector: Connector) {
+    use nitori_hetero::sum::Sum1;
+    use sakuya_link::Link as _;
+    use tokio::time::Instant;
+
     run(async {
+        let beside = matches!(connector, Connector::Beside);
+        let wrong_local = matches!(connector, Connector::WrongLocalOnce);
+        let case = match connector {
+            Connector::External(case) => case,
+            _ => None,
+        };
         let server_addr = addr("198.51.100.1:443");
         let server_addr_2 = addr("198.51.100.2:443");
         let blackhole = addr("198.51.100.254:443");
@@ -260,6 +281,19 @@ fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
             server_conn.clone(),
             server_table.reader.clone(),
         ));
+        let attempts = Rc::new(RefCell::new(Vec::<Instant>::new()));
+        // The memory binding reaches any IPv4 peer. Loopback is filtered
+        // out of address selection, so only the original local is eligible
+        // regardless of the order of the connection's live entries.
+        let other_addr = addr("127.0.0.1:50001");
+        let alternate_binding = wrong_local.then(|| {
+            let (handle, driver) = client_endpoint
+                .add_connect_only_binding(net.bind(other_addr), BindingDeclarations::default())
+                .unwrap();
+            tasks.push(spawn_binding_driver(driver));
+            Rc::new(handle)
+        });
+        let source = Rc::new(client_table.writer.register_source());
         let client_orch_task = if beside {
             tokio::task::spawn_local(drive_client_beside(
                 client_conn.clone(),
@@ -270,6 +304,10 @@ fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
         } else {
             let connect_handle = Rc::clone(&client_handle);
             let gate = case.clone();
+            let mut other = alternate_binding.clone();
+            let observation = Rc::clone(&source);
+            let observer = wrong_local.then(|| client_conn.clone());
+            let times = Rc::clone(&attempts);
             tokio::task::spawn_local(drive_client_orchestrator(
                 client_conn.clone(),
                 OrchestratorConfig::standard(),
@@ -277,13 +315,46 @@ fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
                 client_table.reader.clone(),
                 move |local, peer| {
                     assert_eq!(local, client_addr);
-                    let handle = Rc::clone(&connect_handle);
+                    let alternate = other.take();
+                    let actual = if alternate.is_some() {
+                        other_addr
+                    } else {
+                        local
+                    };
+                    let handle = alternate.unwrap_or_else(|| Rc::clone(&connect_handle));
                     let gate = gate.clone();
+                    let observation = Rc::clone(&observation);
+                    let observer = observer.clone();
+                    let times = Rc::clone(&times);
+                    if wrong_local {
+                        assert_eq!(peer, server_addr_2);
+                        let times = times.borrow();
+                        assert!(times.len() < 2, "unexpected extra connect");
+                        if let Some(&returned) = times.first() {
+                            assert!(
+                                Instant::now() - returned
+                                    >= OrchestratorConfig::standard().retry_backoff_initial(),
+                                "retried before the failure backoff elapsed"
+                            );
+                        }
+                    }
                     async move {
-                        if let Some(gate) = gate {
+                        if let Some(gate) = &gate {
                             gate.before_connect(peer).await;
                         }
-                        handle.connect_link(peer).await.map(|o| o.link().clone())
+                        handle.connect_link(peer).await.map(|outgoing| {
+                            let link = outgoing.link();
+                            if let Some(observer) = &observer {
+                                super::fixtures::assert_live_source(observer, actual);
+                                assert_eq!(link.id().local, Sum1::V0(actual));
+                                assert_eq!(link.id().peer, Sum1::V0(peer));
+                                times.borrow_mut().push(Instant::now());
+                            }
+                            if let Some(gate) = &gate {
+                                gate.link_ready(local, &observation);
+                            }
+                            link.clone()
+                        })
                     }
                 },
             ))
@@ -298,7 +369,57 @@ fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
             .await
             .unwrap();
 
-        if let Some(case) = &case {
+        if let Some(handle) = &alternate_binding {
+            super::fixtures::attach_client_source(&client_state, handle).await;
+            server_table
+                .writer
+                .set_local_punch_addresses([LocalPunchAddress {
+                    address: server_addr_2,
+                    local: server_addr_2,
+                }]);
+            wait_until(
+                "the connector returns the correct peer on the wrong local",
+                || !attempts.borrow().is_empty(),
+            )
+            .await;
+            let backoff = OrchestratorConfig::standard().retry_backoff_initial();
+            let first = attempts.borrow()[0];
+            tokio::time::sleep_until(first + backoff / 2).await;
+            let path = PathId::new(1);
+            assert_eq!(attempts.borrow().len(), 1);
+            assert!(matches!(
+                path_state(&client_state, path),
+                None | Some(PathState::Prepared)
+            ));
+            assert!(net.sent_to(server_addr_2).is_empty());
+
+            // No new publication or network change wakes the client.
+            wait_until(
+                "the retry uses the selected local on the first available path",
+                || {
+                    path_state(&client_state, path) == Some(PathState::Open)
+                        && path_state(&server_state, path) == Some(PathState::Open)
+                },
+            )
+            .await;
+            let times = attempts.borrow();
+            assert_eq!(times.len(), 2);
+            assert!(times[1] - first < backoff + Duration::from_secs(1));
+            assert!(!net.sent_to(server_addr_2).is_empty());
+            assert!(net.sent_to(super::fixtures::auxiliary_peer()).is_empty());
+        } else if let Some(case) = &case
+            && let Some(probe_local) = case.reselection_local(server_addr, server_addr_2)
+        {
+            case.verify_reselection(
+                &net,
+                probe_local,
+                &server_table,
+                client_addr,
+                &source,
+                &client_state,
+            )
+            .await;
+        } else if let Some(case) = &case {
             case.verify(
                 &net,
                 server_addr_2,
@@ -323,7 +444,14 @@ fn drive_case(case: Option<pending_connect::Case>, beside: bool) {
 
         client_conn.close(AppClose(0));
         let _ = within("client closed", client_conn.closed()).await;
-        drop((incoming, client_handle, server_table, client_table));
+        drop((
+            incoming,
+            client_handle,
+            alternate_binding,
+            source,
+            server_table,
+            client_table,
+        ));
         server_endpoint.close();
         client_endpoint.close();
         for task in tasks {

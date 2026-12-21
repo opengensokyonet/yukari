@@ -5,6 +5,7 @@ use nitori_hetero::sum::Sum;
 use sakuya_connection::v1::{
     amplification::AddressValidation, application_handles::atomic_caps::CandidateLinkOptions,
 };
+use sakuya_link::LinkId;
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use snafu::ResultExt as _;
@@ -16,6 +17,7 @@ use crate::{
         entity_mutation_error,
     },
     driver_state::YukariState,
+    local_addr::LocalSocketAddr,
     publish_table::PublishedCandidate,
 };
 
@@ -29,6 +31,45 @@ pub(crate) fn connect_beside<Peer: Sum + 'static, Attempt: Future>(
 ) -> Option<Attempt> {
     let peer = current_peer.try_inject_same_alternative(address).ok()?;
     connect(peer)
+}
+
+/// Check that a submitted link is beside the source that carried this
+/// connection. Compare the ends and binding explicitly: the two link
+/// identities themselves can differ.
+pub(super) fn matches_beside<Local: Eq, Peer: Sum + Eq + 'static>(
+    source: &LinkId<Local, Peer>,
+    candidate: &LinkId<Local, Peer>,
+    address: SocketAddr,
+) -> bool {
+    source.binding == candidate.binding
+        && source.local == candidate.local
+        && source
+            .peer
+            .try_inject_same_alternative(address)
+            .is_ok_and(|peer| peer == candidate.peer)
+}
+
+/// PAIR_PATH may carry a NAT mapping. Check the actual local end
+/// against the connection's links without comparing it to the mapping.
+pub(super) fn validate_client_source<'a, Local, Peer, C>(
+    mut sources: impl Iterator<Item = &'a LinkId<Local, Peer>>,
+    candidate: &LinkId<Local, Peer>,
+    address: SocketAddr,
+) -> Result<(), BeginPairAndProbeError<C>>
+where
+    Local: LocalSocketAddr + Eq + 'a,
+    Peer: Sum + Eq + 'static,
+{
+    if candidate
+        .local
+        .as_socket_addr()
+        .is_some_and(|local| local.is_ipv4() == address.is_ipv4())
+        && sources.any(|source| matches_beside(source, candidate, address))
+    {
+        Ok(())
+    } else {
+        Err(BeginPairAndProbeError::LinkSourceMismatch)
+    }
 }
 
 /// Deduplicates socket addresses while preserving first-seen order.
