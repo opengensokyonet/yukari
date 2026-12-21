@@ -71,7 +71,6 @@ use sakuya_endpoint_v1::{
     config::EndpointConfig,
     handshake::{ClientHandshakeConfig, ServerHandshakeConfig},
     part::PassThroughPart,
-    retry::LoadStatelessRetryPolicy,
     role::{AcceptingServer, ClientConnectionChoices, ConnectingClient, ServerConnectionChoices},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
@@ -285,7 +284,6 @@ pub type BaseServer = AcceptingServer<
     BaseEndpointParts,
     ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
 >;
 pub type BaseClient = ConnectingClient<
     BaseClientComposition,
@@ -476,18 +474,8 @@ pub fn standard_entity_yukari() -> YukariArgs {
     YukariArgs::entity(ProbeQuotaConfig::standard(), AddressFilterPolicy::default())
 }
 
-pub fn endpoint_config<S, C>(
-    counter_seed: u64,
-    server: S::Config,
-    client: C::Config,
-) -> EndpointConfig<InMemory, S, C>
-where
-    S: sakuya_endpoint_v1::role::ServerRole<InMemory>,
-    C: sakuya_endpoint_v1::role::ClientRole<InMemory>,
-{
+pub fn endpoint_config(counter_seed: u64) -> EndpointConfig<InMemory> {
     EndpointConfig {
-        server,
-        client,
         clock: TokioClock,
         crypto: AwsLcBackend,
         random: AwsLcBackend,

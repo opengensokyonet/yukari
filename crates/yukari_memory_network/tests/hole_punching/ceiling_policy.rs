@@ -2,10 +2,9 @@
 //! `initial_max_path_id = 0` wakes on `HandshakeConfirmed` (`B-H3`), raises
 //! the local limit via `Demand::LocalOpen`, and completes hole punching.
 
-use core::{future::poll_fn, num::NonZeroU64, pin::Pin, time::Duration};
+use core::{num::NonZeroU64, time::Duration};
 use std::{cell::RefCell, rc::Rc};
 
-use futures_core::Stream;
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::{
     call::RootOf,
@@ -16,7 +15,6 @@ use nitori_hetero::list::list;
 use sakuya_connection::{
     kind::Open,
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::{
         self,
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
@@ -30,10 +28,8 @@ use sakuya_connection_multipath::{
     preparation::PathTableOf,
 };
 use sakuya_endpoint_v1::{
-    config::{BindingDeclarations, ClientConfig, ServerConfig},
-    endpoint::Endpoint,
-    incoming::Incoming,
-    role::{ClientConnectionChoices, ConnectingClient, NoClient, NoServer},
+    config::{BindingDeclarations, ClientConfig, ServerConnectionConfig},
+    role::{ClientConnectionChoices, ConnectingClient},
 };
 use sakuya_wire_multipath::{path_id::PathId, transport_parameter::InitialMaxPathId};
 use yukari_address::{
@@ -197,7 +193,7 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             }
         })];
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             server_crypto_capacities(),
             thresholds(),
@@ -209,14 +205,18 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
                 },
                 YukariArgs::entity(ProbeQuotaConfig::standard(), AddressFilterPolicy::default()),
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_9000_0000_0000),
             aead_tokens(),
             retry_policy(),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, BaseServer, NoClient>::new(
-            endpoint_config(0x5e5e_9000_0000_0000, server_cfg, ()),
-        )
-        .unwrap();
+            crate::hole_punching::harness::DEADLINE,
+        );
 
         let client_cfg = ClientConfig::new(
             ClientStarts {
@@ -246,10 +246,7 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, CeilingClient>::new(
-            endpoint_config(0xc11e_9000_0000_0000, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_9000_0000_0000));
 
         let mut tasks = Vec::new();
         for b in [server_fwd_binding, server_dir_binding] {
@@ -258,13 +255,11 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
                 .unwrap();
             tasks.push(spawn_binding_driver(d));
         }
-        let mut incoming = server_endpoint.incoming();
         let (client_handle, client_driver) = client_endpoint
             .add_accepting_binding(client_binding, BindingDeclarations::default())
             .unwrap();
         let client_handle = Rc::new(client_handle);
-        tasks.push(tokio::task::spawn_local(server_reflow));
-        tasks.push(tokio::task::spawn_local(client_reflow));
+        tasks.push(service);
         tasks.push(spawn_binding_driver(client_driver));
 
         // Delay server_fwd_gw uplink so we can drop the initial HANDSHAKE_DONE packet
@@ -281,35 +276,28 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect(fwd.local_addr(), target()),
+            client_handle.connect_link(fwd.local_addr()),
         )
         .await
         .unwrap();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<CeilingClient>(client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let client_state = client_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(client_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(client_work));
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<BaseServer>(server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let server_state = server_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(server_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(server_work));
 
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
             server_conn.clone(),
@@ -407,27 +395,23 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             spawn_side!(server_conn.clone(), server_layer),
             spawn_side!(client_conn.clone(), client_layer),
         );
-        let mut rig: PunchRig<
-            BaseServer,
-            BaseServerComposition,
-            CeilingClient,
-            CeilingClientComposition,
-        > = PunchRig::from_parts(
-            server_endpoint,
-            client_endpoint,
-            server_table,
-            client_table,
-            server_state,
-            client_state.clone(),
-            server_conn,
-            client_conn,
-            sides,
-            Some(fwd),
-            incoming,
-            client_handle,
-            tasks,
-            source_tasks,
-        );
+        let mut rig: PunchRig<BaseServerComposition, CeilingClientComposition> =
+            PunchRig::from_parts(
+                server_endpoint,
+                client_endpoint,
+                server_table,
+                client_table,
+                server_state,
+                client_state.clone(),
+                server_conn,
+                client_conn,
+                sides,
+                Some(fwd),
+                incoming,
+                client_handle,
+                tasks,
+                source_tasks,
+            );
 
         // After HANDSHAKE_DONE retransmission arrives, B-H3 wakes ClientOrchestrator,
         // CeilingPathLimitPolicy raises local_limit to 4, and cross-NAT punch completes!

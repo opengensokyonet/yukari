@@ -51,7 +51,7 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         let client_addr = addr("192.0.2.1:50000");
         let net = MemoryNetwork::new(TokioClock, 4, server_addr, Impairments::default());
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             server_crypto_capacities(),
             thresholds(),
@@ -60,20 +60,23 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
                 multipath_args(true),
                 standard_entity_yukari(),
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_3000_0000_0000),
             aead_tokens(),
             LoadStatelessRetryPolicy::new(
                 CapacityFraction::new(1, core::num::NonZeroU32::new(2).unwrap()).unwrap(),
             ),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, BaseServer, NoClient>::new(
-            endpoint_config(0x5e5e_3000_0000_0000, server_cfg, ()),
-        )
-        .unwrap();
+            crate::orchestrators::fixtures::DEADLINE,
+        );
         let (_, server_binding_driver) = server_endpoint
             .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
             .unwrap();
-        let mut incoming = server_endpoint.incoming();
 
         let client_cfg = ClientConfig::new(
             ClientStarts {
@@ -90,42 +93,39 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, BaseClient>::new(
-            endpoint_config(0xc11e_3000_0000_0000, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_3000_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
             .unwrap();
 
         let mut tasks = vec![
-            tokio::task::spawn_local(server_reflow),
+            service,
             spawn_binding_driver(server_binding_driver),
-            tokio::task::spawn_local(client_reflow),
             spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect(server_addr, target()),
+            client_handle.connect_link(server_addr),
         )
         .await
         .unwrap();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<BaseClient>(client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        tasks.push(tokio::task::spawn_local(async move {
-            let _ = SharedConnectionDriver::new(client_state).await;
-        }));
+        tasks.push(crate::host::spawn(client_work));
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<BaseServer>(server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
 
         let observe = |source: CountingAddressStub| {
@@ -152,9 +152,7 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         observe_client();
         client_source.assert_untouched();
 
-        tasks.push(tokio::task::spawn_local(async move {
-            let _ = SharedConnectionDriver::new(server_state).await;
-        }));
+        tasks.push(crate::host::spawn(server_work));
         within("client handshake", client_conn.handshake_completed())
             .await
             .unwrap();

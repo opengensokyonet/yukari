@@ -1,5 +1,11 @@
 //! Yukari NAT traversal protocol, connection driver part and atomic operations.
 //!
+//! Run the default policies in `yukari_hole_punching` alongside the
+//! connection or use [`capabilities`] directly. Inspect state and subscribe
+//! to the next change in the same borrow, then wait outside it. Keep a
+//! [`PairedPath`](capabilities::PairedPath) to read validation, abandonment
+//! and retirement or closure independently of other observers.
+//!
 //! Modules:
 //!
 //! - [`path_limit`]: multipath path-ID limit policy ([`CeilingPathLimitPolicy`](path_limit::CeilingPathLimitPolicy));

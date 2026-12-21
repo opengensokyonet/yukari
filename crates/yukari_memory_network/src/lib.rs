@@ -37,6 +37,11 @@
 //! socket toward an observer, and when it no longer holds, as the gateways
 //! on the way hold it.
 //!
+//! Each socket link reports [`SOCKET_LINK_MAX_DATAGRAM_SIZE`] for its
+//! local send limit. Ending the binding releases the port immediately
+//! and stops its links and address sources. A datagram still in flight
+//! goes to the listener present at arrival, if any.
+//!
 //! Connections between hosts and realms and between gateways and their
 //! outside realm have an [`Impairment`] and can go down; see
 //! [`Network::set_impairment`] and [`Network::set_connected`].

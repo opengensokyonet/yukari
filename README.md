@@ -4,7 +4,7 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_connection`) and an in-memory NAT and firewall network simulator (`yukari_memory_network`, for tests only). The current APIs are experimental and are not stable production APIs.
+This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_connection`, `yukari_hole_punching`) and an in-memory NAT and firewall network simulator (`yukari_memory_network`, for tests only). The APIs are experimental and can change.
 
 ## Layout
 
@@ -14,8 +14,18 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | --- | --- | --- |
 | [`crates/yukari_wire`](crates/yukari_wire/src/lib.rs) | Wire formats (`v = 0`) for the Yukari NAT traversal extension: frames, `max_candidate_addresses` transport parameter, transport error codes, and `Part`. | no |
 | [`crates/yukari_address`](crates/yukari_address/src/lib.rs) | `ExternalAddressSource`, three-layer read traits (local network changes, per-local external lookup, entity published candidates), shared address table, and source driver. | no |
-| [`crates/yukari_connection`](crates/yukari_connection/src/lib.rs) | Protocol mechanism cores (negotiation, probe quota token bucket, candidate/publish tables, pairing and `REQUEST_PAIRING` state machines, `CeilingPathLimitPolicy`) and pure client orchestration state machine. | no |
+| [`crates/yukari_connection`](crates/yukari_connection/src/lib.rs) | Multipath QUIC connection part and capabilities for negotiation, candidate addresses, pairing, probe quotas and path observation. | no |
+| [`crates/yukari_hole_punching`](crates/yukari_hole_punching/src/lib.rs) | Default client address selection, retries, keepalives and consent checks, plus entity candidate publication and active probes. | no |
 | [`crates/yukari_memory_network`](crates/yukari_memory_network/src/lib.rs) | A network in memory with NAT and firewall gateways, hosts, a forwarder and impairments, driven by a monotonic clock and a seed, for tests only. | no |
+
+### Running hole punching
+
+Add `yukari_connection::Part` to a multipath QUIC composition. Keep the connection and its handshake running while the host polls the [hole-punching futures](crates/yukari_hole_punching/src/external_driver.rs) through connection handles.
+
+- On the client, use `drive_client_beside` to request new links alongside existing ones, or pass your own link provider to `drive_client_orchestrator`.
+- On the entity, run `drive_entity_publisher` and `drive_entity_probes` concurrently. Publishing addresses and probing a particular pairing can progress independently.
+
+Custom policies use the same [connection capabilities](crates/yukari_connection/src/capabilities.rs). The connection checks each submitted pairing against current state and available quota. Each observer can retain its own path results.
 
 ## Development
 
@@ -31,7 +41,7 @@ scripts/check.sh
 
 It checks that the Git dependencies are locked at the commits declared in `Cargo.toml`, formatting, Clippy with warnings denied, the tests of every package, the documentation tests and the documentation with warnings denied. A failing item does not stop the others; the script lists the failed items at the end. The environment variables Cargo reads itself, such as `CARGO_NET_OFFLINE`, `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `CARGO_TARGET_DIR`, apply to it as well.
 
-The end-to-end tests of `yukari_memory_network` are the test target `quic`, which is part of the workspace tests; `cargo test --locked -p yukari_memory_network --test quic` runs it alone. It compiles the sakuya endpoint, so it builds more slowly than the other tests.
+The `yukari_memory_network` integration targets exercise QUIC through a forwarder (`quic`) and direct paths across NATs (`hole_punching`). From the repository root, run both with `cargo test --locked -p yukari_memory_network --test quic --test hole_punching`. Both build the sakuya endpoint.
 
 ## License
 

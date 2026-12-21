@@ -2,18 +2,10 @@
 //! to emit `max_candidate_addresses` from a server without triggering
 //! server-side self-close in `NegotiateYukari`.
 
-use core::{
-    fmt,
-    future::{Future, poll_fn},
-    marker::PhantomData,
-    num::NonZeroU32,
-    pin::Pin,
-    time::Duration,
-};
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use core::{fmt, future::Future, marker::PhantomData, num::NonZeroU32, time::Duration};
+use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
-use futures_core::Stream;
 use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_bytes::SplitTo;
 use nitori_clock_tokio::TokioClock;
@@ -30,7 +22,6 @@ use sakuya_connection::{
     kind,
     protocol::{Protocol, ProtocolStep},
     send_strategy::SendIntentPart,
-    shared::SharedConnectionDriver,
     start::PartStart,
     v1::{
         self, Choices,
@@ -50,13 +41,11 @@ use sakuya_connection_multipath as mp;
 use sakuya_endpoint_v1::{
     address_token::AeadAddressTokens,
     config::{
-        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConfig,
+        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConnectionConfig,
         ServerCryptoReceiveCapacities,
     },
-    endpoint::Endpoint,
-    incoming::Incoming,
     retry::{CapacityFraction, LoadStatelessRetryPolicy},
-    role::{AcceptingServer, NoClient, NoServer},
+    role::AcceptingServer,
 };
 use sakuya_test_support::network::{Impairments, MemoryNetwork};
 use sakuya_var_int::VarInt;
@@ -77,7 +66,7 @@ use yukari_wire::{
 };
 
 use super::fixtures::{
-    Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Handle, InMemory, Parts,
+    Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Handle, Parts,
     ServerChoices, ServerStarts, addr, aead_tokens, endpoint_config, max_candidates,
     multipath_args, spawn_binding_driver, standard_client_yukari, target, thresholds, within,
 };
@@ -330,7 +319,6 @@ pub type RogueServer = AcceptingServer<
     RogueEndpointParts,
     ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
 >;
 
 sakuya_connection::composition!(impl for RogueServerComposition: server ServerChoices, [v1::Part, mp::Part, crate::driver_tree::rogue_part::RoguePart]);
@@ -348,7 +336,7 @@ pub async fn connect_rogue_server_with_param(
     let client_addr = addr("192.0.2.1:50000");
     let net = MemoryNetwork::new(TokioClock, 2, server_addr, Impairments::default());
 
-    let server_cfg = ServerConfig::new(
+    let server_cfg = ServerConnectionConfig::new(
         ServerStarts,
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
@@ -360,20 +348,23 @@ pub async fn connect_rogue_server_with_param(
             multipath_args(true),
             RogueYukariArgs(Some(max_candidates(advertised_limit))),
         ],
+    )
+    .unwrap();
+    let crate::host::Listening {
+        endpoint: server_endpoint,
+        mut incoming,
+        service,
+    } = crate::host::server(
+        endpoint_config(0x5e5e_1000_0000_0000),
         aead_tokens(),
         LoadStatelessRetryPolicy::new(
             CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
         ),
-    )
-    .unwrap();
-    let (server_endpoint, server_reflow) = Endpoint::<InMemory, RogueServer, NoClient>::new(
-        endpoint_config(0x5e5e_1000_0000_0000, server_cfg, ()),
-    )
-    .unwrap();
+        crate::driver_tree::fixtures::DEADLINE,
+    );
     let (_, server_binding_driver) = server_endpoint
         .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
         .unwrap();
-    let mut incoming = server_endpoint.incoming();
 
     let client_cfg = ClientConfig::new(
         ClientStarts {
@@ -398,47 +389,42 @@ pub async fn connect_rogue_server_with_param(
         ContinueOnRetry,
     )
     .unwrap();
-    let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
-        endpoint_config(0xc11e_1000_0000_0000, (), client_cfg),
-    )
-    .unwrap();
+    let client_endpoint = crate::host::client(endpoint_config(0xc11e_1000_0000_0000));
     let (client_handle, client_binding_driver) = client_endpoint
         .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
         .unwrap();
 
     let mut tasks = vec![
-        tokio::task::spawn_local(server_reflow),
+        service,
         spawn_binding_driver(server_binding_driver),
-        tokio::task::spawn_local(client_reflow),
         spawn_binding_driver(client_binding_driver),
     ];
 
     let outgoing = within(
         "client takes link to rogue server",
-        client_handle.connect(server_addr, target()),
+        client_handle.connect_link(server_addr),
     )
     .await
     .unwrap();
-    let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+    let outgoing = outgoing.configure::<Client>(client_cfg, target());
+    let sakuya_test_support::driving::SharedStart {
+        connection: client_state,
+        driver: client_work,
+    } = crate::host::share(outgoing.start().unwrap());
     let client_conn = ConnectionHandle::new(client_state.clone());
-    let client_driver = tokio::task::spawn_local(async move {
-        let _ = SharedConnectionDriver::new(client_state).await;
-    });
+    let client_driver = crate::host::spawn(client_work);
     tasks.push(client_driver);
 
-    let Some(Incoming::Terminable(half)) = within(
-        "incoming connection on rogue server",
-        poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-    )
-    .await
-    else {
+    let Some(input) = within("incoming connection on rogue server", incoming.recv()).await else {
         panic!("rogue server stopped accepting");
     };
-    let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+    let configured = input.configure::<RogueServer>(server_cfg);
+    let sakuya_test_support::driving::SharedStart {
+        connection: server_state,
+        driver: server_work,
+    } = crate::host::share(configured.start().unwrap());
     let server_conn = ConnectionHandle::new(server_state.clone());
-    let server_driver = tokio::task::spawn_local(async move {
-        let _ = SharedConnectionDriver::new(server_state).await;
-    });
+    let server_driver = crate::host::spawn(server_work);
     tasks.push(server_driver);
 
     let cleanup = async move {

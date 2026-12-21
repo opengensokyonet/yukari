@@ -2,10 +2,8 @@
 
 #![allow(dead_code)]
 
-use core::{future::poll_fn, pin::Pin};
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
-use futures_core::Stream;
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::{
     call::RootOf,
@@ -15,19 +13,13 @@ use nitori_driver::{
 use nitori_hetero::list::list;
 use sakuya_connection::{
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::{
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
         retry::ContinueOnRetry,
     },
 };
 use sakuya_connection_multipath::{self as mp, MultipathConnectionArgs};
-use sakuya_endpoint_v1::{
-    config::{BindingDeclarations, ClientConfig, ServerConfig},
-    endpoint::Endpoint,
-    incoming::Incoming,
-    role::{NoClient, NoServer},
-};
+use sakuya_endpoint_v1::config::{BindingDeclarations, ClientConfig, ServerConnectionConfig};
 use yukari_address::{
     driver::drive_external_address_source,
     shared::{SharedAddressTable, shared_address_table},
@@ -46,17 +38,15 @@ use yukari_memory_network::SocketLink;
 use super::{
     endpoint::{
         BaseClient, BaseClientChoices, BaseClientComposition, BaseParts, BaseServer,
-        BaseServerChoices, BaseServerComposition, ClientStarts, ClientTokens, InMemory,
-        ServerStarts, aead_tokens, client_crypto_capacities, client_tickets, endpoint_config,
-        max_candidates, path_budget, retry_policy, server_crypto_capacities, target, thresholds,
-        v1_config,
+        BaseServerChoices, BaseServerComposition, ClientStarts, ClientTokens, ServerStarts,
+        aead_tokens, client_crypto_capacities, client_tickets, endpoint_config, max_candidates,
+        path_budget, retry_policy, server_crypto_capacities, target, thresholds, v1_config,
     },
     harness::{PunchRig, RigConfig, spawn_binding_driver, within},
 };
 use crate::common::TestForwarder;
 
-pub type ExternalRig =
-    PunchRig<BaseServer, BaseServerComposition, BaseClient, BaseClientComposition>;
+pub type ExternalRig = PunchRig<BaseServerComposition, BaseClientComposition>;
 
 pub type BaseEntityPos = <BaseServerComposition as Lend<
     RootOf<BaseServerComposition>,
@@ -102,9 +92,11 @@ fn spawn_external_sources(
 macro_rules! finish_rig_connect {
     (
         $server_endpoint:expr,
-        $server_reflow:expr,
+        $service:expr,
+        $incoming:ident,
+        $server_cfg:expr,
         $client_endpoint:expr,
-        $client_reflow:expr,
+        $client_cfg:expr,
         $cfg:expr,
         $tasks:expr
     ) => {{
@@ -114,7 +106,6 @@ macro_rules! finish_rig_connect {
                 .unwrap();
             $tasks.push(spawn_binding_driver(driver));
         }
-        let mut incoming = $server_endpoint.incoming();
 
         // Client MUST use add_accepting_binding so symmetric NAT active probes from C'
         // are accepted and routed via peer_address_may_change = true.
@@ -125,44 +116,36 @@ macro_rules! finish_rig_connect {
             )
             .unwrap();
         let client_handle = Rc::new(client_handle);
-        $tasks.push(tokio::task::spawn_local($server_reflow));
-        $tasks.push(tokio::task::spawn_local($client_reflow));
+        $tasks.push($service);
         $tasks.push(spawn_binding_driver(client_driver));
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect($cfg.connect_to, target()),
+            client_handle.connect_link($cfg.connect_to),
         )
         .await
         .unwrap();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<BaseClient>($client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        $tasks.push(tokio::task::spawn_local({
-            let client_state = client_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(client_state).await;
-            }
-        }));
+        $tasks.push(crate::host::spawn(client_work));
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", $incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<BaseServer>($server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
-        $tasks.push(tokio::task::spawn_local({
-            let server_state = server_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(server_state).await;
-            }
-        }));
+        $tasks.push(crate::host::spawn(server_work));
 
         (
-            incoming,
+            $incoming,
             client_handle,
             server_state,
             client_state,
@@ -239,7 +222,7 @@ impl ExternalRig {
         let source_tasks = spawn_external_sources(&cfg, &server_table, &client_table);
         let mut tasks = Vec::new();
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             server_crypto_capacities(),
             thresholds(),
@@ -251,14 +234,18 @@ impl ExternalRig {
                 },
                 YukariArgs::entity(cfg.quota, AddressFilterPolicy::default()),
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_1000_0000_0000),
             aead_tokens(),
             retry_policy(),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, BaseServer, NoClient>::new(
-            endpoint_config(0x5e5e_1000_0000_0000, server_cfg, ()),
-        )
-        .unwrap();
+            crate::hole_punching::harness::DEADLINE,
+        );
 
         let client_cfg = ClientConfig::new(
             ClientStarts {
@@ -282,16 +269,15 @@ impl ExternalRig {
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, BaseClient>::new(
-            endpoint_config(0xc11e_1000_0000_0000, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_1000_0000_0000));
 
         let (incoming, client_handle, server_state, client_state, server_conn, client_conn) = finish_rig_connect!(
             server_endpoint,
-            server_reflow,
+            service,
+            incoming,
+            server_cfg,
             client_endpoint,
-            client_reflow,
+            client_cfg,
             cfg,
             tasks
         );
@@ -312,12 +298,7 @@ impl ExternalRig {
                 client_table.reader.clone(),
                 move |_local, peer| {
                     let handle = Rc::clone(&connect_handle);
-                    async move {
-                        handle
-                            .connect(peer, target())
-                            .await
-                            .map(|o| o.link().clone())
-                    }
+                    async move { handle.connect_link(peer).await.map(|o| o.link().clone()) }
                 },
             )));
         } else {

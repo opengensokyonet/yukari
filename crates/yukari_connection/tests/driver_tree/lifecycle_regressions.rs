@@ -4,10 +4,9 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, sync::Arc};
 
 use bytes::Bytes;
-use futures_core::Stream as _;
 use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
@@ -21,7 +20,6 @@ use sakuya_connection::{
     prelude::*,
     protocol::{OneRttKeyOf, VersionOf},
     share::LogicalPathKeys,
-    shared::SharedConnectionDriver,
     v1::{
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
         connection_ids::PathLocalConnectionIdsOf,
@@ -42,13 +40,10 @@ use sakuya_connection_multipath::{
 };
 use sakuya_endpoint_v1::{
     config::{
-        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConfig,
+        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConnectionConfig,
         ServerCryptoReceiveCapacities,
     },
-    endpoint::Endpoint,
-    incoming::Incoming,
     retry::LoadStatelessRetryPolicy,
-    role::{NoClient, NoServer},
 };
 use sakuya_link::{EcnMarking, Link as _, OutgoingDatagram};
 use sakuya_recovery_v1::{
@@ -81,10 +76,10 @@ use yukari_wire::{frame::pair_path::PairPathFrame, reachability::Reachability};
 
 use super::{
     fixtures::{
-        AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, InMemory,
-        Parts, Server, ServerChoices, ServerComposition, ServerStarts, addr, aead_tokens,
-        endpoint_config, run, spawn_binding_driver, standard_client_yukari, standard_entity_yukari,
-        target, thresholds, wait_until, within,
+        AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Parts,
+        Server, ServerChoices, ServerComposition, ServerStarts, addr, aead_tokens, endpoint_config,
+        run, spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target,
+        thresholds, wait_until, within,
     },
     support::{CustomEndpoints, Harness, pair_addrs},
 };
@@ -202,7 +197,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         let client_addr = addr("192.0.2.1:50000");
         let net = MemoryNetwork::new(TokioClock, 11, server_addr, Impairments::default());
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             ServerCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
@@ -217,6 +212,14 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
                 },
                 standard_entity_yukari(),
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_1100_0000_0000),
             aead_tokens(),
             LoadStatelessRetryPolicy::new(
                 sakuya_endpoint_v1::retry::CapacityFraction::new(
@@ -225,16 +228,11 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
                 )
                 .unwrap(),
             ),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, Server, NoClient>::new(
-            endpoint_config(0x5e5e_1100_0000_0000, server_cfg, ()),
-        )
-        .unwrap();
+            crate::driver_tree::fixtures::DEADLINE,
+        );
         let (_, server_binding_driver) = server_endpoint
             .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
             .unwrap();
-        let mut incoming = server_endpoint.incoming();
 
         // Client advertises initial_max_path_id = 0 so server PathId(1) remains truly Unused.
         let client_cfg = ClientConfig::new(
@@ -269,53 +267,42 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
-            endpoint_config(0xc11e_1100_0000_0000, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_1100_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
             .unwrap();
 
         let mut tasks = vec![
-            tokio::task::spawn_local(server_reflow),
+            service,
             spawn_binding_driver(server_binding_driver),
-            tokio::task::spawn_local(client_reflow),
             spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect(server_addr, target()),
+            client_handle.connect_link(server_addr),
         )
         .await
         .unwrap();
         let client_link_0 = outgoing.link().clone();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<Client>(client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let client_state = client_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(client_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(client_work));
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            core::future::poll_fn(|cx| core::pin::Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<Server>(server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let server_state = server_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(server_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(server_work));
 
         within("client handshake", client_conn.handshake_completed())
             .await
@@ -449,7 +436,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             .add_connect_only_binding(net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
         tasks.push(spawn_binding_driver(driver_2));
-        let link_2 = within("link 2", handle_2.connect(server_addr, target()))
+        let link_2 = within("link 2", handle_2.connect_link(server_addr))
             .await
             .unwrap()
             .link()
@@ -527,7 +514,7 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         h.net.set_path_mtu(Direction::ToServer, Some(200));
         let client_addr_2 = addr("192.0.2.2:50001");
         let handle_2 = h.add_client_binding(client_addr_2);
-        let link_2 = within("link 2", handle_2.connect(h.server_addr, target()))
+        let link_2 = within("link 2", handle_2.connect_link(h.server_addr))
             .await
             .unwrap()
             .link()
@@ -566,7 +553,7 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
         .await;
         let client_addr_3 = addr("192.0.2.3:50002");
         let handle_3 = h.add_client_binding(client_addr_3);
-        let link_3 = within("link 3", handle_3.connect(h.server_addr, target()))
+        let link_3 = within("link 3", handle_3.connect_link(h.server_addr))
             .await
             .unwrap()
             .link()
@@ -646,7 +633,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .add_connect_only_binding(c.net.bind(client_addr_2), BindingDeclarations::default())
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_2));
-        let link_2 = within("link 2", handle_2.connect(c.server_addr, target()))
+        let link_2 = within("link 2", handle_2.connect_link(c.server_addr))
             .await
             .unwrap()
             .link()
@@ -723,7 +710,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .add_connect_only_binding(c.net.bind(client_addr_3), BindingDeclarations::default())
             .unwrap();
         c.tasks.push(spawn_binding_driver(driver_3));
-        let link_3 = within("link 3", handle_3.connect(c.server_addr, target()))
+        let link_3 = within("link 3", handle_3.connect_link(c.server_addr))
             .await
             .unwrap()
             .link()

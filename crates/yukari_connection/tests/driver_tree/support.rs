@@ -1,9 +1,8 @@
 //! End-to-end connection driver-tree harness and state inspection helpers.
 
-use core::{future::poll_fn, net::SocketAddr, num::NonZeroU32, pin::Pin, time::Duration};
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use std::sync::Arc;
 
-use futures_core::Stream;
 use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::{
@@ -17,7 +16,6 @@ use sakuya_connection::{
     connection_id::DestinationConnectionIdStrategy,
     kind::{LogicalPath, Open, SendSide},
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::{
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
         confirmation::HandshakeConfirmation,
@@ -29,13 +27,11 @@ use sakuya_connection::{
 use sakuya_connection_multipath::{paths::State as PathState, preparation::PathTableOf};
 use sakuya_endpoint_v1::{
     config::{
-        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConfig,
+        BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, ServerConnectionConfig,
         ServerCryptoReceiveCapacities,
     },
     endpoint::{BindingHandle, Endpoint},
-    incoming::{Incoming, IncomingStream},
     retry::{CapacityFraction, LoadStatelessRetryPolicy},
-    role::{NoClient, NoServer},
 };
 use sakuya_recovery_v1::packet_number_space::PacketNumberSpaceKind;
 use sakuya_test_support::network::{Impairments, MemoryBinding, MemoryNetwork};
@@ -57,10 +53,10 @@ pub struct Harness {
     pub net: MemoryNetwork<TokioClock>,
     pub server_addr: SocketAddr,
     pub client_addr: SocketAddr,
-    pub server_endpoint: Endpoint<InMemory, Server, NoClient>,
-    pub client_endpoint: Endpoint<InMemory, NoServer, Client>,
-    pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory, Client>,
-    pub incoming: IncomingStream<InMemory, Server>,
+    pub server_endpoint: Endpoint<InMemory>,
+    pub client_endpoint: Endpoint<InMemory>,
+    pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
+    pub incoming: crate::host::Incoming<InMemory>,
     pub server_state: SharedDriver<ServerComposition>,
     pub client_state: SharedDriver<ClientComposition>,
     pub server_conn: Handle<ServerComposition>,
@@ -84,7 +80,7 @@ impl Harness {
         let client_addr = addr("192.0.2.1:50000");
         let net = MemoryNetwork::new(TokioClock, 1, server_addr, Impairments::default());
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             ServerCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
@@ -96,20 +92,23 @@ impl Harness {
                 multipath_args(server_mp),
                 standard_entity_yukari(),
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_0000_0000_0000),
             aead_tokens(),
             LoadStatelessRetryPolicy::new(
                 CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
             ),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, Server, NoClient>::new(
-            endpoint_config(0x5e5e_0000_0000_0000, server_cfg, ()),
-        )
-        .unwrap();
+            crate::driver_tree::fixtures::DEADLINE,
+        );
         let (_, server_binding_driver) = server_endpoint
             .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
             .unwrap();
-        let mut incoming = server_endpoint.incoming();
 
         let client_cfg = ClientConfig::new(
             ClientStarts {
@@ -134,53 +133,42 @@ impl Harness {
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
-            endpoint_config(0xc11e_0000_0000_0000, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_0000_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
             .unwrap();
 
         let mut tasks = vec![
-            tokio::task::spawn_local(server_reflow),
+            service,
             spawn_binding_driver(server_binding_driver),
-            tokio::task::spawn_local(client_reflow),
             spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect(server_addr, target()),
+            client_handle.connect_link(server_addr),
         )
         .await
         .unwrap();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<Client>(client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        let client_driver = tokio::task::spawn_local({
-            let client_state = client_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(client_state).await;
-            }
-        });
+        let client_driver = crate::host::spawn(client_work);
         tasks.push(client_driver);
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<Server>(server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
-        let server_driver = tokio::task::spawn_local({
-            let server_state = server_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(server_state).await;
-            }
-        });
+        let server_driver = crate::host::spawn(server_work);
         tasks.push(server_driver);
 
         within(
@@ -225,7 +213,7 @@ impl Harness {
     pub fn add_client_binding(
         &mut self,
         bind_addr: SocketAddr,
-    ) -> BindingHandle<MemoryBinding<TokioClock>, InMemory, Client> {
+    ) -> BindingHandle<MemoryBinding<TokioClock>, InMemory> {
         let (handle, driver) = self
             .client_endpoint
             .add_connect_only_binding(self.net.bind(bind_addr), BindingDeclarations::default())
@@ -430,14 +418,14 @@ pub fn pair_addrs(
 pub struct CustomEndpoints {
     pub net: MemoryNetwork<TokioClock>,
     pub server_addr: SocketAddr,
-    pub server_endpoint: Endpoint<InMemory, Server, NoClient>,
-    pub client_endpoint: Endpoint<InMemory, NoServer, Client>,
-    pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory, Client>,
+    pub server_endpoint: Endpoint<InMemory>,
+    pub client_endpoint: Endpoint<InMemory>,
+    pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
     pub server_state: SharedDriver<ServerComposition>,
     pub client_state: SharedDriver<ClientComposition>,
     pub server_conn: Handle<ServerComposition>,
     pub client_conn: Handle<ClientComposition>,
-    pub incoming: IncomingStream<InMemory, Server>,
+    pub incoming: crate::host::Incoming<InMemory>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -453,7 +441,7 @@ impl CustomEndpoints {
         let client_addr = addr("192.0.2.1:50000");
         let net = MemoryNetwork::new(TokioClock, seed, server_addr, Impairments::default());
 
-        let server_cfg = ServerConfig::new(
+        let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             ServerCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
@@ -465,20 +453,23 @@ impl CustomEndpoints {
                 multipath_args(true),
                 server_yukari,
             ],
+        )
+        .unwrap();
+        let crate::host::Listening {
+            endpoint: server_endpoint,
+            mut incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(0x5e5e_0000_0000_0000 + seed),
             aead_tokens(),
             LoadStatelessRetryPolicy::new(
                 CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
             ),
-        )
-        .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, Server, NoClient>::new(
-            endpoint_config(0x5e5e_0000_0000_0000 + seed, server_cfg, ()),
-        )
-        .unwrap();
+            crate::driver_tree::fixtures::DEADLINE,
+        );
         let (_, server_binding_driver) = server_endpoint
             .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
             .unwrap();
-        let mut incoming = server_endpoint.incoming();
 
         let client_cfg = ClientConfig::new(
             ClientStarts {
@@ -503,52 +494,41 @@ impl CustomEndpoints {
             ContinueOnRetry,
         )
         .unwrap();
-        let (client_endpoint, client_reflow) = Endpoint::<InMemory, NoServer, Client>::new(
-            endpoint_config(0xc11e_0000_0000_0000 + seed, (), client_cfg),
-        )
-        .unwrap();
+        let client_endpoint = crate::host::client(endpoint_config(0xc11e_0000_0000_0000 + seed));
         let (client_handle, client_binding_driver) = client_endpoint
             .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
             .unwrap();
 
         let mut tasks = vec![
-            tokio::task::spawn_local(server_reflow),
+            service,
             spawn_binding_driver(server_binding_driver),
-            tokio::task::spawn_local(client_reflow),
             spawn_binding_driver(client_binding_driver),
         ];
 
         let outgoing = within(
             "client takes initial link",
-            client_handle.connect(server_addr, target()),
+            client_handle.connect_link(server_addr),
         )
         .await
         .unwrap();
-        let client_state = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<Client>(client_cfg, target());
+        let sakuya_test_support::driving::SharedStart {
+            connection: client_state,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_conn = ConnectionHandle::new(client_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let client_state = client_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(client_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(client_work));
 
-        let Some(Incoming::Terminable(half)) = within(
-            "incoming connection",
-            poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<Server>(server_cfg);
+        let sakuya_test_support::driving::SharedStart {
+            connection: server_state,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_conn = ConnectionHandle::new(server_state.clone());
-        tasks.push(tokio::task::spawn_local({
-            let server_state = server_state.clone();
-            async move {
-                let _ = SharedConnectionDriver::new(server_state).await;
-            }
-        }));
+        tasks.push(crate::host::spawn(server_work));
 
         Self {
             net,

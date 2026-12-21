@@ -195,7 +195,6 @@ pub type BaseServer = AcceptingServer<
     BaseEndpointParts,
     ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
 >;
 pub type BaseClient = ConnectingClient<
     BaseClientComposition,
@@ -355,18 +354,8 @@ pub(super) fn path_budget(capacity: u64) -> PathBudget {
     PathBudget::new(core::num::NonZeroU64::new(capacity).unwrap(), None).unwrap()
 }
 
-pub(super) fn endpoint_config<S, C>(
-    counter_seed: u64,
-    server: S::Config,
-    client: C::Config,
-) -> EndpointConfig<InMemory, S, C>
-where
-    S: sakuya_endpoint_v1::role::ServerRole<InMemory>,
-    C: sakuya_endpoint_v1::role::ClientRole<InMemory>,
-{
+pub(super) fn endpoint_config(counter_seed: u64) -> EndpointConfig<InMemory> {
     EndpointConfig {
-        server,
-        client,
         clock: TokioClock,
         crypto: AwsLcBackend,
         random: AwsLcBackend,

@@ -27,7 +27,6 @@ yukari_address.workspace = true
 yukari_wire.workspace = true
 
 [dev-dependencies]
-futures-core.workspace = true
 kasen_handshake = { workspace = true, features = ["std"] }
 nitori_clock_tokio.workspace = true
 nitori_crypto.workspace = true
@@ -37,5 +36,5 @@ nitori_sync = { workspace = true, features = ["std"] }
 sakuya_connection = { workspace = true, features = ["test-util"] }
 sakuya_datagram_routing_v1.workspace = true
 sakuya_endpoint_v1.workspace = true
-sakuya_test_support.workspace = true
+sakuya_test_support = { workspace = true, features = ["driving"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }

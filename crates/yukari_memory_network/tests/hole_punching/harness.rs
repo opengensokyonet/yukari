@@ -31,11 +31,7 @@ use sakuya_connection_multipath::{
     paths::State as PathState,
     preparation::PathTableOf,
 };
-use sakuya_endpoint_v1::{
-    endpoint::{BindingHandle, Endpoint},
-    incoming::IncomingStream,
-    role::{AcceptingServerRole, ClientRole, NoClient, NoServer},
-};
+use sakuya_endpoint_v1::endpoint::{BindingHandle, Endpoint};
 use sakuya_link::Link;
 use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 use sakuya_wire_multipath::path_id::PathId;
@@ -351,15 +347,13 @@ impl RigConfig {
 
 pub type Handle<C> = ConnectionHandle<Rc<RefCell<ConnectionDriver<C>>>>;
 
-pub struct PunchRig<S, SC, C, CC>
+pub struct PunchRig<SC, CC>
 where
-    S: AcceptingServerRole<InMemory>,
-    C: ClientRole<InMemory>,
     SC: ConnectionComposition,
     CC: ConnectionComposition,
 {
-    pub server_endpoint: Endpoint<InMemory, S, NoClient>,
-    pub client_endpoint: Endpoint<InMemory, NoServer, C>,
+    pub server_endpoint: Endpoint<InMemory>,
+    pub client_endpoint: Endpoint<InMemory>,
     pub server_table: SharedAddressTable<SocketLink<TokioClock>>,
     pub client_table: SharedAddressTable<SocketLink<TokioClock>>,
     pub server_state: Rc<RefCell<ConnectionDriver<SC>>>,
@@ -369,16 +363,14 @@ where
     pub server: Side,
     pub client: Side,
     pub forwarder: Option<TestForwarder>,
-    incoming: IncomingStream<InMemory, S>,
-    client_handle: Rc<BindingHandle<TestLinkBinding, InMemory, C>>,
+    incoming: crate::host::Incoming<InMemory>,
+    client_handle: Rc<BindingHandle<TestLinkBinding, InMemory>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     source_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl<S, SC, C, CC> PunchRig<S, SC, C, CC>
+impl<SC, CC> PunchRig<SC, CC>
 where
-    S: AcceptingServerRole<InMemory>,
-    C: ClientRole<InMemory>,
     SC: ConnectionAccess<
         Choices: v1::Choices<
             Side: v1::common_choices::ServerSideTypes,
@@ -430,8 +422,8 @@ where
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_parts(
-        server_endpoint: Endpoint<InMemory, S, NoClient>,
-        client_endpoint: Endpoint<InMemory, NoServer, C>,
+        server_endpoint: Endpoint<InMemory>,
+        client_endpoint: Endpoint<InMemory>,
         server_table: SharedAddressTable<SocketLink<TokioClock>>,
         client_table: SharedAddressTable<SocketLink<TokioClock>>,
         server_state: Rc<RefCell<ConnectionDriver<SC>>>,
@@ -440,8 +432,8 @@ where
         client_conn: Handle<CC>,
         (server, client): (Side, Side),
         forwarder: Option<TestForwarder>,
-        incoming: IncomingStream<InMemory, S>,
-        client_handle: Rc<BindingHandle<TestLinkBinding, InMemory, C>>,
+        incoming: crate::host::Incoming<InMemory>,
+        client_handle: Rc<BindingHandle<TestLinkBinding, InMemory>>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
         source_tasks: Vec<tokio::task::JoinHandle<()>>,
     ) -> Self {

@@ -15,3 +15,6 @@ mod driver_tree {
     pub mod security_regressions;
     pub mod support;
 }
+
+#[path = "support/host.rs"]
+mod host;

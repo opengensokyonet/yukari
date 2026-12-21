@@ -9,3 +9,6 @@ mod orchestrators {
     mod probe_cancellation;
     pub mod scenarios;
 }
+
+#[path = "../../yukari_connection/tests/support/host.rs"]
+mod host;

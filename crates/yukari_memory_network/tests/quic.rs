@@ -13,3 +13,6 @@ mod quic {
     mod support;
     mod world;
 }
+
+#[path = "../../yukari_connection/tests/support/host.rs"]
+mod host;

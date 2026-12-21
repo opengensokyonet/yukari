@@ -9,14 +9,12 @@
 
 use core::{
     fmt,
-    future::{Future, poll_fn},
+    future::Future,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
-    pin::Pin,
     time::Duration,
 };
 use std::{
-    cell::RefCell,
     hash::RandomState,
     rc::Rc,
     sync::{
@@ -26,7 +24,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_core::Stream;
 use kasen_handshake::{
     cipher_suite::CipherSuite,
     client::{
@@ -61,7 +58,6 @@ use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
 use nitori_sync::MutexSynchronization;
 use sakuya_connection::{
     prelude::*,
-    shared::SharedConnectionDriver,
     v1::{
         self, application_handles::connection::ConnectionHandle, close::LocalCloseCause,
         retry::ContinueOnRetry,
@@ -76,14 +72,13 @@ use sakuya_endpoint_v1::{
     client_token::BoundedAddressTokenStore,
     config::{
         BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, EndpointConfig,
-        ServerConfig, ServerCryptoReceiveCapacities,
+        ServerConnectionConfig, ServerCryptoReceiveCapacities,
     },
     endpoint::{BindingHandle, Endpoint},
     handshake::{ClientHandshakeConfig, ServerHandshakeConfig},
-    incoming::{Incoming, IncomingStream},
     retry::{CapacityFraction, LoadStatelessRetryPolicy},
     role::ServerConnectionChoices,
-    role::{AcceptingServer, ClientConnectionChoices, ConnectingClient, NoClient, NoServer},
+    role::{AcceptingServer, ClientConnectionChoices, ConnectingClient},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
 use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
@@ -196,13 +191,8 @@ type Parts = List![v1::Part];
 struct ServerComposition;
 struct ClientComposition;
 
-type Server = AcceptingServer<
-    ServerComposition,
-    Parts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
->;
+type Server =
+    AcceptingServer<ServerComposition, Parts, ServerStarts, AeadAddressTokens<AwsLcBackend>>;
 type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
 type Client =
     ConnectingClient<ClientComposition, Parts, ClientStarts, ClientTokens, ContinueOnRetry>;
@@ -356,14 +346,8 @@ fn thresholds() -> LossThresholds {
     LossThresholds::recommended(Duration::from_millis(1)).unwrap()
 }
 
-fn endpoint_config<S, C>(server: S::Config, client: C::Config) -> EndpointConfig<InMemory, S, C>
-where
-    S: sakuya_endpoint_v1::role::ServerRole<InMemory>,
-    C: sakuya_endpoint_v1::role::ClientRole<InMemory>,
-{
+fn endpoint_config() -> EndpointConfig<InMemory> {
     EndpointConfig {
-        server,
-        client,
         clock: TokioClock,
         crypto: AwsLcBackend,
         random: AwsLcBackend,
@@ -380,21 +364,18 @@ where
     }
 }
 
-fn server_config() -> ServerConfig<
-    ServerChoices,
-    Parts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
-> {
-    let tokens = AeadAddressTokens::new(
+fn tokens() -> AeadAddressTokens<AwsLcBackend> {
+    AeadAddressTokens::new(
         AwsLcBackend,
         AddressTokenKey::generate(&AwsLcBackend).unwrap(),
         AddressTokenLifetimes::default(),
         Default::default(),
     )
-    .unwrap();
-    ServerConfig::new(
+    .unwrap()
+}
+
+fn server_config() -> ServerConnectionConfig<ServerChoices, Parts, ServerStarts> {
+    ServerConnectionConfig::new(
         ServerStarts,
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
@@ -402,10 +383,6 @@ fn server_config() -> ServerConfig<
         },
         thresholds(),
         list![v1_config!(ServerChoices)],
-        tokens,
-        LoadStatelessRetryPolicy::new(
-            CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
-        ),
     )
     .unwrap()
 }
@@ -672,16 +649,17 @@ macro_rules! spawn_side {
     }};
 }
 
-type ServerEndpoint = Endpoint<InMemory, Server, NoClient>;
-type ClientEndpoint = Endpoint<InMemory, NoServer, Client>;
+type ServerEndpoint = Endpoint<InMemory>;
+type ClientEndpoint = Endpoint<InMemory>;
 
 /// The server endpoint and the client endpoint, each on a socket of the
 /// network, with the tasks that drive them.
 pub struct Endpoints {
     server: ServerEndpoint,
-    incoming: IncomingStream<InMemory, Server>,
+    incoming: crate::host::Incoming<InMemory>,
     client: ClientEndpoint,
-    client_handle: BindingHandle<TestLinkBinding, InMemory, Client>,
+    config: ClientConfig<ClientChoices, Parts, ClientStarts, ClientTokens, ContinueOnRetry>,
+    client_handle: BindingHandle<TestLinkBinding, InMemory>,
     drivers: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -689,14 +667,22 @@ impl Endpoints {
     /// A server endpoint on `server_binding`, which accepts links, and a
     /// client endpoint on `client_binding`, which connects.
     pub fn start(server_binding: TestLinkBinding, client_binding: TestLinkBinding) -> Self {
-        let (server, server_reflow) =
-            ServerEndpoint::new(endpoint_config(server_config(), ())).unwrap();
+        let crate::host::Listening {
+            endpoint: server,
+            incoming,
+            service,
+        } = crate::host::server(
+            endpoint_config(),
+            tokens(),
+            LoadStatelessRetryPolicy::new(
+                CapacityFraction::new(1, NonZeroU32::new(2).unwrap()).unwrap(),
+            ),
+            DEADLINE,
+        );
         let (_, server_driver) = server
             .add_accepting_binding(server_binding, BindingDeclarations::default())
             .unwrap();
-        let incoming = server.incoming();
-        let (client, client_reflow) =
-            ClientEndpoint::new(endpoint_config((), client_config())).unwrap();
+        let client = crate::host::client(endpoint_config());
         let (client_handle, client_driver) = client
             .add_connect_only_binding(client_binding, BindingDeclarations::default())
             .unwrap();
@@ -704,11 +690,11 @@ impl Endpoints {
             server,
             incoming,
             client,
+            config: client_config(),
             client_handle,
             drivers: vec![
-                tokio::task::spawn_local(server_reflow),
+                service,
                 spawn_binding_driver(server_driver),
-                tokio::task::spawn_local(client_reflow),
                 spawn_binding_driver(client_driver),
             ],
         }
@@ -719,30 +705,31 @@ impl Endpoints {
     pub async fn connect(&mut self, peer: SocketAddr) -> Connection {
         let outgoing = within(
             "the client takes a link",
-            self.client_handle
-                .connect(peer, ServerTarget::from_host_name("example.com").unwrap()),
+            self.client_handle.connect_link(peer),
         )
         .await
         .unwrap();
-        let client = Rc::new(RefCell::new(outgoing.start().unwrap()));
+        let outgoing = outgoing.configure::<Client>(
+            self.config.clone(),
+            ServerTarget::from_host_name("example.com").unwrap(),
+        );
+        let sakuya_test_support::driving::SharedStart {
+            connection: client,
+            driver: client_work,
+        } = crate::host::share(outgoing.start().unwrap());
         let client_handle = ConnectionHandle::new(client.clone());
-        let client_driver = tokio::task::spawn_local(async move {
-            let _ = SharedConnectionDriver::new(client).await;
-        });
+        let client_driver = crate::host::spawn(client_work);
 
-        let Some(Incoming::Terminable(half)) = within(
-            "an incoming connection",
-            poll_fn(|cx| Pin::new(&mut self.incoming).poll_next(cx)),
-        )
-        .await
-        else {
+        let Some(input) = within("an incoming connection", self.incoming.recv()).await else {
             panic!("the server endpoint ends before a connection comes");
         };
-        let server = Rc::new(RefCell::new(half.accept().unwrap()));
+        let configured = input.configure::<Server>(server_config());
+        let sakuya_test_support::driving::SharedStart {
+            connection: server,
+            driver: server_work,
+        } = crate::host::share(configured.start().unwrap());
         let server_handle = ConnectionHandle::new(server.clone());
-        let server_driver = tokio::task::spawn_local(async move {
-            let _ = SharedConnectionDriver::new(server).await;
-        });
+        let server_driver = crate::host::spawn(server_work);
 
         within(
             "the client's handshake completes",
@@ -777,6 +764,7 @@ impl Endpoints {
             server,
             incoming,
             client,
+            config: _,
             client_handle,
             drivers,
         } = self;

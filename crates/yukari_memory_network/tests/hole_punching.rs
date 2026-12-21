@@ -16,3 +16,6 @@ mod hole_punching {
     mod nat_matrix;
     mod rigs;
 }
+
+#[path = "../../yukari_connection/tests/support/host.rs"]
+mod host;

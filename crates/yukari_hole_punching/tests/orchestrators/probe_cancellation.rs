@@ -7,9 +7,7 @@ use core::{
     time::Duration,
 };
 use std::{
-    cell::RefCell,
     collections::HashSet,
-    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,7 +22,6 @@ use nitori_driver::{driver::ViewField, need::Cap};
 use nitori_hetero::{list::List, list::list, sum::Sum, sum::Sum1};
 use sakuya_connection::{
     kind::Open,
-    shared::SharedConnectionDriver,
     v1::{
         self,
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
@@ -40,14 +37,12 @@ use sakuya_endpoint_v1::{
     choices::EndpointChoices,
     config::{
         BindingDeclarations, ClientConfig, ClientCryptoReceiveCapacities, EndpointConfig,
-        ServerConfig, ServerCryptoReceiveCapacities,
+        ServerConnectionConfig, ServerCryptoReceiveCapacities,
     },
-    endpoint::Endpoint,
-    incoming::Incoming,
     issuer::generator::{ConnectionIdLimits, DeduplicatingConnectionIdGenerator},
     part::PassThroughPart,
     retry::{CapacityFraction, LoadStatelessRetryPolicy},
-    role::{AcceptingServer, NoClient, NoServer, ServerConnectionChoices},
+    role::{AcceptingServer, ServerConnectionChoices},
 };
 use sakuya_link::{
     AcceptingLinkBinding, ArrivalFacts, BindingId, ConnectingLinkBinding, Link, LinkBinding,
@@ -68,10 +63,9 @@ use yukari_wire::reachability::Reachability;
 
 use super::fixtures::{
     AppClose, BaseClient as Client, BaseClientChoices as ClientChoices, BaseHost as Host,
-    BaseParts as Parts, ClientStarts, ClientTokens, CountingConnectionIds, InMemory,
-    InMemorySynchronization, ServerStarts, addr, aead_tokens, endpoint_config, multipath_args, run,
-    spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target, thresholds,
-    wait_until, within,
+    BaseParts as Parts, ClientStarts, ClientTokens, CountingConnectionIds, InMemorySynchronization,
+    ServerStarts, addr, aead_tokens, endpoint_config, multipath_args, run, spawn_binding_driver,
+    standard_client_yukari, standard_entity_yukari, target, thresholds, wait_until, within,
 };
 use yukari_connection::capabilities::{EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
 use yukari_hole_punching::external_driver::drive_entity_probes;
@@ -425,18 +419,8 @@ impl EndpointChoices for GatedEndpoint {
     type Synchronization = InMemorySynchronization;
 }
 
-fn gated_config<S, C>(
-    seed: u64,
-    server: S::Config,
-    client: C::Config,
-) -> EndpointConfig<GatedEndpoint, S, C>
-where
-    S: sakuya_endpoint_v1::role::ServerRole<GatedEndpoint>,
-    C: sakuya_endpoint_v1::role::ClientRole<GatedEndpoint>,
-{
+fn gated_config(seed: u64) -> EndpointConfig<GatedEndpoint> {
     EndpointConfig {
-        server,
-        client,
         clock: TokioClock,
         crypto: AwsLcBackend,
         random: AwsLcBackend,
@@ -465,7 +449,6 @@ type PendingServer = AcceptingServer<
     PendingEndpointParts,
     ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
 >;
 
 sakuya_connection::composition!(impl for PendingServerComposition: server PendingServerChoices, [v1::Part, mp::Part, yukari_connection::Part]);

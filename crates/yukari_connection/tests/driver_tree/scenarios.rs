@@ -26,7 +26,7 @@ use yukari_wire::{
 };
 
 use super::{
-    fixtures::{addr, max_candidates, run, target, wait_until, within},
+    fixtures::{addr, max_candidates, run, wait_until, within},
     rogue_part::connect_rogue_server_with_param,
     support::Harness,
 };
@@ -100,7 +100,7 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         h.net.set_path_mtu(Direction::ToServer, Some(200));
         let outgoing_2 = within(
             "client takes second link",
-            client_handle_2.connect(h.server_addr, target()),
+            client_handle_2.connect_link(h.server_addr),
         )
         .await
         .unwrap();
@@ -217,7 +217,7 @@ fn disabled_without_multipath_and_rejects_server_max_candidate_addresses() {
             let handle_2 = h.add_client_binding(client_addr_2);
             let outgoing_2 = within(
                 "client takes disabled link",
-                handle_2.connect(h.server_addr, target()),
+                handle_2.connect_link(h.server_addr),
             )
             .await
             .unwrap();
@@ -341,7 +341,7 @@ fn one_rtt_frame_loss_automatically_retransmits() {
         let handle_2 = h.add_client_binding(client_addr_2);
         let outgoing_2 = within(
             "client takes second link for retransmission test",
-            handle_2.connect(h.server_addr, target()),
+            handle_2.connect_link(h.server_addr),
         )
         .await
         .unwrap();
@@ -413,7 +413,7 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
         let handle_2 = h.add_client_binding(client_addr_2);
         let outgoing_2 = within(
             "client takes second link for withdrawn test",
-            handle_2.connect(h.server_addr, target()),
+            handle_2.connect_link(h.server_addr),
         )
         .await
         .unwrap();
