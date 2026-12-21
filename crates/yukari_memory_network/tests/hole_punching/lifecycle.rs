@@ -10,19 +10,15 @@ use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_address::shared::LocalPunchAddress;
-use yukari_connection::{
-    policy::OrchestratorConfig,
-    quota::{ProbeQuotaConfig, ReachabilityReserve},
-};
+use yukari_connection::quota::{ProbeQuotaConfig, ReachabilityReserve};
+use yukari_hole_punching::policy::OrchestratorConfig;
 use yukari_memory_network::{
     Attachment, DatagramOutcome, FilteringBehavior, GatewayBehavior, Impairment, MappingBehavior,
     PortAssignment,
 };
 use yukari_wire::error::PAIRING_REQUIRED;
 
-use super::harness::{
-    BuiltinRig, ExternalRig, RigConfig, register_forwarder, run, wait_until, within,
-};
+use super::harness::{ExternalRig, RigConfig, register_forwarder, run, wait_until, within};
 use crate::common::{Lab, ip, nat};
 
 fn seq_nat(mapping: MappingBehavior, filtering: FilteringBehavior) -> GatewayBehavior {
@@ -86,7 +82,7 @@ fn withdrawn_candidate_stops_retry_until_higher_generation() {
             (server_dir_sock.into_link_binding(), None),
         ];
 
-        let mut rig = BuiltinRig::start(cfg, Some(fwd)).await;
+        let mut rig = ExternalRig::start(cfg, Some(fwd)).await;
 
         // Add propagation delay on forwarder and hold direct uplink down so PAIR_PATH(gen 1)
         // races cleanly against candidate withdrawal on the entity.
@@ -271,7 +267,7 @@ fn direct_path_consent_timeout_falls_back_to_forwarder() {
             ),
         ];
 
-        let rig = BuiltinRig::start(cfg, Some(fwd)).await;
+        let rig = ExternalRig::start(cfg, Some(fwd)).await;
         let path_1 = PathId::new(1);
         rig.wait_path_open_and_validated(path_1).await;
         let direct_peer = rig.client_active_peer(path_1).unwrap();
@@ -353,7 +349,7 @@ fn request_pairing_escalates_and_closes_with_pairing_required() {
         );
         cfg.server_bindings[0].1 = None;
 
-        let rig = BuiltinRig::start(cfg, Some(fwd)).await;
+        let rig = ExternalRig::start(cfg, Some(fwd)).await;
 
         wait_until("yukari enabled on both ends", || {
             rig.lend_client(|g| g.negotiation().is_some())
@@ -475,7 +471,7 @@ fn local_network_change_debounces_and_refills_quota() {
         cfg.quota = quota;
         cfg.orchestrator = orchestrator;
 
-        let mut rig = BuiltinRig::start(cfg, Some(fwd)).await;
+        let mut rig = ExternalRig::start(cfg, Some(fwd)).await;
         rig.server_table
             .writer
             .set_local_punch_addresses([LocalPunchAddress {
@@ -536,7 +532,7 @@ fn external_driver_cross_nat_and_symmetric_nat_punch() {
         let client_sock = lab.socket(client_lan, "192.168.2.10:40001");
         register_forwarder(&server_sock, fwd.local_addr());
 
-        let mut rig = ExternalRig::start(
+        let mut rig = ExternalRig::start_with_binding(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -578,7 +574,7 @@ fn external_driver_cross_nat_and_symmetric_nat_punch() {
         let client_sock = lab.socket(client_lan, "192.168.2.10:40001");
         register_forwarder(&server_sock, fwd.local_addr());
 
-        let mut rig = ExternalRig::start(
+        let mut rig = ExternalRig::start_with_binding(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),

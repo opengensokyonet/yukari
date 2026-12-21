@@ -51,7 +51,6 @@ use crate::{
     Part, YukariArgs,
     dispatch::ReceiveYukariFrames,
     driver_state::YukariStateOf,
-    entity_probe_call::EntityActiveProbeCallWithNeeds,
     error::ConnectionError,
     feedback::ReturnYukariControl,
     local_addr::LocalSocketAddr,
@@ -119,11 +118,6 @@ nitori_driver::part! {
             ],
             kind::Handshake<T, P>: [
                 One<PartResumedParametersPolicy<yukari_connection::Part, UseConfiguredParameters>>,
-            ],
-        ];
-        calls [
-            kind::Connection<T, P>: [
-                EntityActiveProbeCallWithNeeds<T, P>,
             ],
         ];
         reactions [

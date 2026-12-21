@@ -4,12 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Yukari NAT traversal protocol and client orchestration core"
+description = "Yukari NAT traversal protocol and connection capabilities"
 
 [dependencies]
 bytes.workspace = true
 nitori_bytes.workspace = true
-nitori_call.workspace = true
 nitori_clock.workspace = true
 nitori_driver.workspace = true
 nitori_driver_timer.workspace = true

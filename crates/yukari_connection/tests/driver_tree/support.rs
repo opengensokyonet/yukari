@@ -635,3 +635,72 @@ impl CustomEndpoints {
         }
     }
 }
+
+/// Drive one prepaid request through ordinary public loans, without an
+/// orchestration dependency. Other observers keep independent subscriptions.
+pub async fn submit_entity_probe(
+    connection: &Handle<ServerComposition>,
+    id: PathId,
+) -> yukari_connection::capabilities::PairedPath<InstantOf<ServerChoices>> {
+    use yukari_connection::capabilities::{
+        EntityProbeObservation, EntityProbeOutcome, ProbeFailure, StartEntityProbeError,
+        YukariEntityProbeCap,
+    };
+    type Inspect = Cap<YukariEntityCap<ServerChoices, Parts>>;
+    type Submit = Cap<YukariEntityProbeCap<ServerChoices, Parts>>;
+    let read = || {
+        connection.lend_connection::<Inspect, (), _>(|loan| {
+            let ConnectionLoan::Live(guard) = loan else {
+                panic!("server ended")
+            };
+            guard
+                .pending_probes()
+                .into_iter()
+                .find(|probe| probe.path_id() == id)
+        })
+    };
+    wait_until("prepaid entity probe", || read().is_some()).await;
+    let probe = read().unwrap();
+    let other = read().unwrap();
+    assert!(probe.same_request(&other));
+    let EntityProbeObservation::Waiting(changed) = other.observe() else {
+        panic!("probe already resolved")
+    };
+    let attempt = connection.lend_connection::<Submit, (), _>(|loan| {
+        let ConnectionLoan::Live(mut guard) = loan else {
+            panic!("server ended")
+        };
+        let source = guard.links(&probe).remove(0);
+        guard.connect_beside(&probe, &source).unwrap()
+    });
+    let link = within("probe link", attempt).await.unwrap();
+    let submit = |request: &_, link| {
+        connection.lend_connection::<Submit, (), _>(|loan| {
+            let ConnectionLoan::Live(guard) = loan else {
+                panic!("server ended")
+            };
+            guard.submit(request, link)
+        })
+    };
+    let path = submit(&probe, link.clone()).unwrap();
+    assert!(matches!(
+        submit(&other, link),
+        Err(StartEntityProbeError::Stale)
+    ));
+    assert!(!connection.lend_connection::<Submit, (), _>(|loan| {
+        let ConnectionLoan::Live(guard) = loan else {
+            panic!("server ended")
+        };
+        guard.skip(&other, ProbeFailure::Unavailable)
+    }));
+    assert!(read().is_none());
+    within("probe observer notified", changed).await;
+    let EntityProbeObservation::Decided(EntityProbeOutcome::Started { path: observed, .. }) =
+        other.observe()
+    else {
+        panic!("probe was not submitted")
+    };
+    assert_eq!(observed.path_id(), id);
+    assert_eq!(path.snapshot(), observed.snapshot());
+    path
+}

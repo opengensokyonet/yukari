@@ -1,4 +1,4 @@
-//! Retained results for a client's accepted additional-path pairing.
+//! Retained results for an accepted additional-path pairing.
 
 use core::{mem, net::SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,7 +11,7 @@ use super::{ClientMechanismState, ObserverChanged, YukariState, observation::Obs
 
 /// Why and when a paired logical path was first abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClientPathAbandonment<I> {
+pub enum PathAbandonment<I> {
     /// The peer abandoned the logical path.
     Peer {
         /// Start of peer abandonment retention.
@@ -42,7 +42,7 @@ pub enum ClientPathAbandonment<I> {
 
 /// The first event that ended observation of a paired logical path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClientPathEnd<I> {
+pub enum PairedPathEnd<I> {
     /// The logical path retired before the connection closed.
     Retired {
         /// Time of retirement.
@@ -58,53 +58,53 @@ pub enum ClientPathEnd<I> {
 
 /// Facts retained for one paired logical path, in the connection's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClientPathSnapshot<I> {
+pub struct PairedPathSnapshot<I> {
     /// First full validation, retained even after abandonment.
     pub validated_at: Option<I>,
     /// First abandonment, retained even after retirement.
-    pub abandoned: Option<ClientPathAbandonment<I>>,
+    pub abandoned: Option<PathAbandonment<I>>,
     /// Once present, no further facts can be added.
-    pub end: Option<ClientPathEnd<I>>,
+    pub end: Option<PairedPathEnd<I>>,
 }
 
 /// A snapshot and an independent subscription made in the same operation.
-pub struct ClientPathObservation<I> {
+pub struct PairedPathObservation<I> {
     /// Facts already recorded.
-    pub snapshot: ClientPathSnapshot<I>,
+    pub snapshot: PairedPathSnapshot<I>,
     /// Wait for a new fact and observe again. Absent after the record ends.
     pub changed: Option<ObserverChanged>,
 }
 
 struct Record<I> {
-    snapshot: ClientPathSnapshot<I>,
+    snapshot: PairedPathSnapshot<I>,
     observers: Observations,
 }
 
-/// Read-only results for a client's additional logical path. Clones observe
+/// Read-only results for a paired additional logical path. Clones observe
 /// the same facts without consuming events or keeping the connection alive.
 #[derive(Clone)]
-pub struct ClientPath<I> {
+pub struct PairedPath<I> {
     path_id: PathId,
     entity: SocketAddr,
     record: Arc<Mutex<Record<I>>>,
 }
 
-impl<I> core::fmt::Debug for ClientPath<I> {
+impl<I> core::fmt::Debug for PairedPath<I> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ClientPath")
+        f.debug_struct("PairedPath")
             .field("path_id", &self.path_id)
             .field("entity", &self.entity)
             .finish_non_exhaustive()
     }
 }
 
-impl<I> ClientPath<I> {
-    fn new(path_id: PathId, entity: SocketAddr) -> Self {
+impl<I> PairedPath<I> {
+    pub(crate) fn new(path_id: PathId, entity: SocketAddr) -> Self {
         Self {
             path_id,
             entity,
             record: Arc::new(Mutex::new(Record {
-                snapshot: ClientPathSnapshot {
+                snapshot: PairedPathSnapshot {
                     validated_at: None,
                     abandoned: None,
                     end: None,
@@ -125,7 +125,7 @@ impl<I> ClientPath<I> {
     }
 
     /// Read all facts so far without subscribing.
-    pub fn snapshot(&self) -> ClientPathSnapshot<I>
+    pub fn snapshot(&self) -> PairedPathSnapshot<I>
     where
         I: Copy,
     {
@@ -137,19 +137,19 @@ impl<I> ClientPath<I> {
 
     /// Read all facts so far and subscribe to the next change atomically.
     /// Dropping the returned wait does not affect any other observation.
-    pub fn observe(&self) -> ClientPathObservation<I>
+    pub fn observe(&self) -> PairedPathObservation<I>
     where
         I: Copy,
     {
         let mut record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
         let snapshot = record.snapshot;
-        ClientPathObservation {
+        PairedPathObservation {
             snapshot,
             changed: snapshot.end.is_none().then(|| record.observers.subscribe()),
         }
     }
 
-    fn update(&self, change: impl FnOnce(&mut ClientPathSnapshot<I>) -> bool) -> bool {
+    fn update(&self, change: impl FnOnce(&mut PairedPathSnapshot<I>) -> bool) -> bool {
         let mut observers = {
             let mut record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
             if record.snapshot.end.is_some() || !change(&mut record.snapshot) {
@@ -171,7 +171,7 @@ impl<I> ClientPath<I> {
         })
     }
 
-    pub(super) fn abandon(&self, reason: ClientPathAbandonment<I>) {
+    pub(super) fn abandon(&self, reason: PathAbandonment<I>) {
         self.update(|snapshot| {
             if snapshot.abandoned.is_some() {
                 return false;
@@ -181,7 +181,7 @@ impl<I> ClientPath<I> {
         });
     }
 
-    pub(super) fn end(&self, end: ClientPathEnd<I>) {
+    pub(super) fn end(&self, end: PairedPathEnd<I>) {
         self.update(|snapshot| {
             snapshot.end = Some(end);
             true
@@ -193,7 +193,7 @@ impl<I> Drop for ClientMechanismState<I> {
     fn drop(&mut self) {
         // A dropped driver need not have processed a close reaction.
         for path in self.paths.values() {
-            path.end(ClientPathEnd::ConnectionClosed { at: None });
+            path.end(PairedPathEnd::ConnectionClosed { at: None });
         }
     }
 }
@@ -204,13 +204,13 @@ impl<I, Local> YukariState<I, Local> {
             && let Some(client) = self.client_mut()
             && let std::collections::btree_map::Entry::Vacant(entry) = client.paths.entry(path_id)
         {
-            entry.insert(ClientPath::new(path_id, entity));
+            entry.insert(PairedPath::new(path_id, entity));
             client.tracked_paths.insert(path_id);
             self.wake_observers();
         }
     }
 
-    pub(crate) fn client_path(&self, path_id: PathId) -> Option<ClientPath<I>>
+    pub(crate) fn client_path(&self, path_id: PathId) -> Option<PairedPath<I>>
     where
         I: Copy,
     {
@@ -223,7 +223,7 @@ impl<I, Local> YukariState<I, Local> {
     {
         if let Some(client) = self.client() {
             for path in client.paths.values() {
-                path.end(ClientPathEnd::ConnectionClosed { at: Some(at) });
+                path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
             }
         }
     }
@@ -233,9 +233,9 @@ impl<I, Local> YukariState<I, Local> {
 mod tests {
     use super::*;
     use crate::{
-        YukariArgs, negotiation::NegotiationState,
-        orchestrator_bridge::commit_client_pair_started_prechecked, policy::AddressFilterPolicy,
-        quota::ProbeQuotaConfig, test_support::TestInstant,
+        YukariArgs, capabilities::operations::commit_client_pair_started_prechecked,
+        negotiation::NegotiationState, policy::AddressFilterPolicy, quota::ProbeQuotaConfig,
+        test_support::TestInstant,
     };
     use core::{
         pin::Pin,
@@ -325,7 +325,7 @@ mod tests {
         assert!(poll(&mut next, &other).is_ready());
         state.on_path_retired(id, TestInstant(30));
         assert!(state.client_path(id).is_none());
-        assert!(!state.drain_events().is_empty());
+
         drop(state);
 
         assert!(poll(&mut slow, &shared).is_ready());
@@ -337,13 +337,13 @@ mod tests {
         assert_eq!(early.snapshot(), late.snapshot());
         assert_eq!(
             early.snapshot(),
-            ClientPathSnapshot {
+            PairedPathSnapshot {
                 validated_at: Some(TestInstant(10)),
-                abandoned: Some(ClientPathAbandonment::Peer {
+                abandoned: Some(PathAbandonment::Peer {
                     at: TestInstant(20),
                     error: CANDIDATE_ADDRESS_WITHDRAWN,
                 }),
-                end: Some(ClientPathEnd::Retired {
+                end: Some(PairedPathEnd::Retired {
                     at: TestInstant(30)
                 }),
             }
@@ -355,7 +355,7 @@ mod tests {
     fn closing_preserves_validation_failure_and_does_not_invent_a_drop_time() {
         let id = PathId::new(1);
         let mut state = paired();
-        let failure = ClientPathAbandonment::ValidationFailed {
+        let failure = PathAbandonment::ValidationFailed {
             at: TestInstant(3),
             outcome: PathValidationOutcome::MinimumUnsupported,
         };
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(path.snapshot().abandoned, Some(failure));
         assert_eq!(
             path.snapshot().end,
-            Some(ClientPathEnd::ConnectionClosed {
+            Some(PairedPathEnd::ConnectionClosed {
                 at: Some(TestInstant(5))
             })
         );
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(task.0.load(Ordering::Relaxed), 1);
         assert_eq!(
             path.snapshot().end,
-            Some(ClientPathEnd::ConnectionClosed { at: None })
+            Some(PairedPathEnd::ConnectionClosed { at: None })
         );
     }
 

@@ -28,8 +28,8 @@ use crate::{
     Part,
     candidate_table::TableUpdate,
     driver_state::{
-        EntityActiveProbe, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, YukariMechanismEvent,
-        YukariStateOf, entity_path_status,
+        MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, PendingProbe, YukariStateOf,
+        entity_path_status,
     },
     error::ConnectionError,
     pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
@@ -103,7 +103,7 @@ where
                     .expect("client frame role already checked");
                 match client.candidates.apply_candidate(&f) {
                     Ok(TableUpdate::Applied) => {
-                        state.push_event(YukariMechanismEvent::CandidatesChanged);
+                        state.wake_observers();
                     }
                     Ok(TableUpdate::IgnoredStale) => {}
                     Err(source) => {
@@ -120,7 +120,7 @@ where
                     .expect("client frame role already checked");
                 match client.candidates.apply_withdraw(&f) {
                     Ok(TableUpdate::Applied) => {
-                        state.push_event(YukariMechanismEvent::CandidatesChanged);
+                        state.wake_observers();
                     }
                     Ok(TableUpdate::IgnoredStale) => {}
                     Err(source) => {
@@ -136,9 +136,7 @@ where
                     .client_mut()
                     .expect("client frame role already checked");
                 if client.request_pairing.on_frame(f) {
-                    state.push_event(YukariMechanismEvent::PairingRequested {
-                        required: f.is_required(),
-                    });
+                    state.wake_observers();
                 }
             }
             Frame::PairPath(f) => {
@@ -148,7 +146,7 @@ where
                 let Some(paths) = table.paths() else {
                     return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
                 };
-                state.prune_ended_entity_paths(|id| paths.target(id));
+                state.prune_ended_entity_paths(clock.now(), |id| paths.target(id));
                 let path_id = f.path_id().get();
                 let path_status = entity_path_status(paths, path_id);
                 let entity = state
@@ -255,13 +253,14 @@ where
                         client,
                         prepayment,
                     } => {
-                        entity.pending_probes.push_back(EntityActiveProbe {
+                        debug_assert_eq!(client, f.addresses().client());
+                        entity.pending_probes.push_back(PendingProbe::new(
                             path_id,
+                            f.addresses(),
                             local,
-                            client,
                             prepayment,
-                        });
-                        state.wake_probe();
+                        ));
+                        state.wake_observers();
                     }
                 }
             }

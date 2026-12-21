@@ -9,7 +9,7 @@ use yukari_memory_network::{
     IpVersion, MappingBehavior, MappingRefresh, PortAssignment, Translation,
 };
 
-use super::harness::{BuiltinRig, RigConfig, register_forwarder, run, wait_until};
+use super::harness::{ExternalRig, RigConfig, register_forwarder, run, wait_until};
 use crate::common::{Lab, TIMEOUT, addr, home_router, ip, nat};
 
 fn seq_nat(mapping: MappingBehavior, filtering: FilteringBehavior) -> GatewayBehavior {
@@ -29,7 +29,7 @@ fn public_and_single_nat_direct_punch() {
 
         let server_addr = server_sock.local_addr();
         let client_addr = client_sock.local_addr();
-        let mut rig = BuiltinRig::start(
+        let mut rig = ExternalRig::start(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -59,7 +59,7 @@ fn public_and_single_nat_direct_punch() {
         register_forwarder(&server_sock, fwd.local_addr());
 
         let server_addr = server_sock.local_addr();
-        let mut rig = BuiltinRig::start(
+        let mut rig = ExternalRig::start(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -132,7 +132,7 @@ fn rfc4787_dual_nat_matrix() {
             let client_sock = lab.socket(client_lan, "192.168.2.10:40001");
             register_forwarder(&server_sock, fwd.local_addr());
 
-            let mut rig = BuiltinRig::start(
+            let mut rig = ExternalRig::start(
                 RigConfig::standard(
                     server_sock.into_link_binding(),
                     client_sock.into_link_binding(),
@@ -183,7 +183,7 @@ fn symmetric_nat_auto_activates_new_peer_address() {
         let client_sock = lab.socket(client_lan, "192.168.2.10:40001");
         register_forwarder(&server_sock, fwd.local_addr());
 
-        let mut rig = BuiltinRig::start(
+        let mut rig = ExternalRig::start(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -239,7 +239,7 @@ fn double_nat_cgnat_and_home_nat_punches_through() {
         let client_sock = lab.socket(client_home, "192.168.1.10:40001");
         register_forwarder(&server_sock, fwd.local_addr());
 
-        let mut rig = BuiltinRig::start(
+        let mut rig = ExternalRig::start(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -295,7 +295,7 @@ fn ipv6_stateful_firewall_punches_through() {
         let server_v6 = server_sock.local_addr();
         let client_v6 = client_sock.local_addr();
 
-        let mut rig = BuiltinRig::start(
+        let mut rig = ExternalRig::start(
             RigConfig::standard(
                 server_sock.into_link_binding(),
                 client_sock.into_link_binding(),
@@ -353,7 +353,7 @@ fn same_nat_lan_host_candidate_connects_directly() {
                 fwd_addr,
             )
         };
-        let mut rig = BuiltinRig::start(cfg, Some(fwd)).await;
+        let mut rig = ExternalRig::start(cfg, Some(fwd)).await;
 
         rig.server_table
             .writer

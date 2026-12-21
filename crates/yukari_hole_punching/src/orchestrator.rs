@@ -15,10 +15,12 @@ use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
 use yukari_wire::frame::pair_path::PairAddresses;
 use yukari_wire::reachability::Reachability;
 
-use crate::candidate_table::{CandidateEntry, CandidateTable};
-use crate::pairing::ClientPairingCore;
-use crate::policy::{AddressFilterPolicy, OrchestratorConfig, select_pair_addresses};
-use crate::quota::{ProbeQuotaConfig, ProbeTokenBucket};
+use crate::policy::{OrchestratorConfig, select_pair_addresses};
+use yukari_connection::candidate_table::{CandidateEntry, CandidateTable};
+use yukari_connection::capabilities::{PairedPath, PathAbandonment, ProbeQuotaSnapshot};
+use yukari_connection::pairing::ClientPairingCore;
+use yukari_connection::policy::AddressFilterPolicy;
+use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 
 /// Local socket address paired with the external addresses observed for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +151,10 @@ where
 
     /// Records that pairing on `path_id` toward `entity_addr` was started.
     pub fn on_pair_started(&mut self, path_id: PathId, entity_addr: SocketAddr, _now: I) {
+        self.started(path_id, entity_addr);
+    }
+
+    pub(crate) fn started(&mut self, path_id: PathId, entity_addr: SocketAddr) {
         self.probing_paths.insert(path_id, entity_addr);
         if let Some(backoff) = self.backoffs.get_mut(&entity_addr) {
             backoff.deadline_armed = false;
@@ -313,7 +319,7 @@ where
     /// [`Self::on_pair_started`].
     ///
     /// `address_filter` is the mechanism's own policy
-    /// ([`YukariArgs::address_filter`](crate::YukariArgs::address_filter)),
+    /// ([`YukariArgs::address_filter`](yukari_connection::YukariArgs::address_filter)),
     /// which selects the candidate and client addresses allowed to start a
     /// pair; the orchestrator keeps no copy of it.
     #[allow(
@@ -333,41 +339,87 @@ where
     where
         C: MonotonicClock<Instant = I>,
     {
+        if self.finish_network_change(now) {
+            quota.refill_on_local_network_change(now);
+        }
+        let budget = ProbeQuotaSnapshot {
+            observed_at: now,
+            available_bytes: quota.available_bytes(clock, now),
+            config: *quota.config(),
+            next_refill_at: quota.next_refill_at(clock),
+        };
         self.poll_actions_with(
-            now,
             candidates,
             pairing,
-            quota,
+            budget,
             address_filter,
             locals,
             |at, by| clock.checked_add(at, by),
         )
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the mechanism's state is passed in pieces, as it is held"
-    )]
+    /// A completed debounce also tells the caller to refresh the live quota.
+    pub(crate) fn finish_network_change(&mut self, now: I) -> bool {
+        if self.debounce_until.is_some_and(|deadline| now >= deadline) {
+            self.debounce_until = None;
+            self.backoffs.clear();
+            return true;
+        }
+        false
+    }
+
+    // Read only the paths this instance submitted. Notifications can coalesce
+    // and a slow observer can see validation and abandonment together.
+    pub(crate) fn refresh_paths(
+        &mut self,
+        paths: &mut BTreeMap<PathId, PairedPath<I>>,
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) {
+        paths.retain(|&id, path| {
+            let facts = path.snapshot();
+            self.refresh_path(id, facts, &mut checked_add)
+        });
+    }
+
+    fn refresh_path(
+        &mut self,
+        id: PathId,
+        facts: yukari_connection::capabilities::PairedPathSnapshot<I>,
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> bool {
+        if let Some(at) = facts.validated_at
+            && self.probing_paths.contains_key(&id)
+        {
+            self.on_path_validated(id, at);
+        }
+        if let Some(reason) = facts.abandoned {
+            let (at, error) = match reason {
+                PathAbandonment::Peer { at, error } => (at, Some(error)),
+                PathAbandonment::Local { at, .. }
+                | PathAbandonment::ValidationFailed { at, .. }
+                | PathAbandonment::CandidatesExhausted { at } => (at, None),
+            };
+            self.on_path_failed_or_abandoned_with(id, error, at, &mut checked_add);
+            return false;
+        }
+        if facts.end.is_some() {
+            self.on_path_retired(id);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn poll_actions_with(
         &mut self,
-        now: I,
         candidates: &CandidateTable,
         pairing: &ClientPairingCore,
-        quota: &mut ProbeTokenBucket<I>,
+        quota: ProbeQuotaSnapshot<I>,
         address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Vec<ClientOrchestratorAction> {
+        let now = quota.observed_at;
         let mut actions = Vec::new();
-
-        // 1. Complete local network change debounce if elapsed.
-        if let Some(deadline) = self.debounce_until
-            && now >= deadline
-        {
-            self.debounce_until = None;
-            quota.refill_on_local_network_change(now);
-            self.backoffs.clear();
-        }
 
         // 2. Check active direct paths for consent expiration and keepalives.
         let mut abandoned = Vec::new();
@@ -431,13 +483,13 @@ where
             pairing,
             filter: *address_filter,
             locals,
-            available_bytes: quota.available_bytes_with(now, &mut checked_add),
-            quota_config: *quota.config(),
+            available_bytes: quota.available_bytes,
+            quota_config: quota.config,
         };
         if let Some(remaining) = self.select_pairs(now, &sorted, selection, &mut actions) {
-            self.quota_wait_until = quota.next_refill_at_with(&mut checked_add).or_else(|| {
-                (remaining < quota.config().capacity())
-                    .then(|| checked_add(now, quota.config().refill_interval()))
+            self.quota_wait_until = quota.next_refill_at.or_else(|| {
+                (remaining < quota.config.capacity())
+                    .then(|| checked_add(now, quota.config.refill_interval()))
                     .flatten()
             });
         }

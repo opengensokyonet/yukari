@@ -38,14 +38,18 @@ use sakuya_endpoint_v1::{
 use sakuya_wire_multipath::{path_id::PathId, transport_parameter::InitialMaxPathId};
 use yukari_address::{
     driver::drive_external_address_source,
-    shared::{LocalPunchAddress, SharedAddressReader, shared_address_table},
+    shared::{LocalPunchAddress, shared_address_table},
 };
 use yukari_connection::{
-    YukariArgs, YukariOrchestratorArgs, YukariOrchestratorChoices,
+    YukariArgs,
     capabilities::{YukariClientCap, YukariClientGuard},
     path_limit::CeilingPathLimitPolicy,
-    policy::{AddressFilterPolicy, OrchestratorConfig},
+    policy::AddressFilterPolicy,
     quota::ProbeQuotaConfig,
+};
+use yukari_hole_punching::{
+    external_driver::{drive_client_beside, drive_entity_probes, drive_entity_publisher},
+    policy::OrchestratorConfig,
 };
 use yukari_memory_network::{
     Attachment, DropCause, FilteringBehavior, GatewayBehavior, Impairment, MappingBehavior,
@@ -54,8 +58,8 @@ use yukari_memory_network::{
 
 use super::{
     endpoint::{
-        AppClose, BuiltinEndpointParts, BuiltinParts, BuiltinServer, BuiltinServerChoices,
-        BuiltinServerComposition, ClientStarts, ClientTokens, InMemory, ServerStarts, aead_tokens,
+        AppClose, BaseEndpointParts, BaseParts, BaseServer, BaseServerChoices,
+        BaseServerComposition, ClientStarts, ClientTokens, InMemory, ServerStarts, aead_tokens,
         client_crypto_capacities, client_tickets, endpoint_config, max_candidates, path_budget,
         retry_policy, server_crypto_capacities, target, thresholds, v1_config,
     },
@@ -79,12 +83,6 @@ impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoice
 impl MultipathChoices for CeilingClientHost {
     type PathLimitPolicy = CeilingPathLimitPolicy;
 }
-impl YukariOrchestratorChoices for CeilingClientHost {
-    type AddressLink = SocketLink<TokioClock>;
-    type LocalNetworkChanges = SharedAddressReader<SocketLink<TokioClock>>;
-    type ExternalAddressLookup = SharedAddressReader<SocketLink<TokioClock>>;
-}
-
 pub type CeilingClientChoices = ClientConnectionChoices<
     InMemory,
     CeilingClientHost,
@@ -95,11 +93,11 @@ pub type CeilingClientChoices = ClientConnectionChoices<
 pub struct CeilingClientComposition;
 sakuya_connection::composition!(
     impl for CeilingClientComposition: client CeilingClientChoices,
-    [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]
+    [v1::Part, mp::Part, yukari_connection::Part]
 );
 pub type CeilingClient = ConnectingClient<
     CeilingClientComposition,
-    BuiltinEndpointParts,
+    BaseEndpointParts,
     ClientStarts,
     ClientTokens,
     ContinueOnRetry,
@@ -131,7 +129,7 @@ fn client_local_limit(
 ) -> Option<PathId> {
     state
         .borrow_mut()
-        .operate(&Open::<CeilingClientChoices, BuiltinParts>::at(), |v| {
+        .operate(&Open::<CeilingClientChoices, BaseParts>::at(), |v| {
             ViewField::<PathTableOf<CeilingClientChoices>>::field(&v)
                 .paths()
                 .map(|p| p.local_limit())
@@ -204,19 +202,18 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             server_crypto_capacities(),
             thresholds(),
             list![
-                v1_config::<BuiltinServerChoices, BuiltinParts>(),
+                v1_config::<BaseServerChoices, BaseParts>(),
                 MultipathConnectionArgs {
                     budget: Some(path_budget(5)),
                     policy: CeilingPathLimitPolicy,
                 },
                 YukariArgs::entity(ProbeQuotaConfig::standard(), AddressFilterPolicy::default()),
-                YukariOrchestratorArgs::entity(server_table.reader.clone()),
             ],
             aead_tokens(),
             retry_policy(),
         )
         .unwrap();
-        let (server_endpoint, server_reflow) = Endpoint::<InMemory, BuiltinServer, NoClient>::new(
+        let (server_endpoint, server_reflow) = Endpoint::<InMemory, BaseServer, NoClient>::new(
             endpoint_config(0x5e5e_9000_0000_0000, server_cfg, ()),
         )
         .unwrap();
@@ -228,7 +225,7 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             client_crypto_capacities(),
             thresholds(),
             list![
-                v1_config::<CeilingClientChoices, BuiltinParts>(),
+                v1_config::<CeilingClientChoices, BaseParts>(),
                 MultipathConnectionArgs {
                     budget: Some(
                         PathBudget::new(
@@ -243,11 +240,6 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
                     max_candidates(8),
                     ProbeQuotaConfig::standard(),
                     AddressFilterPolicy::default(),
-                ),
-                YukariOrchestratorArgs::client(
-                    OrchestratorConfig::standard(),
-                    client_table.reader.clone(),
-                    client_table.reader.clone(),
                 ),
             ],
             ClientTokens::new(),
@@ -319,6 +311,19 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             }
         }));
 
+        tasks.push(tokio::task::spawn_local(drive_entity_probes(
+            server_conn.clone(),
+        )));
+        tasks.push(tokio::task::spawn_local(drive_entity_publisher(
+            server_conn.clone(),
+            server_table.reader.clone(),
+        )));
+        tasks.push(tokio::task::spawn_local(drive_client_beside(
+            client_conn.clone(),
+            OrchestratorConfig::standard(),
+            client_table.reader.clone(),
+            client_table.reader.clone(),
+        )));
         within("client handshake", client_conn.handshake_completed())
             .await
             .unwrap();
@@ -362,20 +367,20 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
 
         type CeilingPos = <<CeilingClientComposition as Lend<
             RootOf<CeilingClientComposition>,
-            Cap<YukariClientCap<CeilingClientChoices, BuiltinParts>>,
+            Cap<YukariClientCap<CeilingClientChoices, BaseParts>>,
         >>::Position as nitori_driver::need::Pos>::Inner;
 
         wait_until(
             "client receives candidate BEFORE HandshakeConfirmed",
             || {
                 client_conn
-                .lend_connection::<Cap<YukariClientCap<CeilingClientChoices, BuiltinParts>>, (), _>(
+                .lend_connection::<Cap<YukariClientCap<CeilingClientChoices, BaseParts>>, (), _>(
                     |loan| match loan {
                         ConnectionLoan::Live(mut g) => {
                             let g: &mut YukariClientGuard<
                                 '_,
                                 CeilingClientChoices,
-                                BuiltinParts,
+                                BaseParts,
                                 CeilingPos,
                             > = &mut g;
                             g.candidates()
@@ -403,8 +408,8 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             spawn_side!(client_conn.clone(), client_layer),
         );
         let mut rig: PunchRig<
-            BuiltinServer,
-            BuiltinServerComposition,
+            BaseServer,
+            BaseServerComposition,
             CeilingClient,
             CeilingClientComposition,
         > = PunchRig::from_parts(

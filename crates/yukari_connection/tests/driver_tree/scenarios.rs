@@ -15,13 +15,8 @@ use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 use yukari_connection::{
-    YukariMechanismEvent,
-    capabilities::{
-        BeginPairAndProbeError, ClientPathAbandonment, ClientPathEnd, EntityMutationError,
-    },
+    capabilities::{BeginPairAndProbeError, EntityMutationError, PairedPathEnd, PathAbandonment},
     negotiation::NegotiationState,
-    orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
-    policy::OrchestratorConfig,
     publish_table::PublishedCandidate,
 };
 use yukari_wire::{
@@ -63,6 +58,7 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         assert_eq!(h.lend_client(|g| g.negotiation()), Some(expected));
         assert_eq!(h.lend_entity(|g| g.negotiation()), Some(expected));
 
+        let changed = h.lend_client(|g| g.observer_changed());
         let punch_candidate = PublishedCandidate {
             address: h.server_addr,
             local: Some(Sum1::V0(h.server_addr)),
@@ -79,11 +75,10 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         })
         .await;
 
-        let (candidates, locals, events) = h.lend_client(|g| {
+        let (candidates, locals) = h.lend_client(|g| {
             (
                 g.candidates().unwrap().effective_candidates(),
                 g.local_addresses(),
-                g.drain_events(),
             )
         });
         assert_eq!(candidates.len(), 1);
@@ -91,34 +86,17 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         assert_eq!(candidates[0].reachability, Reachability::Punch);
         assert_eq!(candidates[0].generation, VarInt::from(1u8));
         assert_eq!(locals, vec![h.client_addr]);
-        assert!(events.contains(&YukariMechanismEvent::Enabled {
-            max_candidate_addresses: max_candidates(8),
-        }));
-        assert!(events.contains(&YukariMechanismEvent::CandidatesChanged));
+        within("published candidate notification", changed).await;
 
         let client_addr_2 = addr("192.0.2.2:50001");
         let client_handle_2 = h.add_client_binding(client_addr_2);
-        let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
-        let orch_actions = h.lend_client(|g| {
-            g.step_orchestrator(&mut orch, &[LocalSocketInfo::new(client_addr_2, vec![])])
-        });
-        assert_eq!(
-            orch_actions,
-            vec![ClientOrchestratorAction::StartPair {
-                addresses: pair_addrs(h.server_addr, client_addr_2),
-                local: client_addr_2,
-                reachability: Reachability::Punch,
-                generation: VarInt::from(1u8),
-            }]
-        );
-
         wait_until("client path 1 prepared with peer CID", || {
             h.client_path_ready_to_claim(PathId::new(1))
         })
         .await;
 
         // Drop 1200-byte client probes to server briefly so PAIR_PATH (small 1-RTT packet)
-        // triggers server EntityActiveProbeCall before client probe arrives.
+        // triggers a server probe before client probe arrives.
         h.net.set_path_mtu(Direction::ToServer, Some(200));
         let outgoing_2 = within(
             "client takes second link",
@@ -167,10 +145,10 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         let validation = second.observe();
         assert!(validation.snapshot.validated_at.is_none());
 
-        wait_until(
-            "server EntityActiveProbeCall sends probe to client_addr_2",
-            || !h.net.sent_to(client_addr_2).is_empty(),
-        )
+        let submitted = super::support::submit_entity_probe(&h.server_conn, path_id).await;
+        wait_until("server sends probe to client_addr_2", || {
+            !h.net.sent_to(client_addr_2).is_empty()
+        })
         .await;
 
         h.net.set_path_mtu(Direction::ToServer, None);
@@ -181,14 +159,11 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         })
         .await;
 
-        let post_events = h.lend_client(|g| g.drain_events());
-        assert!(
-            post_events.contains(&YukariMechanismEvent::PathValidated { path_id }),
-            "expected PathValidated event, got {post_events:?}"
-        );
-
         within("paired path validated", validation.changed.unwrap()).await;
         assert!(path.snapshot().validated_at.is_some());
+        assert!(submitted.snapshot().validated_at.is_some());
+        let entity_path = h.lend_entity(|guard| guard.probe_path(path_id).unwrap());
+        assert_eq!(entity_path.snapshot(), submitted.snapshot());
         assert_eq!(second.snapshot(), path.snapshot());
 
         let acked_before = h.client_largest_acked(path_id);
@@ -219,7 +194,7 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
         );
         assert!(matches!(
             path.snapshot().end,
-            Some(ClientPathEnd::ConnectionClosed { at: Some(_) })
+            Some(PairedPathEnd::ConnectionClosed { at: Some(_) })
         ));
         assert!(second.observe().changed.is_none());
     });
@@ -238,9 +213,6 @@ fn disabled_without_multipath_and_rejects_server_max_candidate_addresses() {
                 h.lend_entity(|g| g.negotiation()),
                 Some(NegotiationState::Disabled)
             );
-            let client_events = h.lend_client(|g| g.drain_events());
-            assert!(client_events.contains(&YukariMechanismEvent::Disabled));
-
             let client_addr_2 = addr("192.0.2.2:50001");
             let handle_2 = h.add_client_binding(client_addr_2);
             let outgoing_2 = within(
@@ -400,6 +372,12 @@ fn one_rtt_frame_loss_automatically_retransmits() {
         .await;
         assert_eq!(h.server_path_state(path_id), Some(PathState::Prepared));
 
+        // Let the retried frame through on the original path. Keep the
+        // client's padded challenges out until the entity has submitted
+        // its probe, so a direct arrival cannot win this particular race.
+        h.net.set_path_mtu(Direction::ToServer, Some(200));
+        let submitted = super::support::submit_entity_probe(&h.server_conn, path_id).await;
+        assert_eq!(submitted.path_id(), path_id);
         h.net.set_path_mtu(Direction::ToServer, None);
         wait_until("retransmitted PAIR_PATH and probe open path 1", || {
             h.server_path_state(path_id) == Some(PathState::Open)
@@ -457,10 +435,7 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
             })
             .unwrap();
         assert_eq!(path_id, PathId::new(1));
-        let retained = h.lend_client(|g| {
-            let _ = g.drain_events();
-            g.client_path(path_id).unwrap()
-        });
+        let retained = h.lend_client(|g| g.client_path(path_id).unwrap());
         h.net.set_path_mtu(Direction::ToClient, None);
 
         wait_until(
@@ -474,24 +449,16 @@ fn withdrawn_candidate_abandons_with_withdrawn_code_and_blocks_retries() {
         )
         .await;
 
-        let (pairing, events) = h.lend_client(|g| (g.pairing().unwrap(), g.drain_events()));
+        let pairing = h.lend_client(|g| g.pairing().unwrap());
         assert!(matches!(
             retained.snapshot().abandoned,
-            Some(ClientPathAbandonment::Peer {
+            Some(PathAbandonment::Peer {
                 error: CANDIDATE_ADDRESS_WITHDRAWN,
                 ..
             })
         ));
         assert!(pairing.is_withdrawn_blocked(h.server_addr, VarInt::from(1u8)));
         assert!(!pairing.is_withdrawn_blocked(h.server_addr, VarInt::from(2u8)));
-        assert!(
-            events.contains(&YukariMechanismEvent::PathAbandoned {
-                path_id,
-                error: Some(CANDIDATE_ADDRESS_WITHDRAWN),
-            }),
-            "expected PathAbandoned with CANDIDATE_ADDRESS_WITHDRAWN, got {events:?}"
-        );
-
         h.shut_down().await;
     });
 }
@@ -504,6 +471,7 @@ fn request_pairing_escalates_and_never_downgrades() {
         assert!(!initial.has_requested());
         assert!(!initial.is_required());
 
+        let changed = h.lend_client(|g| g.observer_changed());
         h.lend_entity(|g| g.request_pairing(false)).unwrap();
         wait_until("client receives optional REQUEST_PAIRING", || {
             h.lend_client(|g| {
@@ -512,16 +480,15 @@ fn request_pairing_escalates_and_never_downgrades() {
             })
         })
         .await;
-        let events = h.lend_client(|g| g.drain_events());
-        assert!(events.contains(&YukariMechanismEvent::PairingRequested { required: false }));
+        within("pairing requirement changed", changed).await;
 
+        let changed = h.lend_client(|g| g.observer_changed());
         h.lend_entity(|g| g.request_pairing(true)).unwrap();
         wait_until("client receives required REQUEST_PAIRING", || {
             h.lend_client(|g| g.request_pairing().is_some_and(|r| r.is_required()))
         })
         .await;
-        let events = h.lend_client(|g| g.drain_events());
-        assert!(events.contains(&YukariMechanismEvent::PairingRequested { required: true }));
+        within("pairing requirement changed", changed).await;
 
         // Attempt downgrade on server -> must remain required with no pending frame.
         h.lend_entity(|g| {
@@ -543,12 +510,6 @@ fn request_pairing_escalates_and_never_downgrades() {
         let final_req = h.lend_client(|g| g.request_pairing()).unwrap();
         assert!(final_req.has_requested());
         assert!(final_req.is_required());
-        let trailing_events = h.lend_client(|g| g.drain_events());
-        assert!(
-            !trailing_events.contains(&YukariMechanismEvent::PairingRequested { required: false }),
-            "unexpected downgrade event: {trailing_events:?}"
-        );
-
         h.shut_down().await;
     });
 }

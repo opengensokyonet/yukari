@@ -10,6 +10,7 @@ use nitori_driver::{
     nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
+    clock::InstantOf,
     connection_driver::FindPartRetained,
     share::LogicalPathKeys,
     start::PartStarts,
@@ -20,10 +21,12 @@ use sakuya_connection::{
     },
 };
 use sakuya_var_int::VarInt;
+use sakuya_wire_multipath::path_id::PathId;
 use snafu::{ResultExt as _, Snafu};
 
 use crate::{
     Part, YUKARI_AUTH,
+    capabilities::{EntityProbe, PairedPath},
     driver_state::{LocalOf, YukariStateOf},
     negotiation::NegotiationState,
     pairing::RequestPairingSender,
@@ -77,6 +80,23 @@ where
         self.state.negotiation_state()
     }
 
+    /// Snapshot of active probes still needed by this connection. No request
+    /// is consumed. Independent readers can follow the same decision.
+    pub fn pending_probes(&self) -> Vec<EntityProbe<InstantOf<T>, LocalOf<T>>> {
+        self.state.entity().map_or_else(Vec::new, |entity| {
+            entity
+                .pending_probes
+                .iter()
+                .map(|p| p.request.clone())
+                .collect()
+        })
+    }
+
+    /// A submitted entity probe's logical path, retained until retirement.
+    pub fn probe_path(&self, id: PathId) -> Option<PairedPath<InstantOf<T>>> {
+        self.state.entity()?.probe_paths.get(&id).cloned()
+    }
+
     /// Returns the entity's [`PublishTable`] if Yukari is enabled as an entity.
     pub fn publish_table(&self) -> Option<&PublishTable<LocalOf<T>>> {
         self.state.entity().map(|e| &e.publish_table)
@@ -124,7 +144,8 @@ where
     where
         LocalOf<T>: Clone + PartialEq,
     {
-        crate::orchestrator_bridge::sync_entity_desired(self.state, desired)?;
+        crate::capabilities::operations::sync_entity_desired(self.state, desired)?;
+        self.state.publication_changed();
         self.wake_if_pending();
         Ok(())
     }
@@ -149,6 +170,7 @@ where
             .publish_table
             .set_slot(index, candidate)
             .context(entity_mutation_error::PublishSnafu)?;
+        self.state.publication_changed();
         self.wake_if_pending();
         Ok(())
     }
@@ -169,6 +191,7 @@ where
             .publish_table
             .withdraw_slot(index)
             .context(entity_mutation_error::PublishSnafu)?;
+        self.state.publication_changed();
         self.wake_if_pending();
         Ok(())
     }

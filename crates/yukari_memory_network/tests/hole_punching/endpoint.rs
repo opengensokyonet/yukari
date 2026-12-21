@@ -77,11 +77,7 @@ use sakuya_wire_v1::{
         },
     },
 };
-use yukari_address::shared::SharedAddressReader;
-use yukari_connection::{
-    OrchestratorPart, Part as YukariPart, YukariOrchestratorChoices,
-    path_limit::CeilingPathLimitPolicy,
-};
+use yukari_connection::{Part as YukariPart, path_limit::CeilingPathLimitPolicy};
 use yukari_memory_network::SocketLink;
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
@@ -161,25 +157,6 @@ macro_rules! impl_v1_host {
     };
 }
 
-pub struct BuiltinServerHost;
-impl_v1_host!(BuiltinServerHost);
-impl MultipathChoices for BuiltinServerHost {
-    type PathLimitPolicy = CeilingPathLimitPolicy;
-}
-impl YukariOrchestratorChoices for BuiltinServerHost {
-    type AddressLink = SocketLink<TokioClock>;
-    type PublishedCandidateAddresses = SharedAddressReader<SocketLink<TokioClock>>;
-}
-
-pub struct BuiltinClientHost;
-impl_v1_host!(BuiltinClientHost);
-impl MultipathChoices for BuiltinClientHost {}
-impl YukariOrchestratorChoices for BuiltinClientHost {
-    type AddressLink = SocketLink<TokioClock>;
-    type LocalNetworkChanges = SharedAddressReader<SocketLink<TokioClock>>;
-    type ExternalAddressLookup = SharedAddressReader<SocketLink<TokioClock>>;
-}
-
 pub struct BaseServerHost;
 impl_v1_host!(BaseServerHost);
 impl MultipathChoices for BaseServerHost {
@@ -191,48 +168,6 @@ impl_v1_host!(BaseClientHost);
 impl MultipathChoices for BaseClientHost {}
 
 pub type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
-
-pub type BuiltinServerChoices = ServerConnectionChoices<
-    InMemory,
-    BuiltinServerHost,
-    ServerStarts,
-    AeadNewTokenIssuer<AwsLcBackend>,
->;
-pub type BuiltinClientChoices = ClientConnectionChoices<
-    InMemory,
-    BuiltinClientHost,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
-pub type BuiltinParts = List![v1::Part, mp::Part, YukariPart, OrchestratorPart];
-pub type BuiltinEndpointParts = List![
-    v1::Part,
-    PassThroughPart<mp::Part>,
-    PassThroughPart<YukariPart>,
-    PassThroughPart<OrchestratorPart>,
-];
-
-pub struct BuiltinServerComposition;
-pub struct BuiltinClientComposition;
-
-sakuya_connection::composition!(impl for BuiltinServerComposition: server BuiltinServerChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-sakuya_connection::composition!(impl for BuiltinClientComposition: client BuiltinClientChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-
-pub type BuiltinServer = AcceptingServer<
-    BuiltinServerComposition,
-    BuiltinEndpointParts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
->;
-pub type BuiltinClient = ConnectingClient<
-    BuiltinClientComposition,
-    BuiltinEndpointParts,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
 
 pub type BaseServerChoices = ServerConnectionChoices<
     InMemory,

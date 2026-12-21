@@ -29,7 +29,7 @@ use yukari_wire::{
     transport_parameter::MaxCandidateAddresses,
 };
 
-use super::{ClientPathAbandonment, YukariMechanismEvent, YukariState};
+use super::{PathAbandonment, YukariState};
 use crate::{
     Part, YukariArgs,
     error::ConnectionError,
@@ -55,7 +55,7 @@ fn limit(n: u32) -> MaxCandidateAddresses {
 }
 
 #[test]
-fn negotiation_transitions_emit_events_and_wake_observers() {
+fn negotiation_transitions_publish_state_and_wake_observers() {
     let mut disabled: YukariState<TestInstant> = YukariState::new(YukariArgs::entity(
         ProbeQuotaConfig::standard(),
         AddressFilterPolicy::default(),
@@ -68,7 +68,7 @@ fn negotiation_transitions_emit_events_and_wake_observers() {
         disabled.negotiation_state(),
         Some(NegotiationState::Disabled)
     );
-    assert_eq!(disabled.drain_events(), [YukariMechanismEvent::Disabled]);
+    assert_eq!(disabled.observer_epoch(), 1);
 
     let mut client: YukariState<TestInstant> = YukariState::new(
         YukariArgs::client(
@@ -86,10 +86,10 @@ fn negotiation_transitions_emit_events_and_wake_observers() {
         TestInstant::ZERO,
     );
     assert_eq!(
-        client.drain_events(),
-        [YukariMechanismEvent::Enabled {
+        client.negotiation_state(),
+        Some(NegotiationState::Enabled {
             max_candidate_addresses: limit(8)
-        }]
+        })
     );
     assert_eq!(client.client().unwrap().pairing.max_withdrawn_blocks(), 4);
 }
@@ -232,7 +232,6 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
         },
         TestInstant::ZERO,
     );
-    client.drain_events();
 
     let entity_addr: SocketAddr = "198.51.100.10:443".parse().unwrap();
     let client_addr: SocketAddr = "203.0.113.5:5000".parse().unwrap();
@@ -273,9 +272,9 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
 
     // Validated path must not be treated as opening-exhausted.
     client.on_path_validated(p1, TestInstant::ZERO);
-    client.drain_events();
+    let epoch = client.observer_epoch();
     assert!(!client.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
-    assert!(client.drain_events().is_empty());
+    assert_eq!(client.observer_epoch(), epoch);
 
     // Unvalidated tracked path transitions to abandoned and wakes observers.
     let flag = Arc::new(TestWake::default());
@@ -286,16 +285,9 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
     assert!(client.client().unwrap().pairing.is_abandoned(p2));
     assert_eq!(
         client.client_path(p2).unwrap().snapshot().abandoned,
-        Some(ClientPathAbandonment::CandidatesExhausted {
+        Some(PathAbandonment::CandidatesExhausted {
             at: TestInstant::ZERO
         })
-    );
-    assert_eq!(
-        client.drain_events(),
-        [YukariMechanismEvent::PathAbandoned {
-            path_id: p2,
-            error: Some(sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR),
-        }]
     );
 
     // Idempotent once already abandoned.
@@ -370,42 +362,67 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         ),
         None
     );
-    assert!(entity.is_entity_probe_still_relevant(p1));
-    assert!(entity.pop_pending_probe().is_some());
+    assert!(entity.entity().unwrap().started_paths.contains(&p1));
+    let probe = entity.entity().unwrap().pending_probes[0].request.clone();
+    let path = super::PairedPath::new(p1, entity_addr);
+    assert!(entity.finish_probe(
+        &probe,
+        super::EntityProbeOutcome::Started {
+            at: TestInstant::ZERO,
+            path: path.clone(),
+        }
+    ));
+    assert!(entity.entity().unwrap().pending_probes.is_empty());
 
-    // 3. active_probe_paths drives entity on_opening_candidates_exhausted and clears on validation.
-    entity.record_entity_active_probe_started(p1);
+    // 3. Exhaustion abandons an opening probe once. A validated probe
+    // does not count as opening, even after its last candidate disappears.
     assert!(entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
     assert!(!entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
-    entity.record_entity_active_probe_started(p1);
-    entity.on_path_validated(p1, TestInstant::ZERO);
-    assert!(!entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
+    assert!(matches!(
+        path.snapshot().abandoned,
+        Some(PathAbandonment::CandidatesExhausted { .. })
+    ));
+    let validated = super::PairedPath::new(p2, entity_addr);
+    entity
+        .entity_mut()
+        .unwrap()
+        .probe_paths
+        .insert(p2, validated.clone());
+    entity.on_path_validated(p2, TestInstant(1));
+    assert_eq!(validated.snapshot().validated_at, Some(TestInstant(1)));
+    assert!(!entity.on_opening_candidates_exhausted(p2, TestInstant(2)));
 
     // 4. prune_ended_entity_paths + on_local_path_abandoned + on_path_entry_ended.
     let frame2 = PairPathFrame::new(VarIntField::shortest(p2), addrs);
     {
         let ent = entity.entity_mut().unwrap();
         ent.started_paths.insert(p2);
-        ent.active_probe_paths.insert(p2);
         ent.insert_pending_abandon(p2, CANDIDATE_ADDRESS_WITHDRAWN);
         ent.pending_ready_pairs.insert(p2, frame2);
     }
-    entity.on_local_path_abandoned(p2, PAIRING_REQUIRED, TestInstant::ZERO);
-    assert!(!entity.is_entity_probe_still_relevant(p2));
+    entity.on_local_path_abandoned(p2, PAIRING_REQUIRED, TestInstant(3));
+    assert_eq!(
+        validated.snapshot().abandoned,
+        Some(PathAbandonment::Local {
+            at: TestInstant(3),
+            error: PAIRING_REQUIRED,
+        })
+    );
+    assert!(!entity.entity().unwrap().started_paths.contains(&p2));
     assert!(entity.entity().unwrap().pending_abandons.is_empty());
     assert!(entity.entity().unwrap().pending_ready_pairs.is_empty());
 
     entity.entity_mut().unwrap().started_paths.insert(p2);
-    entity.prune_ended_entity_paths(|id| {
+    entity.prune_ended_entity_paths(TestInstant(4), |id| {
         if id == p2 {
             PathIdStatus::Ended
         } else {
             PathIdStatus::Unused
         }
     });
-    assert!(!entity.is_entity_probe_still_relevant(p2));
+    assert!(!entity.entity().unwrap().started_paths.contains(&p2));
     entity.on_path_entry_ended(p1, TestInstant::ZERO);
-    assert!(!entity.is_entity_probe_still_relevant(p1));
+    assert!(!entity.entity().unwrap().started_paths.contains(&p1));
     assert!(
         entity
             .entity()
@@ -461,7 +478,6 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         },
         TestInstant::ZERO,
     );
-    client.drain_events();
     client
         .client_mut()
         .unwrap()
@@ -481,7 +497,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     assert!(client.client().unwrap().pairing.is_abandoned(p1));
     assert_eq!(
         client.client_path(p1).unwrap().snapshot().abandoned,
-        Some(ClientPathAbandonment::Local {
+        Some(PathAbandonment::Local {
             at: TestInstant::ZERO,
             error: PAIRING_REQUIRED,
         })
@@ -494,16 +510,11 @@ fn baton1_mechanism_state_transitions_and_pruning() {
             .pairing
             .is_withdrawn_blocked(entity_addr, VarInt::from(1u8))
     );
-    assert_eq!(
-        client.drain_events(),
-        [YukariMechanismEvent::PathAbandoned {
-            path_id: p1,
-            error: None,
-        }]
-    );
+
     // Idempotent on subsequent local abandon.
+    let epoch = client.observer_epoch();
     client.on_local_path_abandoned(p1, PAIRING_REQUIRED, TestInstant::ZERO);
-    assert!(client.drain_events().is_empty());
+    assert_eq!(client.observer_epoch(), epoch);
 }
 
 #[test]

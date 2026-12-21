@@ -13,10 +13,6 @@ pub(crate) struct TestInstant(pub(crate) u64);
 impl TestInstant {
     pub(crate) const ZERO: Self = Self(0);
 
-    pub(crate) const fn from_millis(ms: u64) -> Self {
-        Self(ms)
-    }
-
     pub(crate) const fn from_secs(secs: u64) -> Self {
         Self(secs.saturating_mul(1000))
     }

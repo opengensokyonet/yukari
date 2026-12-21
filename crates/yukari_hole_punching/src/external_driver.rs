@@ -7,23 +7,34 @@ use core::{
     task::Poll,
 };
 
-use nitori_driver::need::{Cap, Ref};
+use nitori_driver::{
+    driver::Lend,
+    need::{Cap, Ref},
+};
 use nitori_hetero::{List, list_pat, sum::Sum};
 use sakuya_connection::{
     clock::ConnectionChoices,
-    connection_driver::ConnectionComposition,
+    connection_driver::{ConnectionComposition, FindPartRetained},
+    error::ConnectionErrorsOf,
+    kind,
+    share::LogicalPathKeys,
     shared::SharedConnection,
+    start::PartStarts,
     v1::{
-        CloseCauseOf,
-        application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
+        Choices, CloseCauseOf,
+        application_handles::{
+            connection::{ConnectionAccess, ConnectionHandle},
+            entry::ConnectionLoan,
+        },
         close::CloseReasonRecord,
+        common_choices::ServerSideTypes,
     },
 };
 use sakuya_link::Link;
 use yukari_address::published::PublishedCandidateAddresses;
 use yukari_connection::{
+    Part,
     capabilities::{ObserverChanged, YukariEntityCap, YukariEntityGuard},
-    external_driver::YukariEntityAccess,
     negotiation::NegotiationState,
     publish_table::{PublishedCandidate, reachability_from_candidate_kind},
 };
@@ -36,6 +47,49 @@ type PublisherNeeds<T, P> = List![
     Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
     Cap<YukariEntityCap<T, P>>,
 ];
+
+/// Composition access for entity candidate publishing through a [`ConnectionHandle`].
+///
+/// Used by `yukari_hole_punching::external_driver::drive_entity_publisher`.
+///
+/// Automatically implemented for every server composition containing
+/// `v1::Part`, `sakuya_connection_multipath::Part`, and
+/// [`yukari_connection::Part`].
+pub trait YukariEntityAccess:
+    ConnectionAccess<
+        Choices: Choices<Side: ServerSideTypes, Clock: 'static, Link: Link<Local: Sum + 'static>>,
+        Protocol: LogicalPathKeys
+                      + PartStarts<Self::Choices, Self::Protocol>
+                      + ConnectionErrorsOf
+                      + FindPartRetained<Part, Self::Choices, Self::Protocol>
+                      + 'static,
+        Driver: Lend<
+            kind::Connection<Self::Choices, Self::Protocol>,
+            PublisherNeeds<Self::Choices, Self::Protocol>,
+        >,
+    >
+{
+}
+
+impl<C> YukariEntityAccess for C where
+    C: ConnectionAccess<
+            Choices: Choices<
+                Side: ServerSideTypes,
+                Clock: 'static,
+                Link: Link<Local: Sum + 'static>,
+            >,
+            Protocol: LogicalPathKeys
+                          + PartStarts<Self::Choices, Self::Protocol>
+                          + ConnectionErrorsOf
+                          + FindPartRetained<Part, Self::Choices, Self::Protocol>
+                          + 'static,
+            Driver: Lend<
+                kind::Connection<Self::Choices, Self::Protocol>,
+                PublisherNeeds<Self::Choices, Self::Protocol>,
+            >,
+        >
+{
+}
 
 fn with_open_entity<S, R>(
     handle: &ConnectionHandle<S>,
@@ -167,3 +221,14 @@ where
         }
     }
 }
+
+mod client;
+pub use client::{
+    ClockOf, LinkOf, YukariClientAccess, drive_client_beside, drive_client_orchestrator,
+};
+
+#[cfg(test)]
+mod tests;
+
+mod probes;
+pub use probes::{YukariEntityProbeAccess, drive_entity_probes};

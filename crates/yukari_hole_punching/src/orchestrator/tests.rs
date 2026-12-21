@@ -1,13 +1,14 @@
 use core::net::SocketAddr;
 
 use super::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo};
-use crate::candidate_table::CandidateTable;
-use crate::pairing::ClientPairingCore;
-use crate::policy::{AddressFilterPolicy, OrchestratorConfig};
-use crate::quota::{ProbeQuotaConfig, ProbeTokenBucket};
+use crate::policy::OrchestratorConfig;
 use crate::test_support::{TestClock, TestInstant};
 use sakuya_var_int::{VarInt, VarIntField};
 use sakuya_wire_multipath::path_id::PathId;
+use yukari_connection::candidate_table::CandidateTable;
+use yukari_connection::pairing::ClientPairingCore;
+use yukari_connection::policy::AddressFilterPolicy;
+use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
 use yukari_wire::frame::candidate_address::CandidateAddressFrame;
 use yukari_wire::frame::withdraw_candidate_address::WithdrawCandidateAddressFrame;
@@ -521,56 +522,43 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
 }
 
 #[test]
-fn path_retired_event_clears_probing_and_active_without_backoff() {
-    use crate::YukariArgs;
-    use crate::driver_state::YukariState;
-    use crate::negotiation::NegotiationState;
-    use crate::orchestrator_bridge::step_client_orchestrator;
-    use crate::policy::AddressFilterPolicy;
-    use crate::quota::ProbeQuotaConfig;
+fn path_retirement_clears_probing_and_active_without_backoff() {
     use nitori_clock::MonotonicClock;
-    use sakuya_wire_v1::role::Role;
-    use yukari_wire::transport_parameter::MaxCandidateAddresses;
+    use yukari_connection::capabilities::{PairedPathEnd, PairedPathSnapshot};
 
-    let cfg = OrchestratorConfig::standard();
     let clock = TestClock::default();
     let entity: SocketAddr = "8.8.8.8:443".parse().unwrap();
-    let mut state: YukariState<TestInstant> = YukariState::new(YukariArgs::client(
-        MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap(),
-        ProbeQuotaConfig::standard(),
-        AddressFilterPolicy::default(),
-    ));
-    state.finish_negotiation(
-        Role::Client,
-        NegotiationState::Enabled {
-            max_candidate_addresses: MaxCandidateAddresses::new(VarInt::from(8u8)).unwrap(),
-        },
-        TestInstant::ZERO,
-    );
-    state
-        .client_mut()
-        .unwrap()
-        .candidates
+    let mut candidates = CandidateTable::new(max_candidates());
+    candidates
         .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "8.8.8.8:443"))
         .unwrap();
-    state.drain_events();
-
-    let loc = locals();
-    let mut orch = ClientOrchestrator::new(cfg);
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
+    let mut step = |orch: &mut ClientOrchestrator<TestInstant>, id, now, validated_at, end| {
+        let facts = PairedPathSnapshot {
+            validated_at,
+            abandoned: None,
+            end,
+        };
+        assert_eq!(
+            orch.refresh_path(id, facts, |at, by| clock.checked_add(at, by)),
+            end.is_none()
+        );
+        poll(
+            orch,
+            &clock,
+            now,
+            &candidates,
+            &ClientPairingCore::new(),
+            &mut quota,
+        )
+    };
 
     // 1. Probing path retired directly -> clears probing_paths with no backoff.
     let p1 = PathId::new(1);
     orch.on_pair_started(p1, entity, TestInstant::ZERO);
-    state.record_client_pair_started(p1, entity);
-    state.on_path_retired(p1, TestInstant::from_secs(1));
-    let actions = step_client_orchestrator(
-        &mut state,
-        &mut orch,
-        &loc,
-        [],
-        TestInstant::from_secs(1),
-        |at, by| clock.checked_add(at, by),
-    );
+    let at = TestInstant::from_secs(1);
+    let actions = step(&mut orch, p1, at, None, Some(PairedPathEnd::Retired { at }));
     assert!(orch.probing_paths.is_empty());
     assert_eq!(orch.next_deadline(&clock), None);
     assert_eq!(actions.len(), 1);
@@ -582,27 +570,18 @@ fn path_retired_event_clears_probing_and_active_without_backoff() {
     // 2. Validated active path retired directly -> clears active_paths with no backoff.
     let p2 = PathId::new(2);
     orch.on_pair_started(p2, entity, TestInstant::from_secs(1));
-    state.record_client_pair_started(p2, entity);
-    state.on_path_validated(p2, TestInstant::from_secs(2));
-    let actions = step_client_orchestrator(
-        &mut state,
-        &mut orch,
-        &loc,
-        [],
-        TestInstant::from_secs(2),
-        |at, by| clock.checked_add(at, by),
-    );
+    let validated = TestInstant::from_secs(2);
+    let actions = step(&mut orch, p2, validated, Some(validated), None);
     assert!(actions.is_empty());
     assert!(orch.active_paths.contains_key(&p2));
 
-    state.on_path_retired(p2, TestInstant::from_secs(3));
-    let actions = step_client_orchestrator(
-        &mut state,
+    let at = TestInstant::from_secs(3);
+    let actions = step(
         &mut orch,
-        &loc,
-        [],
-        TestInstant::from_secs(3),
-        |at, by| clock.checked_add(at, by),
+        p2,
+        at,
+        Some(validated),
+        Some(PairedPathEnd::Retired { at }),
     );
     assert!(orch.active_paths.is_empty());
     assert_eq!(orch.next_deadline(&clock), None);
@@ -683,4 +662,84 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
         quota_orch.next_deadline(&overflow_clock),
         Some(TestInstant::from_secs(12))
     );
+}
+
+#[test]
+fn an_open_local_end_with_no_mapping_uses_the_advertised_generation() {
+    let mut candidates = CandidateTable::new(max_candidates());
+    let local: SocketAddr = "192.0.2.2:50001".parse().unwrap();
+    candidates
+        .apply_candidate(&cand_frame(Reachability::Punch, 0, 1, "198.51.100.1:443"))
+        .unwrap();
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    let actions = orch.poll_actions(
+        &TestClock::default(),
+        TestInstant::ZERO,
+        &candidates,
+        &ClientPairingCore::new(),
+        &mut ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO),
+        &AddressFilterPolicy::default(),
+        &[LocalSocketInfo::new(local, vec![])],
+    );
+    assert_eq!(
+        actions,
+        [ClientOrchestratorAction::StartPair {
+            addresses: yukari_wire::frame::pair_path::PairAddresses::V4 {
+                entity: "198.51.100.1:443".parse().unwrap(),
+                client: "192.0.2.2:50001".parse().unwrap(),
+            },
+            local,
+            reachability: Reachability::Punch,
+            generation: VarInt::from(1u8),
+        }]
+    );
+}
+
+#[test]
+fn delayed_validation_and_abandonment_use_their_own_times_once() {
+    use nitori_clock::MonotonicClock;
+    use yukari_connection::capabilities::{PairedPathSnapshot, PathAbandonment};
+
+    let clock = TestClock::default();
+    let config = OrchestratorConfig::standard();
+    let mut orch = ClientOrchestrator::new(config);
+    let id = PathId::new(1);
+    let entity: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    orch.on_pair_start_failed(&clock, entity, TestInstant::ZERO);
+    orch.started(id, entity);
+    let observed = PairedPathSnapshot {
+        validated_at: Some(TestInstant::from_secs(5)),
+        abandoned: None,
+        end: None,
+    };
+    let add = |at, by| clock.checked_add(at, by);
+    assert!(orch.refresh_path(id, observed, add));
+    let ack = TestInstant::from_secs(7);
+    orch.on_new_ack(id, ack);
+    assert!(orch.refresh_path(id, observed, add));
+    assert_eq!(
+        orch.next_deadline(&clock),
+        Some(ack + config.keepalive_interval())
+    );
+
+    let at = TestInstant::from_secs(12);
+    let failed = PairedPathSnapshot {
+        abandoned: Some(PathAbandonment::Local {
+            at,
+            error: sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR,
+        }),
+        ..observed
+    };
+    assert!(!orch.refresh_path(id, failed, add));
+    assert_eq!(
+        orch.next_deadline(&clock),
+        Some(at + config.retry_backoff_initial())
+    );
+
+    // Consuming both facts together also clears the earlier failure streak.
+    let mut slow = ClientOrchestrator::new(config);
+    slow.on_pair_start_failed(&clock, entity, TestInstant::ZERO);
+    slow.started(id, entity);
+    assert!(!slow.refresh_path(id, failed, add));
+    assert_eq!(slow.next_deadline(&clock), orch.next_deadline(&clock));
 }

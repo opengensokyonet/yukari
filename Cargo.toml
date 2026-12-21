@@ -19,7 +19,6 @@ bytes = "1.12.1"
 futures-core = { version = "0.3.34", default-features = false }
 kasen_handshake = { git = "https://github.com/opengensokyonet/kasen", rev = "90c021bea4104cb977219b215041c1f75707a259", default-features = false }
 nitori_bytes = { git = "https://github.com/opengensokyonet/nitori", rev = "5a261953b4ff3359db2c103c231d0463b9ed9578", default-features = false }
-nitori_call = { git = "https://github.com/opengensokyonet/nitori", rev = "5a261953b4ff3359db2c103c231d0463b9ed9578", default-features = false }
 nitori_clock = { git = "https://github.com/opengensokyonet/nitori", rev = "5a261953b4ff3359db2c103c231d0463b9ed9578" }
 nitori_clock_tokio = { git = "https://github.com/opengensokyonet/nitori", rev = "5a261953b4ff3359db2c103c231d0463b9ed9578" }
 nitori_crypto = { git = "https://github.com/opengensokyonet/nitori", rev = "5a261953b4ff3359db2c103c231d0463b9ed9578" }

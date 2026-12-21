@@ -41,16 +41,15 @@ use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 use yukari_address::shared::SharedAddressTable;
-use yukari_connection::{
-    capabilities::LocalSocketAddr, policy::OrchestratorConfig, quota::ProbeQuotaConfig,
-};
+use yukari_connection::{capabilities::LocalSocketAddr, quota::ProbeQuotaConfig};
+use yukari_hole_punching::policy::OrchestratorConfig;
 use yukari_memory_network::{
     Attachment, DatagramOutcome, FORWARDER_REGISTRATION_PAYLOAD, HostId, RealmId, Socket,
     SocketLink,
 };
 
 use super::endpoint::{AppClose, InMemory};
-pub use super::rigs::{BuiltinRig, ExternalRig};
+pub use super::rigs::ExternalRig;
 use crate::common::{TestForwarder, TestLinkBinding, TestNetwork};
 
 pub const DEADLINE: Duration = Duration::from_secs(15);

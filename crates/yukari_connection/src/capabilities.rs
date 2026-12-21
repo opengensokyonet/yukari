@@ -56,10 +56,12 @@
 
 mod client;
 mod entity;
+pub(crate) mod operations;
+mod probe;
 
 pub use crate::driver_state::{
-    ClientPath, ClientPathAbandonment, ClientPathEnd, ClientPathObservation, ClientPathSnapshot,
-    ObserverChanged,
+    EntityProbe, EntityProbeObservation, EntityProbeOutcome, ObserverChanged, PairedPath,
+    PairedPathEnd, PairedPathObservation, PairedPathSnapshot, PathAbandonment, ProbeFailure,
 };
 pub use crate::local_addr::LocalSocketAddr;
 pub(crate) use client::begin_pair_and_probe_error;
@@ -70,3 +72,7 @@ pub use client::{
 };
 pub(crate) use entity::entity_mutation_error;
 pub use entity::{EntityMutationError, YukariEntityCap, YukariEntityGuard};
+
+pub use probe::{
+    StartEntityProbeError, YukariEntityProbeCap, YukariEntityProbeGuard, YukariEntityProbeNeeds,
+};

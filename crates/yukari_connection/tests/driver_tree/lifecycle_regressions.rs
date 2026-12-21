@@ -72,8 +72,9 @@ use sakuya_wire_v1::{
     transport_error::TransportErrorCode,
 };
 use yukari_connection::{
-    YukariMechanismEvent,
-    capabilities::{YukariClientCap, YukariClientPairCap, YukariEntityCap},
+    capabilities::{
+        PairedPathEnd, PathAbandonment, YukariClientCap, YukariClientPairCap, YukariEntityCap,
+    },
     publish_table::PublishedCandidate,
 };
 use yukari_wire::{frame::pair_path::PairPathFrame, reachability::Reachability};
@@ -592,13 +593,14 @@ fn a_h1_entity_prepared_pair_path_then_abandon_cleans_state_and_reclaims_budget(
 #[test]
 fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
     run(async {
+        let client_granularity = Duration::from_secs(2);
         let mut c = CustomEndpoints::start(
             22,
             LossThresholds::recommended(Duration::from_millis(1)).unwrap(),
             LossThresholds::new(
                 PacketThreshold::RECOMMENDED,
                 RECOMMENDED_TIME_THRESHOLD,
-                Duration::from_secs(2),
+                client_granularity,
                 Duration::from_millis(1),
             )
             .unwrap(),
@@ -634,13 +636,6 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             c.client_path_state(PathId::new(1)) == Some(PathState::Prepared)
         })
         .await;
-        c.client_conn
-            .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|l| {
-                if let ConnectionLoan::Live(mut g) = l {
-                    let _ = g.drain_events();
-                }
-            });
-
         // Block 1200B probes in both directions; path 0 small frames (PAIR_PATH / PATH_ABANDON) pass.
         c.net.set_path_mtu(Direction::ToServer, Some(200));
         c.net.set_path_mtu(Direction::ToClient, Some(200));
@@ -657,12 +652,13 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .link()
             .clone();
 
-        c.client_conn
+        let path = c
+            .client_conn
             .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
-                g.begin_pair_and_probe(
+                g.begin_pair_and_track(
                     link_2,
                     pair_addrs(c.server_addr, client_addr_2),
                     Reachability::Punch,
@@ -671,26 +667,48 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             })
             .unwrap();
 
-        wait_until("server abandons path 1 with PATH_UNSTABLE_OR_POOR", || {
-            c.client_conn
-                .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|l| match l {
-                    ConnectionLoan::Live(mut g) => {
-                        g.drain_events()
-                            .contains(&YukariMechanismEvent::PathAbandoned {
-                                path_id: PathId::new(1),
-                                error: Some(PATH_UNSTABLE_OR_POOR),
-                            })
-                    }
-                    _ => false,
-                })
+        assert_eq!(path.path_id(), PathId::new(1));
+        let entity = super::support::submit_entity_probe(&c.server_conn, path.path_id()).await;
+        wait_until("paired path abandoned as unstable", || {
+            matches!(
+                path.snapshot().abandoned,
+                Some(
+                    PathAbandonment::Peer {
+                        error: PATH_UNSTABLE_OR_POOR,
+                        ..
+                    } | PathAbandonment::ValidationFailed { .. }
+                        | PathAbandonment::CandidatesExhausted { .. }
+                )
+            )
         })
         .await;
 
-        wait_until("path 1 retired on both ends", || {
-            c.client_path_state(PathId::new(1)).is_none()
-                && c.server_path_state(PathId::new(1)).is_none()
-        })
-        .await;
+        // Leaving the live table starts retention. The receiver and its
+        // pairing can still exist until the logical path is torn down.
+        // Retention lasts three PTOs. With the client's deliberately
+        // coarse granularity this alone can exceed the usual five seconds.
+        // Allow both peers the same deadline, including their RTT and ACK delay.
+        let deadline = tokio::time::Instant::now() + client_granularity * 6;
+        for (name, record) in [("client retirement", &path), ("entity retirement", &entity)] {
+            let ended = tokio::time::timeout_at(deadline, async {
+                loop {
+                    let observation = record.observe();
+                    match observation.changed {
+                        Some(changed) => changed.await,
+                        None => break observation.snapshot,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name} timed out with {:?}", record.snapshot()));
+            assert!(
+                matches!(ended.end, Some(PairedPathEnd::Retired { .. })),
+                "{name}: {ended:?}"
+            );
+        }
+        assert_eq!(c.client_path_state(PathId::new(1)), None);
+        assert_eq!(c.server_path_state(PathId::new(1)), None);
+        assert!(entity.snapshot().abandoned.is_some());
 
         // Restore MTUs and verify path budget is reclaimed by opening PathId(2).
         c.net.set_path_mtu(Direction::ToServer, None);

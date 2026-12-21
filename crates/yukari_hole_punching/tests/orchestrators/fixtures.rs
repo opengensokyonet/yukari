@@ -88,9 +88,9 @@ use yukari_address::{
     published::PublishedCandidateAddresses,
 };
 use yukari_connection::{
-    NoAddressLink, OrchestratorPart, Part as YukariPart, YukariArgs, YukariOrchestratorChoices,
-    policy::AddressFilterPolicy, quota::ProbeQuotaConfig,
+    Part as YukariPart, YukariArgs, policy::AddressFilterPolicy, quota::ProbeQuotaConfig,
 };
+use yukari_hole_punching::NoAddressLink;
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
 pub const DEADLINE: Duration = Duration::from_secs(10);
@@ -163,69 +163,6 @@ impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoi
 }
 impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T> for BaseHost {}
 impl MultipathChoices for BaseHost {}
-
-pub struct SharedServerHost;
-
-impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T>
-    for SharedServerHost
-{
-    type ApplicationError = AppClose;
-}
-impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T>
-    for SharedServerHost
-{
-}
-impl MultipathChoices for SharedServerHost {}
-impl YukariOrchestratorChoices for SharedServerHost {
-    type AddressLink = MemoryLink<TokioClock>;
-    type PublishedCandidateAddresses =
-        yukari_address::shared::SharedAddressReader<MemoryLink<TokioClock>>;
-}
-
-pub struct SharedClientHost;
-
-impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T>
-    for SharedClientHost
-{
-    type ApplicationError = AppClose;
-}
-impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T>
-    for SharedClientHost
-{
-}
-impl MultipathChoices for SharedClientHost {}
-impl YukariOrchestratorChoices for SharedClientHost {
-    type AddressLink = MemoryLink<TokioClock>;
-    type LocalNetworkChanges = yukari_address::shared::SharedAddressReader<MemoryLink<TokioClock>>;
-    type ExternalAddressLookup =
-        yukari_address::shared::SharedAddressReader<MemoryLink<TokioClock>>;
-}
-
-pub struct StubServerHost;
-
-impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T>
-    for StubServerHost
-{
-    type ApplicationError = AppClose;
-}
-impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T>
-    for StubServerHost
-{
-}
-impl MultipathChoices for StubServerHost {}
-
-pub struct StubClientHost;
-
-impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T>
-    for StubClientHost
-{
-    type ApplicationError = AppClose;
-}
-impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T>
-    for StubClientHost
-{
-}
-impl MultipathChoices for StubClientHost {}
 
 #[derive(Clone, Default)]
 pub struct CountingAddressStub {
@@ -324,15 +261,6 @@ impl PublishedCandidateAddresses<NoAddressLink> for CountingAddressStub {
     }
 }
 
-impl YukariOrchestratorChoices for StubServerHost {
-    type PublishedCandidateAddresses = CountingAddressStub;
-}
-
-impl YukariOrchestratorChoices for StubClientHost {
-    type LocalNetworkChanges = CountingAddressStub;
-    type ExternalAddressLookup = CountingAddressStub;
-}
-
 pub type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
 
 pub type BaseServerChoices =
@@ -362,78 +290,6 @@ pub type BaseServer = AcceptingServer<
 pub type BaseClient = ConnectingClient<
     BaseClientComposition,
     BaseEndpointParts,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
-
-pub type BuiltinServerChoices = ServerConnectionChoices<
-    InMemory,
-    SharedServerHost,
-    ServerStarts,
-    AeadNewTokenIssuer<AwsLcBackend>,
->;
-pub type BuiltinClientChoices = ClientConnectionChoices<
-    InMemory,
-    SharedClientHost,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
-pub type BuiltinParts = List![v1::Part, mp::Part, YukariPart, OrchestratorPart];
-pub type BuiltinEndpointParts = List![
-    v1::Part,
-    PassThroughPart<mp::Part>,
-    PassThroughPart<YukariPart>,
-    PassThroughPart<OrchestratorPart>,
-];
-
-pub struct BuiltinServerComposition;
-pub struct BuiltinClientComposition;
-
-sakuya_connection::composition!(impl for BuiltinServerComposition: server BuiltinServerChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-sakuya_connection::composition!(impl for BuiltinClientComposition: client BuiltinClientChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-
-pub type BuiltinServer = AcceptingServer<
-    BuiltinServerComposition,
-    BuiltinEndpointParts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
->;
-pub type BuiltinClient = ConnectingClient<
-    BuiltinClientComposition,
-    BuiltinEndpointParts,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
-
-pub type StubServerChoices = ServerConnectionChoices<
-    InMemory,
-    StubServerHost,
-    ServerStarts,
-    AeadNewTokenIssuer<AwsLcBackend>,
->;
-pub type StubClientChoices =
-    ClientConnectionChoices<InMemory, StubClientHost, ClientStarts, ClientTokens, ContinueOnRetry>;
-
-pub struct StubServerComposition;
-pub struct StubClientComposition;
-
-sakuya_connection::composition!(impl for StubServerComposition: server StubServerChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-sakuya_connection::composition!(impl for StubClientComposition: client StubClientChoices, [v1::Part, mp::Part, yukari_connection::Part, yukari_connection::OrchestratorPart]);
-
-pub type StubServer = AcceptingServer<
-    StubServerComposition,
-    BuiltinEndpointParts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
-    LoadStatelessRetryPolicy,
->;
-pub type StubClient = ConnectingClient<
-    StubClientComposition,
-    BuiltinEndpointParts,
     ClientStarts,
     ClientTokens,
     ContinueOnRetry,

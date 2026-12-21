@@ -39,21 +39,17 @@ use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 use crate::{
     Part, YUKARI_AUTH,
     candidate_table::CandidateTable,
-    driver_state::{ClientPath, YukariMechanismEvent, YukariStateOf},
+    capabilities::operations::{
+        candidate_link_options, commit_client_pair_started_prechecked, deduplicate_socket_addrs,
+        validate_and_precheck_client_pair,
+    },
+    driver_state::{PairedPath, YukariStateOf},
     local_addr::LocalSocketAddr,
     negotiation::NegotiationState,
-    orchestrator::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo},
-    orchestrator_bridge::{
-        candidate_link_options, commit_client_pair_started_prechecked, deduplicate_socket_addrs,
-        step_client_orchestrator, validate_and_precheck_client_pair,
-    },
     pairing::{ClientPairingCore, RequestPairingReceiver},
     policy::AddressFilterPolicy,
     quota::{ProbeQuotaConfig, QuotaExhaustedError},
 };
-
-pub(crate) type TimedPairResult<T, P> =
-    Result<(PathId, InstantOf<T>), BeginPairAndProbeError<CloseCauseOf<T, P>>>;
 
 /// Probe budget at a single reading of the connection clock. A snapshot
 /// grants no reservation. Each submitted pairing checks the live budget.
@@ -118,8 +114,8 @@ pub type YukariClientCapNeeds<T, P> = SequentialNeeds<
     ],
 >;
 
-/// Symmetric capability for querying client-side Yukari state, stepping
-/// [`ClientOrchestrator`], and requesting path keepalive pings.
+/// Query client-side Yukari state, take a link beside a live one and
+/// request path keepalive pings.
 pub struct YukariClientCap<T, P>(PhantomData<fn() -> (T, P)>);
 
 /// Guard lent by [`YukariClientCap`].
@@ -192,7 +188,7 @@ where
     /// Returns the results of an accepted pairing until its logical path
     /// retires. A retained record stays readable after retirement or close.
     /// Unpaired paths, including the initial path, have no record.
-    pub fn client_path(&mut self, path_id: PathId) -> Option<ClientPath<InstantOf<T>>> {
+    pub fn client_path(&mut self, path_id: PathId) -> Option<PairedPath<InstantOf<T>>> {
         self.with_state(|state, _, _| state.client_path(path_id))
     }
 
@@ -271,15 +267,30 @@ where
         self.with_state(|state, _, _| state.has_observer_waker(waker))
     }
 
-    /// Returns `true` if any buffered [`YukariMechanismEvent`] is waiting to be
-    /// drained.
-    pub fn has_events(&mut self) -> bool {
-        self.with_state(|state, _, _| state.has_events())
-    }
-
-    /// Drains all buffered [`YukariMechanismEvent`]s in FIFO order.
-    pub fn drain_events(&mut self) -> Vec<YukariMechanismEvent> {
-        self.with_state(|state, _, _| state.drain_events())
+    /// Ask the first live entry at `local` for a link to `peer`, preserving
+    /// the entry's peer alternative. Returns no attempt if the local end is
+    /// absent, the peer is incompatible, or the link declines the request.
+    /// Poll the returned attempt outside the connection loan.
+    pub fn connect_beside(
+        &mut self,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Option<<T::Link as Link>::ConnectBeside>
+    where
+        <T::Link as Link>::Local: LocalSocketAddr,
+        <T::Link as Link>::Peer: nitori_hetero::sum::Sum + 'static,
+    {
+        self.steps
+            .reborrow()
+            .next(|links| {
+                let (_, entry) = links
+                    .iter()
+                    .find(|(_, entry)| entry.id().local.as_socket_addr() == Some(local))?;
+                super::operations::connect_beside(&entry.id().peer, peer, |addr| {
+                    entry.connect_beside(addr)
+                })
+            })
+            .0
     }
 
     /// Latest new acknowledgment on each logical path's current active
@@ -308,22 +319,6 @@ where
         .0
     }
 
-    /// Atomically drains pending events, feeds active-path `last_new_ack_at`
-    /// timestamps from the tree, and polls [`ClientOrchestrator::poll_actions`].
-    pub fn step_orchestrator(
-        &mut self,
-        orchestrator: &mut ClientOrchestrator<InstantOf<T>>,
-        locals: &[LocalSocketInfo],
-    ) -> Vec<ClientOrchestratorAction> {
-        let ack_times = self.active_ack_times();
-        self.with_state(|state, clock, _| {
-            let now = clock.now();
-            step_client_orchestrator(state, orchestrator, locals, ack_times, now, |at, by| {
-                clock.checked_add(at, by)
-            })
-        })
-    }
-
     /// Requests a keepalive `PING` on the active link path of `path`.
     ///
     /// Returns `true` if `path` is a tracked additional path and the ping was
@@ -342,20 +337,8 @@ where
         })
     }
 
-    /// Notifies `orchestrator` of a verified local network change using the
-    /// connection's current monotonic instant.
-    pub fn notify_local_network_change(
-        &mut self,
-        orchestrator: &mut ClientOrchestrator<InstantOf<T>>,
-    ) {
-        self.with_state(|_, clock, _| {
-            let now = clock.now();
-            orchestrator.on_local_network_change_with(now, |at, by| clock.checked_add(at, by));
-        });
-    }
-
     /// Refills the client probe token bucket immediately for a verified local
-    /// network change (for manual callers not driving [`ClientOrchestrator`]).
+    /// network change.
     pub fn refill_quota_on_network_change(&mut self) {
         self.with_state(|state, clock, _| {
             let now = clock.now();
@@ -511,8 +494,7 @@ where
         reachability: Reachability,
         generation: VarInt,
     ) -> Result<PathId, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
-        self.begin_pair_and_probe_timed(link, addresses, reachability, generation)
-            .map(|(path_id, _)| path_id)
+        self.begin_pair_with(link, addresses, reachability, generation, |_, id| id)
     }
 
     /// Performs [`Self::begin_pair_and_probe`] and takes a read-only record
@@ -528,23 +510,11 @@ where
         addresses: PairAddresses,
         reachability: Reachability,
         generation: VarInt,
-    ) -> Result<ClientPath<InstantOf<T>>, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
-        self.begin_pair_with(link, addresses, reachability, generation, |state, id, _| {
+    ) -> Result<PairedPath<InstantOf<T>>, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
+        self.begin_pair_with(link, addresses, reachability, generation, |state, id| {
             // The claim gives a fresh additional path ID. Commit records it
             // before this loan can process any path-ending request.
             state.client_path(id).expect("freshly committed pairing")
-        })
-    }
-
-    pub(crate) fn begin_pair_and_probe_timed(
-        self,
-        link: T::Link,
-        addresses: PairAddresses,
-        reachability: Reachability,
-        generation: VarInt,
-    ) -> TimedPairResult<T, P> {
-        self.begin_pair_with(link, addresses, reachability, generation, |_, id, now| {
-            (id, now)
         })
     }
 
@@ -554,7 +524,7 @@ where
         addresses: PairAddresses,
         reachability: Reachability,
         generation: VarInt,
-        result: impl FnOnce(&YukariStateOf<T>, PathId, InstantOf<T>) -> R,
+        result: impl FnOnce(&YukariStateOf<T>, PathId) -> R,
     ) -> Result<R, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
         let link_peer_addr = link.id().peer.as_socket_addr();
         let (prechecked, next) = self.steps.next(|list_pat![state, clock]| {
@@ -590,7 +560,7 @@ where
             if let Some(waker) = state.mark_control_pending() {
                 wake.wake::<Part>(YUKARI_AUTH, &waker);
             }
-            Ok(result(state, path_id, now))
+            Ok(result(state, path_id))
         })
         .0
     }

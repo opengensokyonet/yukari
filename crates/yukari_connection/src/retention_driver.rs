@@ -49,7 +49,7 @@ use sakuya_wire_v1::transport_error::TransportErrorCode;
 
 use crate::{
     Part,
-    driver_state::{ClientPathAbandonment, YukariStateOf, entity_path_status},
+    driver_state::{PathAbandonment, YukariStateOf, entity_path_status},
     error::ConnectionError,
     pairing::EntityPathStatus,
     sending::YukariControlPending,
@@ -167,7 +167,7 @@ where
     ) {
         state.on_path_validation_failed(
             key.0,
-            ClientPathAbandonment::ValidationFailed {
+            PathAbandonment::ValidationFailed {
                 at: clock.now(),
                 outcome,
             },
@@ -183,12 +183,12 @@ pub struct ObserveLinkPathStarted<T, P>(PhantomData<fn() -> (T, P)>);
 impl<T, P> Reaction<NodeStarted<kind::LinkPath<T, P>>> for ObserveLinkPathStarted<T, P>
 where
     T: Choices,
-    P: LogicalPathKeys + PartStarts<T, P> + 'static,
+    P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + 'static,
 {
-    type Needs = Mut<YukariStateOf<T>>;
+    type Needs = List![Ref<PathEntryKey<P>>, Mut<YukariStateOf<T>>];
 
-    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
-        state.on_link_path_started();
+    fn run<I: Pos>(list_pat![key, state]: View<'_, Self::Needs, I>, (): ()) {
+        state.on_link_path_started(key.0);
     }
 }
 
@@ -322,7 +322,7 @@ where
             .next()
             .and_then(|(_, table)| table.paths())
             .is_some_and(|paths| matches!(paths.target(key.0), PathIdStatus::Live(_)));
-        if state.entity().is_some() || is_live {
+        if is_live {
             state.on_local_path_abandoned(key.0, record.error(), clock.now());
         } else if let Some(client) = state.client_mut()
             && !client.pairing.is_abandoned(key.0)
@@ -447,8 +447,8 @@ where
 
     fn run<I: Pos>(list_pat![state, clock]: View<'_, Self::Needs, I>, (): ()) {
         state.close_client_paths(clock.now());
+        state.close_entity_probes(clock.now());
         state.wake_observers();
-        state.wake_probe();
     }
 }
 

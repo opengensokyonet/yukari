@@ -1,4 +1,4 @@
-//! A publisher can move between tasks and be cancelled while the connection stays open.
+//! An external driver can move between tasks and be cancelled while the connection stays open.
 
 use super::*;
 use nitori_driver::need::Cap;
@@ -29,6 +29,19 @@ fn poll_waiting(wait: Pin<&mut impl Future<Output = ()>>, woke: &Arc<Notify>) ->
         "pending observation lost its task"
     );
     weak
+}
+
+// No other task runs between either poll and the release observations.
+fn assert_released(driver: impl Future<Output = ()>) {
+    let mut driver = Box::pin(driver);
+    let woke = Arc::new(Notify::new());
+    let old = poll_waiting(driver.as_mut(), &woke);
+    let current = poll_waiting(driver.as_mut(), &woke);
+    assert!(old.upgrade().is_none(), "driver kept the replaced task");
+    drop(driver);
+    assert!(current.upgrade().is_none(), "driver kept the last task");
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(std::pin::pin!(woke.notified()).poll(&mut cx).is_pending());
 }
 
 #[test]
@@ -115,26 +128,29 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         let server_state = Rc::new(RefCell::new(half.accept().unwrap()));
         let server_conn = ConnectionHandle::new(server_state.clone());
 
-        // No other task runs between either poll and the release observations.
         let observe = |source: CountingAddressStub| {
-            let mut publisher = Box::pin(drive_entity_publisher::<_, NoAddressLink, _>(
+            assert_released(drive_entity_publisher::<_, NoAddressLink, _>(
                 server_conn.clone(),
                 source,
             ));
-            let woke = Arc::new(Notify::new());
-            let old = poll_waiting(publisher.as_mut(), &woke);
-            let current = poll_waiting(publisher.as_mut(), &woke);
-            assert!(old.upgrade().is_none(), "publisher kept the replaced task");
-            drop(publisher);
-            assert!(current.upgrade().is_none(), "publisher kept the last task");
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(std::pin::pin!(woke.notified()).poll(&mut cx).is_pending());
+        };
+        let client_source = CountingAddressStub::default();
+        let observe_client = || {
+            assert_released(drive_client_beside::<_, NoAddressLink, _, _>(
+                client_conn.clone(),
+                OrchestratorConfig::standard(),
+                client_source.clone(),
+                client_source.clone(),
+            ));
         };
 
         // Only negotiation can wake this publisher before the server driver starts.
         let source = CountingAddressStub::default();
         observe(source.clone());
+        assert_released(drive_entity_probes(server_conn.clone()));
         source.assert_untouched();
+        observe_client();
+        client_source.assert_untouched();
 
         tasks.push(tokio::task::spawn_local(async move {
             let _ = SharedConnectionDriver::new(server_state).await;
@@ -148,8 +164,12 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
 
         // The address wait returns Ready(None) without retaining a waker.
         observe(source.clone());
+        assert_released(drive_entity_probes(server_conn.clone()));
         assert!(source.total_visit_calls() > 0);
         assert_eq!(source.total_wait_calls(), 1);
+        observe_client();
+        assert!(client_source.total_visit_calls() > 0);
+        assert!(client_source.total_wait_calls() > 0);
 
         // Keep both drivers running. The close reaction runs when the
         // client driver processes the close request. Wait for the task's
