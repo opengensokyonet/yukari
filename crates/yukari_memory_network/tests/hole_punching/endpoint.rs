@@ -149,6 +149,7 @@ macro_rules! impl_v1_host {
             for $host
         {
             type ApplicationError = AppClose;
+            type Streams = super::Streams;
         }
         impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T>
             for $host

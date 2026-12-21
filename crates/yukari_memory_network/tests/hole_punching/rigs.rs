@@ -126,23 +126,17 @@ macro_rules! finish_rig_connect {
         .await
         .unwrap();
         let outgoing = outgoing.configure::<BaseClient>($client_cfg, target());
-        let sakuya_test_support::driving::SharedStart {
-            connection: client_state,
-            driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        let (client_state, client_ready) =
+            start_transport!(client, outgoing.start().unwrap(), $tasks);
         let client_conn = ConnectionHandle::new(client_state.clone());
-        $tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", $incoming.recv()).await else {
             panic!("server stopped accepting");
         };
         let configured = input.configure::<BaseServer>($server_cfg);
-        let sakuya_test_support::driving::SharedStart {
-            connection: server_state,
-            driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        let (server_state, server_ready) =
+            start_transport!(server, configured.start().unwrap(), $tasks);
         let server_conn = ConnectionHandle::new(server_state.clone());
-        $tasks.push(crate::host::spawn(server_work));
 
         (
             $incoming,
@@ -151,29 +145,27 @@ macro_rules! finish_rig_connect {
             client_state,
             server_conn,
             client_conn,
+            server_ready,
+            client_ready,
         )
     }};
 }
 
 macro_rules! finish_sides {
-    ($server_conn:expr, $client_conn:expr) => {{
+    ($server_conn:expr, $client_conn:expr, $server_ready:expr, $client_ready:expr, $tasks:expr) => {{
         within("client handshake", $client_conn.handshake_completed())
             .await
             .expect("client handshake completes");
         within("server handshake", $server_conn.handshake_completed())
             .await
             .expect("server handshake completes");
-        let client_layer = $client_conn
-            .established()
-            .await
-            .expect("client established");
-        let server_layer = $server_conn
-            .established()
-            .await
-            .expect("server established");
-        let server = spawn_side!($server_conn, server_layer);
-        let client = spawn_side!($client_conn, client_layer);
-        (server, client)
+        start_applications!(
+            $server_conn,
+            $client_conn,
+            $server_ready,
+            $client_ready,
+            $tasks
+        )
     }};
 }
 
@@ -271,7 +263,16 @@ impl ExternalRig {
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_1000_0000_0000));
 
-        let (incoming, client_handle, server_state, client_state, server_conn, client_conn) = finish_rig_connect!(
+        let (
+            incoming,
+            client_handle,
+            server_state,
+            client_state,
+            server_conn,
+            client_conn,
+            server_ready,
+            client_ready,
+        ) = finish_rig_connect!(
             server_endpoint,
             service,
             incoming,
@@ -319,7 +320,7 @@ impl ExternalRig {
             client_state,
             server_conn.clone(),
             client_conn.clone(),
-            finish_sides!(server_conn, client_conn),
+            finish_sides!(server_conn, client_conn, server_ready, client_ready, tasks),
             forwarder,
             incoming,
             client_handle,

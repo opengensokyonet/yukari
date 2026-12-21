@@ -22,6 +22,7 @@ use sakuya_connection::{
     },
     v1::{
         Choices,
+        packet_service::{Application, frame::WriteWith},
         send::{
             ExtensionWriterLoan, GatherPaths,
             pending_driver::{DriverContents, GatherWriterContent},
@@ -359,6 +360,32 @@ impl<I, Local> FrameSource for YukariControlSource<'_, I, Local> {
     }
 
     fn unfulfilled(&mut self, _: Self::Item<'_>, _: Unfulfilled) {}
+}
+
+// Keep the original control slot, packet position and summary recording.
+impl<'loan, 'slot, 'packet, T, P, A, D, W, Position, Pub, Paths, K>
+    WriteWith<
+        Application<A, D>,
+        ExtensionWriterLoan<'loan, Pub, &'slot mut YukariStateOf<T>, Paths, K>,
+        FrameSourceItemsOf<'_, Part>,
+        PacketForFrameSource<'packet, W, Position>,
+        Supplied<W, ClassOfSource, Position>,
+    > for WriteYukariControl<T, P>
+where
+    T: Choices,
+    P: PartPosition<Part> + 'static,
+    W: PacketWriting,
+    SummaryOf<W>: InjectSummary<YukariControlSummary, (PartIndex<P>, In<0>)>,
+    Position: PacketPosition,
+{
+    fn write_with(
+        loan: &mut ExtensionWriterLoan<'loan, Pub, &'slot mut YukariStateOf<T>, Paths, K>,
+        _: &mut Application<A, D>,
+        item: FrameSourceItemsOf<'_, Part>,
+        packet: PacketForFrameSource<'packet, W, Position>,
+    ) -> Supplied<W, ClassOfSource, Position> {
+        Self::run(loan, item, packet)
+    }
 }
 
 impl<'loan, 'slot, T, P, W, Position, Pub, Paths, K>

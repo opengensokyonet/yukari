@@ -16,7 +16,12 @@ use sakuya_connection::{
     kind::{self, ConnectionRequest},
     share::{LinkPathIdentifierOf, LogicalPathKeys},
     start::PartStarts,
-    v1::{Choices, close_request::DatagramAcceptance, common_choices::CommonSide},
+    v1::{
+        Choices,
+        close_request::DatagramAcceptance,
+        common_choices::CommonSide,
+        packet_service::{Application, frame::ReceiveWith},
+    },
 };
 use sakuya_connection_multipath::{MultipathChoices, paths::PathTableOf};
 use sakuya_wire::parts::{Alternative, PartsError};
@@ -52,6 +57,30 @@ where
         Clock<<T as ConnectionChoices>::Clock>,
         Requests<NodeRequest<kind::Connection<T, P>, kind::Connection<T, P>>>,
     ];
+}
+
+// Yukari controls use the same state and path table with either owner.
+impl<'f, T, P, A, D>
+    ReceiveWith<Application<A, D>, Frame, (&'f Facts<T, P>, bool), Result<(), ConnectionErrorOf<P>>>
+    for ReceiveYukariFrames<T, P>
+where
+    T: Choices,
+    P: LogicalPathKeys + ConnectionErrorsOf,
+    Self: DispatchRun<
+            FrameReceivers,
+            Frame,
+            (&'f Facts<T, P>, bool),
+            Result<(), ConnectionErrorOf<P>>,
+        >,
+{
+    fn receive_with<I: Pos>(
+        view: View<'_, Self::Needs, I>,
+        _: &mut Application<A, D>,
+        frame: Frame,
+        facts: (&'f Facts<T, P>, bool),
+    ) -> Result<(), ConnectionErrorOf<P>> {
+        Self::dispatch_run::<I>(view, frame, facts)
+    }
 }
 
 impl<T, P>
