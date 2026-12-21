@@ -70,7 +70,6 @@ pub use client::{
     YukariClientGuard, YukariClientPairCap, YukariClientPairCapNeeds, YukariClientPairGuard,
     YukariClientPosition,
 };
-pub(crate) use entity::entity_mutation_error;
 pub use entity::{EntityMutationError, YukariEntityCap, YukariEntityGuard};
 
 pub use probe::{

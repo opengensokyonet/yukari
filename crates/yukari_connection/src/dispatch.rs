@@ -32,10 +32,7 @@ use yukari_wire::frame::{Frame, FrameTypeValue};
 use crate::{
     Part,
     candidate_table::TableUpdate,
-    driver_state::{
-        MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, PendingProbe, YukariStateOf,
-        entity_path_status,
-    },
+    driver_state::{YukariStateOf, entity_path_status},
     error::ConnectionError,
     pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
 };
@@ -198,67 +195,20 @@ where
                     }
                     return Ok(());
                 }
-                if let Some(pending) = entity.pending_ready_pairs.get(&path_id) {
-                    if pending.addresses() != f.addresses() {
-                        return Err(map_protocol_err(
-                            PairPathProtocolError::ConflictingPairPath { path_id },
-                        ));
-                    }
-                    return Ok(());
-                }
-
                 if path_status == EntityPathStatus::UnusedOrPrepared
                     && !entity.started_paths.contains(&path_id)
                 {
-                    if entity
-                        .publish_table
-                        .lookup_current(f.addresses().entity())
-                        .is_none()
-                    {
-                        let action = entity
-                            .pairing
-                            .record_pair_without_active_probe(
-                                &f,
-                                path_status,
-                                &entity.publish_table,
-                            )
-                            .map_err(map_protocol_err)?;
-                        if let EntityPairAction::AbandonPath { path_id, error } = action {
-                            entity.insert_pending_abandon(path_id, error);
-                        }
-                    } else if entity.pending_ready_pairs.len() < MAX_PENDING_READY_PAIRS {
-                        entity.pending_ready_pairs.insert(path_id, f);
-                    } else {
-                        let _ = entity
-                            .pairing
-                            .record_pair_without_active_probe(
-                                &f,
-                                path_status,
-                                &entity.publish_table,
-                            )
-                            .map_err(map_protocol_err)?;
-                    }
+                    entity
+                        .defer_pair(&f, packet.at(), |at, by| clock.checked_add(at, by))
+                        .map_err(map_protocol_err)?;
                     return Ok(());
                 }
 
-                let action = if entity.pending_probes.len() >= MAX_PENDING_PROBES {
-                    entity.pairing.record_pair_without_active_probe(
-                        &f,
-                        path_status,
-                        &entity.publish_table,
-                    )
-                } else {
-                    entity.pairing.on_pair_path_with(
-                        &f,
-                        path_status,
-                        &entity.publish_table,
-                        &mut entity.quota,
-                        &entity.address_filter,
-                        packet.at(),
-                        |at, by| clock.checked_add(at, by),
-                    )
-                }
-                .map_err(map_protocol_err)?;
+                let action = entity
+                    .pair_on_ready_path(&f, path_status, packet.at(), |at, by| {
+                        clock.checked_add(at, by)
+                    })
+                    .map_err(map_protocol_err)?;
 
                 match action {
                     EntityPairAction::Ignore
@@ -276,10 +226,7 @@ where
                             entity.insert_pending_abandon(path_id, error);
                         }
                     }
-                    EntityPairAction::ActiveProbe { path_id, addresses } => {
-                        entity
-                            .pending_probes
-                            .push_back(PendingProbe::new(path_id, addresses));
+                    EntityPairAction::ActiveProbe { .. } => {
                         state.wake_observers();
                     }
                 }

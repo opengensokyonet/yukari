@@ -350,8 +350,10 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     entity
         .entity_mut()
         .unwrap()
-        .pending_ready_pairs
-        .insert(p1, frame1);
+        .defer_pair(&frame1, TestInstant::ZERO, |at, by| {
+            clock.checked_add(at, by)
+        })
+        .unwrap();
     assert_eq!(
         entity.on_logical_path_started(
             p1,
@@ -392,12 +394,11 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     assert!(!entity.on_opening_candidates_exhausted(p2, TestInstant(2)));
 
     // 4. prune_ended_entity_paths + on_local_path_abandoned + on_path_entry_ended.
-    let frame2 = PairPathFrame::new(VarIntField::shortest(p2), addrs);
     {
         let ent = entity.entity_mut().unwrap();
         ent.started_paths.insert(p2);
         ent.insert_pending_abandon(p2, CANDIDATE_ADDRESS_WITHDRAWN);
-        ent.pending_ready_pairs.insert(p2, frame2);
+        ent.pending_ready_pairs.insert(p2);
     }
     entity.on_local_path_abandoned(p2, PAIRING_REQUIRED, TestInstant(3));
     assert_eq!(
@@ -442,7 +443,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
             .record_pair_without_active_probe(&frame3, status, &ent.publish_table)
             .unwrap();
         ent.insert_pending_abandon(p3, CANDIDATE_ADDRESS_WITHDRAWN);
-        ent.pending_ready_pairs.insert(p3, frame3);
+        ent.pending_ready_pairs.insert(p3);
     }
     assert!(
         entity
@@ -624,4 +625,124 @@ fn pending_abandons_never_evict_withdrawn_pairs_across_70_unprepared_paths() {
         ),
         Some(CANDIDATE_ADDRESS_WITHDRAWN)
     );
+}
+
+#[test]
+fn immediate_and_deferred_pairs_at_pending_probe_limit_stay_passive_after_a_slot_opens() {
+    use super::MAX_PENDING_PROBES;
+    use crate::{pairing::EntityPairAction, publish_table::PublishedCandidate};
+    use yukari_wire::frame::pair_path::PairPathFrame;
+
+    let clock = TestClock::default();
+    let now = TestInstant::ZERO;
+    let addresses = PairAddresses::V4 {
+        entity: "198.51.100.10:443".parse().unwrap(),
+        client: "203.0.113.5:5000".parse().unwrap(),
+    };
+    let mut state = YukariState::new(YukariArgs::entity(
+        ProbeQuotaConfig::standard(),
+        AddressFilterPolicy::default(),
+    ));
+    state.finish_negotiation(
+        Role::Server,
+        NegotiationState::Enabled {
+            max_candidate_addresses: limit(1),
+        },
+        now,
+    );
+    let entity = state.entity_mut().unwrap();
+    entity
+        .publish_table
+        .set_slot(
+            VarInt::ZERO,
+            PublishedCandidate {
+                address: addresses.entity(),
+                reachability: Reachability::Punch,
+            },
+        )
+        .unwrap();
+    let initial = entity.quota.available_bytes(&clock, now);
+    let status = EntityPathStatus::UnusedOrPrepared;
+    let checked_add = |at, by| clock.checked_add(at, by);
+    let frame = |id| PairPathFrame::new(VarIntField::shortest(PathId::new(id)), addresses);
+    let capacity = u32::try_from(MAX_PENDING_PROBES).unwrap();
+    // Admit the deferred pairing while space remains, then fill the queue.
+    let deferred = frame(capacity + 2);
+    let deferred_id = deferred.path_id().get();
+    entity.defer_pair(&deferred, now, checked_add).unwrap();
+    assert!(entity.pending_ready_pairs.contains(&deferred_id));
+    for id in 1..=capacity {
+        assert_eq!(
+            entity.pair_on_ready_path(&frame(id), status, now, checked_add),
+            Ok(EntityPairAction::ActiveProbe {
+                path_id: PathId::new(id),
+                addresses
+            })
+        );
+    }
+    assert_eq!(entity.pending_probes.len(), MAX_PENDING_PROBES);
+    assert_eq!(entity.quota.available_bytes(&clock, now), initial);
+
+    let immediate = frame(capacity + 1);
+    assert_eq!(
+        entity.pair_on_ready_path(&immediate, status, now, checked_add),
+        Ok(EntityPairAction::AcceptWithoutActiveProbe {
+            path_id: immediate.path_id().get()
+        })
+    );
+    assert_eq!(
+        state.on_logical_path_started(deferred_id, status, now, checked_add),
+        None
+    );
+    let entity = state.entity_mut().unwrap();
+    assert_eq!(entity.pending_probes.len(), MAX_PENDING_PROBES);
+    for overflow in [immediate, deferred] {
+        let path_id = overflow.path_id().get();
+        assert_eq!(entity.pairing.seen_addresses(path_id), Some(addresses));
+        assert!(
+            entity
+                .pending_probes
+                .iter()
+                .all(|probe| probe.request.path_id() != path_id)
+        );
+    }
+    assert_eq!(entity.quota.available_bytes(&clock, now), initial);
+
+    // A full queue on receipt also fixes the decision when the slot
+    // becomes available *before* the deferred path starts.
+    let late = frame(capacity + 4);
+    let late_id = late.path_id().get();
+    entity.defer_pair(&late, now, checked_add).unwrap();
+    assert!(!entity.pending_ready_pairs.contains(&late_id));
+    assert_eq!(entity.pairing.seen_addresses(late_id), Some(addresses));
+    state.on_link_path_started(PathId::new(1));
+    assert_eq!(
+        state.on_logical_path_started(late_id, status, now, checked_add),
+        None
+    );
+    let entity = state.entity_mut().unwrap();
+    for duplicate in [immediate, deferred, late] {
+        assert_eq!(
+            entity.pair_on_ready_path(&duplicate, status, now, checked_add),
+            Ok(EntityPairAction::Ignore)
+        );
+    }
+    assert_eq!(entity.pending_probes.len(), MAX_PENDING_PROBES - 1);
+
+    let fresh = frame(capacity + 3);
+    let next = fresh.path_id().get();
+    entity.defer_pair(&fresh, now, checked_add).unwrap();
+    assert_eq!(
+        state.on_logical_path_started(next, status, now, checked_add),
+        None
+    );
+    let entity = state.entity_mut().unwrap();
+    assert_eq!(entity.pending_probes.len(), MAX_PENDING_PROBES);
+    assert!(
+        entity
+            .pending_probes
+            .iter()
+            .any(|probe| probe.request.path_id() == next)
+    );
+    assert_eq!(entity.quota.available_bytes(&clock, now), initial);
 }

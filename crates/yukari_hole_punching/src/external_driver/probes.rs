@@ -171,6 +171,24 @@ enum State<F, L> {
     Failed,
 }
 
+fn same_wire_address(a: SocketAddr, b: SocketAddr) -> bool {
+    a.ip() == b.ip() && a.port() == b.port()
+}
+
+// Match PublishTable::sync_desired, including first entry on ties.
+// Keep the local end intact for link selection.
+fn consider_candidate(
+    best: &mut Option<(CandidateKind, Option<SocketAddr>)>,
+    entity: SocketAddr,
+    address: SocketAddr,
+    kind: CandidateKind,
+    local: Option<SocketAddr>,
+) {
+    if same_wire_address(entity, address) && best.is_none_or(|(current, _)| kind < current) {
+        *best = Some((kind, local));
+    }
+}
+
 async fn drive<S, AL, K, F, E>(
     handle: &ConnectionHandle<S>,
     published: impl PublishedCandidateAddresses<AL>,
@@ -185,7 +203,7 @@ async fn drive<S, AL, K, F, E>(
     let mut attempts: Vec<Attempt<S, K, F>> = Vec::new();
     let mut source_open = true;
     'refresh: loop {
-        let Some(Some((requests, mut changed))) = with_open_entity(handle, |guard| {
+        let Some(Some((requests, mut changed))) = with_open_entity(handle, |guard, _| {
             if matches!(guard.negotiation(), Some(NegotiationState::Disabled)) {
                 return None;
             }
@@ -203,13 +221,14 @@ async fn drive<S, AL, K, F, E>(
         // as a suspended one, even if the mapping changed inside its poll.
         let mut candidates = vec![None; requests.len()];
         let version = published.visit_published_candidates(|candidate| {
-            // Match PublishTable::sync_desired, including first entry on ties.
             for (request, best) in requests.iter().zip(&mut candidates) {
-                if request.addresses().entity() == *candidate.address()
-                    && best.is_none_or(|(kind, _)| candidate.kind() < kind)
-                {
-                    *best = Some((candidate.kind(), candidate.local().copied()));
-                }
+                consider_candidate(
+                    best,
+                    request.addresses().entity(),
+                    *candidate.address(),
+                    candidate.kind(),
+                    candidate.local().copied(),
+                );
             }
         });
         let local_end = |candidate| match candidate {
@@ -244,7 +263,11 @@ async fn drive<S, AL, K, F, E>(
                 if matches!(active.state, State::Ready(_))
                     && let State::Ready(link) = core::mem::replace(&mut active.state, State::Failed)
                     && link.id().local.as_socket_addr() == Some(local)
-                    && link.id().peer.as_socket_addr() == Some(request.addresses().client())
+                    && link
+                        .id()
+                        .peer
+                        .as_socket_addr()
+                        .is_some_and(|peer| same_wire_address(peer, request.addresses().client()))
                 {
                     handle.lend_connection::<ProbeCap<S>, (), _>(|loan| {
                         if let ConnectionLoan::Live(guard) = loan {
@@ -297,4 +320,22 @@ async fn drive<S, AL, K, F, E>(
         })
         .await;
     }
+}
+
+#[test]
+fn wire_candidate_selects_the_original_scoped_local_end() {
+    use core::net::SocketAddrV6;
+    let entity = "[2001:db8::1]:443".parse().unwrap();
+    let address = SocketAddr::V6(SocketAddrV6::new("2001:db8::1".parse().unwrap(), 443, 9, 4));
+    let local = SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 8443, 7, 5));
+    let mut best = None;
+    consider_candidate(
+        &mut best,
+        entity,
+        address,
+        CandidateKind::Punch,
+        Some(local),
+    );
+    consider_candidate(&mut best, entity, entity, CandidateKind::Punch, None);
+    assert_eq!(best, Some((CandidateKind::Punch, Some(local))));
 }

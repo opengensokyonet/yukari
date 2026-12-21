@@ -306,6 +306,8 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
         tasks.push(tokio::task::spawn_local(drive_entity_publisher(
             server_conn.clone(),
             server_table.reader.clone(),
+            server_table.reader.clone(),
+            core::time::Duration::from_secs(10),
         )));
         tasks.push(tokio::task::spawn_local(drive_client_beside(
             client_conn.clone(),

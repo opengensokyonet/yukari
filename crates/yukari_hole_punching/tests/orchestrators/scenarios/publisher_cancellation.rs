@@ -132,6 +132,8 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
             assert_released(drive_entity_publisher::<_, NoAddressLink, _>(
                 server_conn.clone(),
                 source,
+                (),
+                core::time::Duration::from_secs(10),
             ));
         };
         let client_source = CountingAddressStub::default();

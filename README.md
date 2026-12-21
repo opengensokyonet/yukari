@@ -22,8 +22,8 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 
 Add `yukari_connection::Part` to a multipath QUIC composition. Keep the connection and its handshake running while the host polls the [hole-punching futures](crates/yukari_hole_punching/src/external_driver.rs) through connection handles.
 
-- On the client, use `drive_client_beside` to request new links alongside existing ones, or pass your own link provider to `drive_client_orchestrator`. To also try addresses from new bindings, supply your local address list to `drive_client_with_locals`.
-- On the entity, run `drive_entity_publisher` and `drive_entity_probes` concurrently. Give each a reader of the published addresses. Use `drive_entity_probes_with` to obtain links through your own provider. The host owns the mapping from advertised addresses to local endpoints and must arrange for replies to reach the connection.
+- On the client, use `drive_client_beside` to request new links alongside existing ones, or pass your own link provider to `drive_client_orchestrator`. To try new bindings, give `drive_client_with_locals` a callback that fills a list of local addresses in preference order and returns a future for the next list change. A fixed list can return `core::future::pending()`. Changing the list does not refill probe quota.
+- On the entity, run `drive_entity_publisher` and `drive_entity_probes` concurrently. Give each a reader of the published addresses. The publisher also takes a local network change source and a withdrawal delay. It withholds punch candidates during prolonged quota shortages and restores them from the latest source when quota recovers. Use `drive_entity_probes_with` to obtain links through your own provider. The host owns the mapping from advertised addresses to local endpoints and must arrange for replies to reach the connection.
 
 Custom policies use the same [connection capabilities](crates/yukari_connection/src/capabilities.rs). The connection checks each submitted pairing against current state and available quota. Each observer can retain its own path results.
 

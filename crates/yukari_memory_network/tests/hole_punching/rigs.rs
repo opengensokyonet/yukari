@@ -290,6 +290,8 @@ impl ExternalRig {
         tasks.push(tokio::task::spawn_local(drive_entity_publisher(
             server_conn.clone(),
             server_table.reader.clone(),
+            server_table.reader.clone(),
+            core::time::Duration::from_secs(10),
         )));
         if use_binding {
             let connect_handle = Rc::clone(&client_handle);

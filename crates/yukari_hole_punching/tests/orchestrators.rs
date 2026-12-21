@@ -6,7 +6,6 @@
 mod orchestrators {
     #[macro_use]
     pub mod fixtures;
-    mod probe_cancellation;
     pub mod scenarios;
 }
 

@@ -45,8 +45,12 @@ fn queued() -> YukariState<TestInstant> {
         )
         .unwrap();
     entity
-        .pending_ready_pairs
-        .insert(id, PairPathFrame::new(VarIntField::shortest(id), addresses));
+        .defer_pair(
+            &PairPathFrame::new(VarIntField::shortest(id), addresses),
+            TestInstant::ZERO,
+            |at, by| Some(at + by),
+        )
+        .unwrap();
     assert!(
         state
             .on_logical_path_started(
@@ -206,4 +210,94 @@ fn retirement_and_driver_drop_resolve_every_remaining_subscription() {
             )
         ));
     }
+}
+
+#[test]
+fn delayed_path_start_cannot_upgrade_or_revive_a_passive_pair() {
+    use crate::{pairing::EntityPairAction, test_support::TestClock};
+
+    let now = TestInstant::ZERO;
+    let add = |at: TestInstant, by| Some(at + by);
+    let status = EntityPathStatus::UnusedOrPrepared;
+    let mut state = queued();
+    let addresses = read(&state).addresses();
+    state.on_link_path_started(PathId::new(1));
+    let candidate = |reachability| PublishedCandidate {
+        address: addresses.entity(),
+        reachability,
+    };
+    let publish = |state: &mut YukariState<TestInstant>, kind| {
+        state
+            .entity_mut()
+            .unwrap()
+            .publish_table
+            .set_slot(VarInt::ZERO, candidate(kind))
+            .unwrap();
+        state.publication_changed();
+    };
+    let frame = |id| PairPathFrame::new(VarIntField::shortest(PathId::new(id)), addresses);
+    let defer = |state: &mut YukariState<TestInstant>, id| {
+        state
+            .entity_mut()
+            .unwrap()
+            .defer_pair(&frame(id), now, add)
+            .unwrap();
+    };
+
+    let assert_passive = |state: &mut YukariState<TestInstant>, id| {
+        assert_eq!(
+            state.on_logical_path_started(PathId::new(id), status, now, add),
+            None
+        );
+        let entity = state.entity_mut().unwrap();
+        assert_eq!(
+            entity.pair_on_ready_path(&frame(id), status, now, add),
+            Ok(EntityPairAction::Ignore)
+        );
+        assert!(entity.pending_probes.is_empty());
+    };
+
+    // A later upgrade to Punch cannot turn the original passive pair active.
+    publish(&mut state, Reachability::Open);
+    defer(&mut state, 2);
+    publish(&mut state, Reachability::Punch);
+    assert_passive(&mut state, 2);
+
+    defer(&mut state, 3);
+    assert!(
+        state
+            .entity()
+            .unwrap()
+            .pending_ready_pairs
+            .contains(&PathId::new(3))
+    );
+    state
+        .entity_mut()
+        .unwrap()
+        .publish_table
+        .withdraw_slot(VarInt::ZERO)
+        .unwrap();
+    state.publication_changed();
+    publish(&mut state, Reachability::Punch);
+
+    assert_passive(&mut state, 3);
+
+    // Recovery before path start cannot revive a pair received without quota.
+    let clock = TestClock::default();
+    let entity = state.entity_mut().unwrap();
+    while entity.quota.try_charge_entity(&clock, now).is_ok() {}
+    defer(&mut state, 4);
+    state
+        .entity_mut()
+        .unwrap()
+        .quota
+        .refill_on_local_network_change(now);
+
+    assert_passive(&mut state, 4);
+    defer(&mut state, 5);
+    assert_eq!(
+        state.on_logical_path_started(PathId::new(5), status, now, add),
+        None
+    );
+    assert_eq!(read(&state).path_id(), PathId::new(5));
 }

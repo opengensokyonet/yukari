@@ -359,12 +359,16 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
     Lc: FnMut(SocketAddr, SocketAddr) -> Fut,
     Fut: Future<Output = Result<LinkOf<S>, Err>>,
 {
-    drive_client_with_locals::<S, AL, _, _, _, _, _>(
+    drive_client_with_locals::<S, AL, _, _, _, _, _, _>(
         handle.clone(),
         config,
         network_changes,
         external_lookup,
-        move || lend_client_open(&handle, |guard| guard.local_addresses()).unwrap_or_default(),
+        move |locals| {
+            *locals =
+                lend_client_open(&handle, |guard| guard.local_addresses()).unwrap_or_default();
+            core::future::pending()
+        },
         connect,
     )
     .await;
@@ -372,27 +376,30 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 
 /// Drive pairing with host-selected local addresses, including new bindings.
 ///
-/// `local_addresses` supplies the current addresses in preference order.
-/// Signal changes through `network_changes` after updating this list. Only
-/// report actual local network changes there, as these can replenish quota.
+/// `local_addresses` fills an empty list in preference order and returns a
+/// wait for the next list change. Subscribe with the read so changes before
+/// the first poll are retained. For a fixed list return [`core::future::pending`].
+/// Updating this list only triggers reselection. Report real network changes
+/// separately through `network_changes` as these can replenish quota.
 /// `external_lookup` supplies observations for each local address independently.
 ///
 /// Both callbacks run outside connection loans. The host must arrange for
 /// replies on returned links to reach this connection and keep the selected
 /// local end consistent with its external observations. A changed selection
 /// cancels the outstanding request. A mismatched link follows failure backoff.
-pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err>(
+pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
     handle: ConnectionHandle<S>,
     config: OrchestratorConfig,
     network_changes: N,
     external_lookup: E,
-    mut local_addresses: impl FnMut() -> Vec<SocketAddr>,
+    mut local_addresses: impl FnMut(&mut Vec<SocketAddr>) -> Changed,
     mut connect: Lc,
 ) where
     S: SharedConnection<Composition: YukariClientAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,
+    Changed: Future<Output = ()>,
     Lc: FnMut(SocketAddr, SocketAddr) -> Fut,
     Fut: Future<Output = Result<LinkOf<S>, Err>>,
 {
@@ -421,7 +428,8 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err>(
         else {
             return;
         };
-        let local_addrs = local_addresses();
+        let mut local_addrs = Vec::new();
+        let mut local_change = pin!(local_addresses(&mut local_addrs));
         if !with_client_clock(&handle, |clock, now| {
             if network_changed {
                 orchestrator.on_local_network_change_with(now, |at, by| clock.checked_add(at, by));
@@ -532,11 +540,21 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err>(
                 Some(None) => continue 'refresh,
                 Some(Some(wait)) => wait,
             };
+            // A completed link also has to pass the latest host selection.
+            // A provider may have changed the list during observation lookup.
+            if connecting
+                .as_ref()
+                .is_some_and(|p| matches!(p.request, LinkRequest::Connected(_)))
+                && poll_fn(|cx| Poll::Ready(local_change.as_mut().poll(cx).is_ready())).await
+            {
+                continue 'refresh;
+            }
             let changes = wait_client_triggers::<AL, _, _, _>(
                 &network_changes,
                 seen_epoch,
                 &external_lookup,
                 &collected.versions,
+                local_change.as_mut(),
                 sleep,
                 observer,
             );
@@ -548,8 +566,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err>(
             // while returning a link. Never commit an obsolete selection.
             if network_changes.network_epoch() != seen_epoch
                 || collected.versions.iter().any(|(address, version)| {
-                    *address == pair.local
-                        && external_lookup.observation_version(address) != *version
+                    external_lookup.observation_version(address) != *version
                 })
             {
                 connecting = Some(pair);
@@ -711,61 +728,5 @@ where
     CollectedExternalAddresses { locals, versions }
 }
 
-/// Waits for any client orchestrator wakeup source: connection close/event/waker,
-/// local network epoch advance, external observation change, or timer deadline.
-async fn wait_client_triggers<AL, N, E, Sleep>(
-    network_changes: &N,
-    seen_epoch: u64,
-    external_lookup: &E,
-    ext_versions: &[(SocketAddr, u64)],
-    sleep: Option<Sleep>,
-    mut observer: ObserverChanged,
-) where
-    AL: Link<Local = SocketAddr, Peer = SocketAddr>,
-    N: LocalNetworkChanges,
-    E: ExternalAddressLookup<AL>,
-    Sleep: Future<Output = ()>,
-{
-    let mut net_fut = pin!(Some(network_changes.wait_network_change(seen_epoch)));
-    let mut ext_futs: Vec<Option<Pin<Box<E::WaitChange<'_>>>>> = ext_versions
-        .iter()
-        .map(|(local, ver)| Some(Box::pin(external_lookup.wait_external_change(local, *ver))))
-        .collect();
-    let mut sleep_fut = pin!(sleep);
-
-    poll_fn(|cx| {
-        if Pin::new(&mut observer).poll(cx).is_ready() {
-            return Poll::Ready(());
-        }
-
-        if let Some(fut) = net_fut.as_mut().as_pin_mut()
-            && let Poll::Ready(changed) = fut.poll(cx)
-        {
-            net_fut.set(None);
-            if changed.is_some() {
-                return Poll::Ready(());
-            }
-        }
-
-        for slot in &mut ext_futs {
-            if let Some(fut) = slot.as_mut()
-                && let Poll::Ready(changed) = fut.as_mut().poll(cx)
-            {
-                *slot = None;
-                if changed.is_some() {
-                    return Poll::Ready(());
-                }
-            }
-        }
-
-        if let Some(fut) = sleep_fut.as_mut().as_pin_mut()
-            && fut.poll(cx).is_ready()
-        {
-            sleep_fut.set(None);
-            return Poll::Ready(());
-        }
-
-        Poll::Pending
-    })
-    .await
-}
+mod changes;
+use changes::wait_client_triggers;

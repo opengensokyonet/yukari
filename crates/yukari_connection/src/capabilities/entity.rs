@@ -6,11 +6,11 @@ use core::{marker::PhantomData, task::Waker};
 use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
-    need::{Cap, Mut, Pos, View},
+    need::{Cap, Clock, LentClock, Mut, Pos, View},
     nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
-    clock::InstantOf,
+    clock::{ConnectionChoices, InstantOf},
     connection_driver::FindPartRetained,
     share::LogicalPathKeys,
     start::PartStarts,
@@ -26,7 +26,7 @@ use snafu::{ResultExt as _, Snafu};
 
 use crate::{
     Part, YUKARI_AUTH,
-    capabilities::{EntityProbe, PairedPath},
+    capabilities::{EntityProbe, PairedPath, ProbeQuotaSnapshot},
     driver_state::YukariStateOf,
     negotiation::NegotiationState,
     pairing::RequestPairingSender,
@@ -54,16 +54,17 @@ pub struct YukariEntityCap<T, P>(PhantomData<fn() -> (T, P)>);
 /// Guard lent by [`YukariEntityCap`].
 pub struct YukariEntityGuard<
     'a,
-    T: Choices<Side: ServerSideTypes>,
+    T: Choices<Side: ServerSideTypes, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 > {
     state: &'a mut YukariStateOf<T>,
+    clock: &'a LentClock<T::Clock>,
     wake: WakeNormal<'a, T, P>,
 }
 
 impl<T, P> YukariEntityGuard<'_, T, P>
 where
-    T: Choices<Side: ServerSideTypes>,
+    T: Choices<Side: ServerSideTypes, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn wake_if_pending(&mut self) {
@@ -78,6 +79,35 @@ where
     /// negotiation is still pending.
     pub fn negotiation(&self) -> Option<NegotiationState> {
         self.state.negotiation_state()
+    }
+
+    /// Read the current probe balance, prepayment and refill schedule.
+    /// This does not reserve any quota. Recheck after a timed refill.
+    pub fn probe_quota(&self) -> Option<ProbeQuotaSnapshot<InstantOf<T>>> {
+        Some(super::operations::quota_snapshot(
+            &self.state.entity()?.quota,
+            self.clock,
+        ))
+    }
+
+    /// Advances on every accepted probe and explicit local network refill.
+    /// Compare epochs alongside balance snapshots to distinguish separate
+    /// shortages even if notifications coalesce. This counter wraps. Timed
+    /// refills use the schedule in the snapshot and do not advance the epoch.
+    pub fn probe_quota_epoch(&self) -> Option<u64> {
+        Some(self.state.entity()?.quota_epoch)
+    }
+
+    /// Replenish the probe bucket only on a verified local network change.
+    /// Peer frames and observed external addresses must not trigger this.
+    pub fn refill_quota_on_network_change(&mut self) {
+        if let Some(entity) = self.state.entity_mut() {
+            entity
+                .quota
+                .refill_on_local_network_change(self.clock.now());
+            entity.quota_epoch = entity.quota_epoch.wrapping_add(1);
+            self.state.wake_observers();
+        }
     }
 
     /// Snapshot of active probes still needed by this connection. No request
@@ -141,9 +171,24 @@ where
         &mut self,
         desired: &[PublishedCandidate],
     ) -> Result<(), EntityMutationError> {
-        crate::capabilities::operations::sync_entity_desired(self.state, desired)?;
-        self.state.publication_changed();
-        self.wake_if_pending();
+        self.update_publication(|table| table.sync_desired(desired))
+    }
+
+    fn update_publication(
+        &mut self,
+        update: impl FnOnce(&mut PublishTable) -> Result<(), PublishSlotError>,
+    ) -> Result<(), EntityMutationError> {
+        let table = &mut self
+            .state
+            .entity_mut()
+            .ok_or(EntityMutationError::NotEnabled)?
+            .publish_table;
+        let before = table.revision();
+        update(table).context(entity_mutation_error::PublishSnafu)?;
+        if table.revision() != before {
+            self.state.publication_changed();
+            self.wake_if_pending();
+        }
         Ok(())
     }
 
@@ -159,17 +204,7 @@ where
         index: VarInt,
         candidate: PublishedCandidate,
     ) -> Result<(), EntityMutationError> {
-        let entity = self
-            .state
-            .entity_mut()
-            .ok_or(EntityMutationError::NotEnabled)?;
-        entity
-            .publish_table
-            .set_slot(index, candidate)
-            .context(entity_mutation_error::PublishSnafu)?;
-        self.state.publication_changed();
-        self.wake_if_pending();
-        Ok(())
+        self.update_publication(|table| table.set_slot(index, candidate))
     }
 
     /// Withdraws candidate slot `index` and schedules transmission if the slot
@@ -180,17 +215,7 @@ where
     /// Returns [`EntityMutationError`] if Yukari is not enabled as an entity,
     /// `index >= peer_limit`, or generation counters are exhausted.
     pub fn withdraw_slot(&mut self, index: VarInt) -> Result<(), EntityMutationError> {
-        let entity = self
-            .state
-            .entity_mut()
-            .ok_or(EntityMutationError::NotEnabled)?;
-        entity
-            .publish_table
-            .withdraw_slot(index)
-            .context(entity_mutation_error::PublishSnafu)?;
-        self.state.publication_changed();
-        self.wake_if_pending();
-        Ok(())
+        self.update_publication(|table| table.withdraw_slot(index))
     }
 
     /// Escalates the entity's `REQUEST_PAIRING` requirement (`false` for
@@ -206,8 +231,12 @@ where
             .state
             .entity_mut()
             .ok_or(EntityMutationError::NotEnabled)?;
+        let before = entity.request_pairing;
         entity.request_pairing.request(required);
-        self.wake_if_pending();
+        if entity.request_pairing != before {
+            self.state.wake_observers();
+            self.wake_if_pending();
+        }
         Ok(())
     }
 
@@ -222,25 +251,29 @@ where
 
 impl<T, P> Capability for YukariEntityCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes>,
+    T: Choices<Side: ServerSideTypes, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
-    type Needs = List![Mut<YukariStateOf<T>>, Cap<WakeNormalCap<T, P>>];
+    type Needs = List![
+        Mut<YukariStateOf<T>>,
+        Cap<WakeNormalCap<T, P>>,
+        Clock<<T as ConnectionChoices>::Clock>
+    ];
     type Object<'a, I: Pos> = YukariEntityGuard<'a, T, P>;
 
     fn assemble<'a, I: Pos>(
-        list_pat![state, wake]: View<'a, Self::Needs, I>,
+        list_pat![state, wake, clock]: View<'a, Self::Needs, I>,
     ) -> Self::Object<'a, I> {
-        YukariEntityGuard { state, wake }
+        YukariEntityGuard { state, wake, clock }
     }
 }
 
 impl<T, P> AuthorizedCapability for YukariEntityCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes>,
+    T: Choices<Side: ServerSideTypes, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
-        list![YUKARI_AUTH, ()]
+        list![YUKARI_AUTH, (), ()]
     }
 }

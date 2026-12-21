@@ -115,6 +115,7 @@ impl PeerRecvGate {
 
 #[derive(Clone, Debug)]
 enum BlockedConnectBeside {
+    None,
     Pending {
         peer: SocketAddr,
         polled: Arc<AtomicBool>,

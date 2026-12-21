@@ -14,6 +14,11 @@ use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
 use crate::candidate_table::SlotIndexOutOfRangeError;
 
+/// The wire carries neither IPv6 flow information nor a local scope ID.
+pub(crate) fn wire_address(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip(), address.port())
+}
+
 /// Maps [`CandidateKind`] from `yukari_address` to wire [`Reachability`].
 pub const fn reachability_from_candidate_kind(kind: CandidateKind) -> Reachability {
     match kind {
@@ -92,6 +97,11 @@ impl PublishTable {
         }
     }
 
+    /// Changes only when the published content changes, including withdrawal.
+    pub(crate) fn revision(&self) -> u64 {
+        self.next_generation
+    }
+
     #[cfg(test)]
     fn set_next_generation_for_test(&mut self, next: u64) {
         self.next_generation = next;
@@ -140,9 +150,10 @@ impl PublishTable {
     pub fn set_slot(
         &mut self,
         index: VarInt,
-        candidate: PublishedCandidate,
+        mut candidate: PublishedCandidate,
     ) -> Result<(), PublishSlotError> {
         let idx = self.check_index(index)?;
+        candidate.address = wire_address(candidate.address);
         if self.slots.get(&idx).and_then(|s| s.candidate.as_ref()) == Some(&candidate) {
             return Ok(());
         }
@@ -202,17 +213,18 @@ impl PublishTable {
     /// Returns [`PublishSlotError::GenerationExhausted`] if the monotonic
     /// generation counter reaches `VarInt::MAX`.
     pub fn sync_desired(&mut self, desired: &[PublishedCandidate]) -> Result<(), PublishSlotError> {
-        // Deduplicate by SocketAddr keeping best Reachability (Relay < Open < Punch).
+        // Deduplicate by IP and port keeping best Reachability (Relay < Open < Punch).
         let mut deduped: Vec<PublishedCandidate> = Vec::new();
         let mut addr_index: BTreeMap<SocketAddr, usize> = BTreeMap::new();
-        for item in desired {
+        for mut item in desired.iter().cloned() {
+            item.address = wire_address(item.address);
             if let Some(&pos) = addr_index.get(&item.address) {
                 if item.reachability < deduped[pos].reachability {
-                    deduped[pos] = item.clone();
+                    deduped[pos] = item;
                 }
             } else {
                 addr_index.insert(item.address, deduped.len());
-                deduped.push(item.clone());
+                deduped.push(item);
             }
         }
 
@@ -437,6 +449,7 @@ impl PublishTable {
     /// If multiple slots currently advertise `address`, returns the entry with
     /// the best reachability (`Relay < Open < Punch`).
     pub fn lookup_current(&self, address: SocketAddr) -> Option<&PublishedCandidate> {
+        let address = wire_address(address);
         let mut best: Option<&PublishedCandidate> = None;
         for slot in self.slots.values() {
             let Some(candidate) = slot.candidate.as_ref() else {

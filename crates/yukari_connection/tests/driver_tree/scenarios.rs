@@ -621,3 +621,76 @@ fn close_pairing_required_closes_with_pairing_required_code() {
         h.shut_down().await;
     });
 }
+
+#[test]
+fn entity_observers_follow_publication_and_pairing_changes_without_pending_probes() {
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let candidate = PublishedCandidate {
+            address: h.server_addr,
+            reachability: Reachability::Punch,
+        };
+        let waiting = || h.lend_entity(|g| g.observer_changed());
+        let epoch = || h.lend_entity(|g| g.observer_epoch());
+        let client_wait = h.lend_client(|g| g.observer_changed());
+        h.lend_client(|g| g.refill_quota_on_network_change());
+        within("another client task refilled quota", client_wait).await;
+        let entity_wait = waiting();
+        let quota_epoch = h.lend_entity(|g| g.probe_quota_epoch().unwrap());
+        h.lend_entity(|g| g.refill_quota_on_network_change());
+        within("another entity task refilled quota", entity_wait).await;
+        assert_ne!(
+            h.lend_entity(|g| g.probe_quota_epoch().unwrap()),
+            quota_epoch
+        );
+        let cancelled = Arc::new(PathWake::default());
+        let current = Arc::new(PathWake::default());
+        let mut old = waiting();
+        let mut listener = waiting();
+        for (wait, task) in [(&mut old, &cancelled), (&mut listener, &current)] {
+            let waker = Waker::from(Arc::clone(task));
+            assert!(
+                Pin::new(wait)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        drop(old);
+        let another = waiting();
+        h.lend_entity(|g| g.sync_desired(core::slice::from_ref(&candidate)))
+            .unwrap();
+        assert!(current.0.load(Ordering::Relaxed));
+        assert!(!cancelled.0.load(Ordering::Relaxed));
+        within("first publication", listener).await;
+        within("second subscriber sees publication", another).await;
+
+        let changed = waiting();
+        let before = epoch();
+        h.lend_entity(|g| {
+            assert!(g.pending_probes().is_empty());
+            g.sync_desired(core::slice::from_ref(&candidate)).unwrap();
+            g.set_slot(VarInt::ZERO, candidate.clone()).unwrap();
+        });
+        assert_eq!(epoch(), before);
+        h.lend_entity(|g| g.withdraw_slot(VarInt::ZERO)).unwrap();
+        within("withdrawal without a probe", changed).await;
+        let changed = waiting();
+        let before = epoch();
+        h.lend_entity(|g| g.withdraw_slot(VarInt::ZERO)).unwrap();
+        assert_eq!(epoch(), before);
+        h.lend_entity(|g| g.set_slot(VarInt::ZERO, candidate))
+            .unwrap();
+        within("republished slot", changed).await;
+
+        for required in [false, true] {
+            let changed = waiting();
+            h.lend_entity(|g| g.request_pairing(required)).unwrap();
+            within("pairing requirement increased", changed).await;
+            let before = epoch();
+            h.lend_entity(|g| g.request_pairing(false)).unwrap();
+            h.lend_entity(|g| g.request_pairing(required)).unwrap();
+            assert_eq!(epoch(), before);
+        }
+        h.shut_down().await;
+    });
+}

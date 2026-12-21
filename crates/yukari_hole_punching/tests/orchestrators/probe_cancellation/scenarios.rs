@@ -1,7 +1,14 @@
 use super::*;
 use sakuya_connection::prelude::{AwaitHandshake as _, CloseConnection as _};
+use yukari_address::shared::OpenAddress;
+use yukari_connection::{
+    YukariArgs,
+    policy::AddressFilterPolicy,
+    quota::{ProbeQuotaConfig, ReachabilityReserve},
+};
+use yukari_hole_punching::external_driver::drive_entity_publisher;
 
-use crate::orchestrators::fixtures::{attach_client_source, auxiliary_peer};
+use crate::orchestrators::fixtures::{assert_live_source, attach_client_source, auxiliary_peer};
 
 #[test]
 fn n_m2_entity_active_probe_cancels_pending_connect_on_client_packet_arrival() {
@@ -23,8 +30,43 @@ fn close_cancels_a_pending_probe_link_and_completes_observers() {
     entity_probes(FirstProbe::Close);
 }
 
+#[test]
+fn network_change_restores_current_punch_candidates_after_withdrawal() {
+    entity_probes(FirstProbe::Exhaust(Recovery::NetworkChange));
+}
+
+#[test]
+fn timed_refill_restores_current_punch_candidates_after_withdrawal() {
+    entity_probes(FirstProbe::Exhaust(Recovery::Refill));
+}
+
+async fn expect_candidates(
+    read: impl Fn() -> HashSet<(SocketAddr, Reachability)>,
+    expected: &HashSet<(SocketAddr, Reachability)>,
+) {
+    let deadline = tokio::time::Instant::now() + crate::orchestrators::fixtures::DEADLINE;
+    loop {
+        let actual = read();
+        if &actual == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected {expected:?}, last saw {actual:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Recovery {
+    NetworkChange,
+    Refill,
+}
+
 #[derive(Clone, Copy)]
 enum FirstProbe {
+    Exhaust(Recovery),
     Close,
     Failed,
     Pending,
@@ -49,6 +91,7 @@ fn entity_probes(first: FirstProbe) {
         let server_binding = GatedBinding {
             inner: net.bind(server_addr),
             blocked: match first {
+                FirstProbe::Exhaust(_) => BlockedConnectBeside::None,
                 FirstProbe::Pending | FirstProbe::Close => BlockedConnectBeside::Pending {
                     peer: client_addr_2,
                     polled: Arc::clone(&blocked_polled),
@@ -63,6 +106,20 @@ fn entity_probes(first: FirstProbe) {
             gate: Arc::clone(&gate),
         };
 
+        let entity = if matches!(first, FirstProbe::Exhaust(_)) {
+            let charge = ProbeQuotaConfig::standard().prepaid_per_probe();
+            let quota = ProbeQuotaConfig::new(
+                charge,
+                charge,
+                Duration::from_secs(2),
+                charge,
+                ReachabilityReserve::new(0, 0, 0).unwrap(),
+            )
+            .unwrap();
+            YukariArgs::entity(quota, AddressFilterPolicy::default())
+        } else {
+            standard_entity_yukari()
+        };
         let server_cfg = ServerConnectionConfig::new(
             ServerStarts,
             ServerCryptoReceiveCapacities {
@@ -73,7 +130,7 @@ fn entity_probes(first: FirstProbe) {
             list![
                 v1_config!(PendingServerChoices, Parts),
                 multipath_args(true),
-                standard_entity_yukari(),
+                entity,
             ],
         )
         .unwrap();
@@ -211,6 +268,7 @@ fn entity_probes(first: FirstProbe) {
             .unwrap();
         tasks.push(spawn_binding_driver(driver_2));
         attach_client_source(&client_state, &handle_2).await;
+        assert_live_source(&client_conn, client_addr_2);
         let link_2 = within("link 2", handle_2.connect_link(server_addr))
             .await
             .unwrap()
@@ -281,6 +339,104 @@ fn entity_probes(first: FirstProbe) {
             panic!("a read must not consume the request");
         };
         drop(cancelled);
+        if let FirstProbe::Exhaust(recovery) = first {
+            const DELAY: Duration = Duration::from_millis(100);
+            let relay = (addr("198.51.100.2:443"), Reachability::Relay);
+            let open = (addr("198.51.100.3:443"), Reachability::Open);
+            let original = (server_addr, Reachability::Punch);
+            let replacement = (addr("198.51.100.4:443"), Reachability::Punch);
+            let candidates = || {
+                client_conn.lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(
+                    |loan| {
+                        let ConnectionLoan::Live(mut g) = loan else {
+                            panic!("client ended");
+                        };
+                        g.candidates()
+                            .unwrap()
+                            .effective_candidates()
+                            .into_iter()
+                            .map(|entry| (entry.address, entry.reachability))
+                            .collect::<HashSet<_>>()
+                    },
+                )
+            };
+            let quota = || {
+                server_conn
+                    .lend_connection::<Cap<YukariEntityCap<PendingServerChoices, Parts>>, (), _>(
+                        |loan| {
+                            let ConnectionLoan::Live(g) = loan else {
+                                panic!("server ended");
+                            };
+                            g.probe_quota().unwrap()
+                        },
+                    )
+            };
+            table.writer.set_relay_addresses([relay.0]);
+            table.writer.set_open_addresses([OpenAddress {
+                address: open.0,
+                local: None,
+            }]);
+            tasks.push(tokio::task::spawn_local(drive_entity_publisher(
+                server_conn.clone(),
+                table.reader.clone(),
+                table.reader.clone(),
+                DELAY,
+            )));
+            let initial = HashSet::from([original, relay, open]);
+            expect_candidates(candidates, &initial).await;
+            let full = quota();
+            assert_eq!(full.available_bytes, full.config.prepaid_per_probe());
+            tasks.push(tokio::task::spawn_local(drive_entity_probes(
+                server_conn.clone(),
+                table.reader.clone(),
+            )));
+            within("entity commits the only probe", wait).await;
+            assert!(matches!(
+                first_request.observe(),
+                EntityProbeObservation::Decided(EntityProbeOutcome::Started { .. })
+            ));
+            let empty = quota();
+            assert_eq!(empty.available_bytes, 0);
+            let refill = empty.next_refill_at.unwrap();
+            tokio::time::sleep(DELAY / 2).await;
+            assert_eq!(candidates(), initial);
+            let retained = HashSet::from([relay, open]);
+            expect_candidates(candidates, &retained).await;
+            let withdrawn = quota();
+            assert!(withdrawn.observed_at - empty.observed_at >= DELAY);
+            assert_eq!(withdrawn.available_bytes, 0);
+
+            table.writer.set_local_punch_addresses([LocalPunchAddress {
+                address: replacement.0,
+                local: server_addr,
+            }]);
+            tokio::time::sleep(DELAY).await;
+            assert_eq!(candidates(), retained);
+            assert!(quota().observed_at < refill);
+            if let Recovery::NetworkChange = recovery {
+                table.writer.notify_network_change();
+            }
+            let restored = HashSet::from([replacement, relay, open]);
+            expect_candidates(candidates, &restored).await;
+            let recovered = quota();
+            assert_eq!(recovered.available_bytes, full.available_bytes);
+            match recovery {
+                Recovery::NetworkChange => assert!(recovered.observed_at < refill),
+                Recovery::Refill => assert!(recovered.observed_at >= refill),
+            }
+
+            client_conn.close(AppClose(0));
+            let _ = within("client closed on shutdown", client_conn.closed()).await;
+            drop((incoming, client_handle));
+            server_endpoint.close();
+            client_endpoint.close();
+            for task in tasks {
+                within("driver task ended after recovery", task)
+                    .await
+                    .unwrap();
+            }
+            return;
+        }
         if let FirstProbe::Pending = first {
             // A host connector can consult the connection. Replacing only
             // the local mapping cancels the old wait without settling the request.
@@ -396,6 +552,7 @@ fn entity_probes(first: FirstProbe) {
         )));
 
         match first {
+            FirstProbe::Exhaust(_) => unreachable!(),
             FirstProbe::Pending | FirstProbe::Close => {
                 wait_until("server polls pending connect_beside for PathId(1)", || {
                     blocked_polled.load(Ordering::Acquire)
@@ -517,7 +674,7 @@ fn entity_probes(first: FirstProbe) {
                 assert_eq!(attempts.lock().unwrap().len(), 2);
                 gate.release(client_addr_2);
             }
-            FirstProbe::Close => unreachable!(),
+            FirstProbe::Close | FirstProbe::Exhaust(_) => unreachable!(),
         }
         gate.release(client_addr_3);
 

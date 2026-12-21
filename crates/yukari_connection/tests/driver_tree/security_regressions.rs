@@ -585,6 +585,15 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
         .unwrap()
         .link()
         .clone();
+        let quota_epoch = || {
+            c.server_conn.lend_connection::<Inspect, (), _>(|loan| {
+                let ConnectionLoan::Live(g) = loan else {
+                    panic!("server ended")
+                };
+                g.probe_quota_epoch().unwrap()
+            })
+        };
+        let before = quota_epoch();
         let submit = |request: &_, link| {
             c.server_conn.lend_connection::<Submit, (), _>(|loan| {
                 let ConnectionLoan::Live(g) = loan else {
@@ -598,6 +607,7 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
             Err(StartEntityProbeError::LinkMismatch)
         ));
         assert_eq!(pending().len(), 2);
+        assert_eq!(quota_epoch(), before);
         assert_eq!(
             submit(first, first_link.clone()).unwrap().path_id(),
             first.path_id()
@@ -606,6 +616,8 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
             submit(first, first_link.clone()),
             Err(StartEntityProbeError::Stale)
         ));
+        let charged = quota_epoch();
+        assert_ne!(charged, before);
         // A wrong target cannot resolve a request even with an empty bucket.
         assert!(matches!(
             submit(second, first_link),
@@ -634,6 +646,7 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
             c.server_path_state(second.path_id()),
             Some(PathState::Prepared)
         );
+        assert_eq!(quota_epoch(), charged);
         within("quota decision", changed).await;
         drop((new, handles));
         c.shut_down(true).await;

@@ -23,6 +23,7 @@ use sakuya_wire_v1::{role::Role, transport_error::TransportErrorCode};
 use yukari_wire::{
     error::CANDIDATE_ADDRESS_WITHDRAWN,
     frame::{pair_path::PairPathFrame, request_pairing::RequestPairingFrame},
+    reachability::Reachability,
     transport_parameter::MaxCandidateAddresses,
 };
 
@@ -32,7 +33,7 @@ use crate::{
     negotiation::NegotiationState,
     pairing::{
         ClientPairingCore, EntityPairAction, EntityPairingCore, EntityPathStatus,
-        RequestPairingReceiver, RequestPairingSender,
+        PairPathProtocolError, RequestPairingReceiver, RequestPairingSender,
     },
     policy::AddressFilterPolicy,
     publish_table::{OutboundCandidateFrame, PublishTable},
@@ -85,14 +86,91 @@ pub(crate) struct EntityMechanismState<I> {
     pub(crate) request_pairing: RequestPairingSender,
     pub(crate) quota: ProbeTokenBucket<I>,
     pub(crate) address_filter: AddressFilterPolicy,
+    pub(crate) quota_epoch: u64,
     pub(crate) pending_abandons: BTreeMap<PathId, TransportErrorCode>,
-    pub(crate) pending_ready_pairs: BTreeMap<PathId, PairPathFrame>,
+    pending_ready_pairs: BTreeSet<PathId>,
     pub(crate) pending_probes: VecDeque<PendingProbe<I>>,
     pub(crate) probe_paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) started_paths: BTreeSet<PathId>,
 }
 
 impl<I> EntityMechanismState<I> {
+    // Decide eligibility at receipt. Only the path ID needs to wait: the
+    // pairing core already holds the addresses and rejects conflicting frames.
+    pub(crate) fn defer_pair(
+        &mut self,
+        frame: &PairPathFrame,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<(), PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let status = EntityPathStatus::UnusedOrPrepared;
+        let action = if self.pending_ready_pairs.len() >= MAX_PENDING_READY_PAIRS {
+            self.pairing
+                .record_pair_without_active_probe(frame, status, &self.publish_table)?
+        } else {
+            self.receive_pair(frame, status, now, checked_add)?
+        };
+        match action {
+            EntityPairAction::ActiveProbe { path_id, .. } => {
+                self.pending_ready_pairs.insert(path_id);
+            }
+            EntityPairAction::AbandonPath { path_id, error } => {
+                self.insert_pending_abandon(path_id, error)
+            }
+            EntityPairAction::Ignore | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn receive_pair(
+        &mut self,
+        frame: &PairPathFrame,
+        status: EntityPathStatus,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction, PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        if self.pending_probes.len() >= MAX_PENDING_PROBES {
+            return self.pairing.record_pair_without_active_probe(
+                frame,
+                status,
+                &self.publish_table,
+            );
+        }
+        self.pairing.on_pair_path_with(
+            frame,
+            status,
+            &self.publish_table,
+            &mut self.quota,
+            &self.address_filter,
+            now,
+            checked_add,
+        )
+    }
+
+    pub(crate) fn pair_on_ready_path(
+        &mut self,
+        frame: &PairPathFrame,
+        status: EntityPathStatus,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction, PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let action = self.receive_pair(frame, status, now, checked_add)?;
+        if let EntityPairAction::ActiveProbe { path_id, addresses } = action {
+            self.pending_probes
+                .push_back(PendingProbe::new(path_id, addresses));
+        }
+        Ok(action)
+    }
+
     pub(crate) fn insert_pending_abandon(&mut self, path_id: PathId, error: TransportErrorCode) {
         self.pending_abandons.insert(path_id, error);
     }
@@ -126,7 +204,7 @@ pub struct YukariState<I> {
 
 mod entity_probe;
 mod paired_path;
-pub(crate) use entity_probe::PendingProbe;
+use entity_probe::PendingProbe;
 pub use entity_probe::{EntityProbe, EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
 mod observation;
 pub use observation::ObserverChanged;
@@ -260,8 +338,9 @@ impl<I> YukariState<I> {
                             request_pairing: RequestPairingSender::new(),
                             quota: ProbeTokenBucket::new(args.quota(), now),
                             address_filter: args.address_filter(),
+                            quota_epoch: 0,
                             pending_abandons: BTreeMap::new(),
-                            pending_ready_pairs: BTreeMap::new(),
+                            pending_ready_pairs: BTreeSet::new(),
                             pending_probes: VecDeque::new(),
                             probe_paths: BTreeMap::new(),
                             started_paths: BTreeSet::new(),
@@ -332,7 +411,7 @@ impl<I> YukariState<I> {
         entity.pending_abandons.retain(|&path_id, _| {
             !matches!(status_of(path_id), PathIdStatus::Held | PathIdStatus::Ended)
         });
-        entity.pending_ready_pairs.retain(|&path_id, _| {
+        entity.pending_ready_pairs.retain(|&path_id| {
             !matches!(status_of(path_id), PathIdStatus::Held | PathIdStatus::Ended)
         });
         let before = entity.pending_probes.len();
@@ -624,46 +703,26 @@ impl<I> YukariState<I> {
             entity.pending_ready_pairs.remove(&path_id);
             return Some(error);
         }
-        let Some(pending) = entity.pending_ready_pairs.remove(&path_id) else {
-            if let Some(addrs) = entity.pairing.seen_addresses(path_id)
-                && entity
-                    .publish_table
-                    .lookup_current(addrs.entity())
-                    .is_none()
-            {
-                return Some(CANDIDATE_ADDRESS_WITHDRAWN);
-            }
-            return None;
+        let deferred = entity.pending_ready_pairs.remove(&path_id);
+        let addresses = entity.pairing.seen_addresses(path_id)?;
+        let Some(candidate) = entity.publish_table.lookup_current(addresses.entity()) else {
+            return Some(CANDIDATE_ADDRESS_WITHDRAWN);
         };
-        let action = if entity.pending_probes.len() >= MAX_PENDING_PROBES {
-            entity.pairing.record_pair_without_active_probe(
-                &pending,
-                current_status,
-                &entity.publish_table,
-            )
-        } else {
-            entity.pairing.on_pair_path_with(
-                &pending,
-                current_status,
-                &entity.publish_table,
-                &mut entity.quota,
-                &entity.address_filter,
-                now,
-                checked_add,
-            )
-        };
-        match action {
-            Ok(EntityPairAction::AbandonPath { error, .. }) => Some(error),
-            Ok(EntityPairAction::ActiveProbe { path_id, addresses }) => {
-                entity
-                    .pending_probes
-                    .push_back(PendingProbe::new(path_id, addresses));
-                self.wake_observers();
-                None
-            }
-            Ok(EntityPairAction::Ignore | EntityPairAction::AcceptWithoutActiveProbe { .. })
-            | Err(_) => None,
+        if deferred
+            && current_status == EntityPathStatus::UnusedOrPrepared
+            && candidate.reachability == Reachability::Punch
+            && entity.pending_probes.len() < MAX_PENDING_PROBES
+            && entity
+                .quota
+                .check_charge_entity_with(now, checked_add)
+                .is_ok()
+        {
+            entity
+                .pending_probes
+                .push_back(PendingProbe::new(path_id, addresses));
+            self.wake_observers();
         }
+        None
     }
 
     pub(crate) fn on_path_retired(&mut self, path_id: PathId, at: I) {

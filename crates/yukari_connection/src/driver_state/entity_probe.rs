@@ -203,18 +203,23 @@ impl<I> YukariState<I> {
         let Some(entity) = self.entity_mut() else {
             return;
         };
-        let mut removed = false;
+        // Re-publishing an address cannot revive a previously withdrawn
+        // pairing, including one whose logical path has not started yet.
+        entity.pending_ready_pairs.retain(|id| {
+            entity
+                .pairing
+                .seen_addresses(*id)
+                .and_then(|pair| entity.publish_table.lookup_current(pair.entity()))
+                .is_some_and(|candidate| candidate.reachability == Reachability::Punch)
+        });
         for i in (0..entity.pending_probes.len()).rev() {
             if !entity.matches_publication(&entity.pending_probes[i].request)
                 && let Some(probe) = entity.pending_probes.remove(i)
             {
                 probe.cancel(EntityProbeOutcome::PublicationChanged);
-                removed = true;
             }
         }
-        if removed {
-            self.wake_observers();
-        }
+        self.wake_observers();
     }
 
     pub(crate) fn finish_probe(

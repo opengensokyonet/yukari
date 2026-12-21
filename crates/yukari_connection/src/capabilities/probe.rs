@@ -1,5 +1,6 @@
 //! Short loans for observing an entity probe's link choices and submitting it.
 
+use crate::publish_table::wire_address;
 use core::{marker::PhantomData, net::SocketAddr};
 use nitori_driver::{
     capability::Capability,
@@ -200,7 +201,9 @@ where
     {
         let id = probe.path_id();
         let at = self.pending(probe).ok_or(StartEntityProbeError::Stale)?;
-        if link.id().peer.as_socket_addr() != Some(probe.addresses().client()) {
+        if link.id().peer.as_socket_addr().map(wire_address)
+            != Some(wire_address(probe.addresses().client()))
+        {
             return Err(StartEntityProbeError::LinkMismatch);
         }
         let (checked, next) = self.steps.next(|list_pat![_closing, state, clock]| {
@@ -228,11 +231,9 @@ where
         let path = PairedPath::new(id, probe.addresses().entity());
         next.next(|state| {
             // No other charge can intervene during this connection loan.
-            let charged = state
-                .entity_mut()
-                .expect("claimed entity probe")
-                .quota
-                .commit_entity_charge();
+            let entity = state.entity_mut().expect("claimed entity probe");
+            let charged = entity.quota.commit_entity_charge();
+            entity.quota_epoch = entity.quota_epoch.wrapping_add(1);
             debug_assert_eq!(charged.bytes(), prepaid);
             let recorded = state.finish_probe(
                 probe,

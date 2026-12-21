@@ -197,15 +197,10 @@ where
     /// observation never changes its balance or its refill schedule.
     pub fn probe_quota(&mut self) -> Option<ProbeQuotaSnapshot<InstantOf<T>>> {
         self.with_state(|state, clock, _| {
-            let mut quota = state.client()?.quota.clone();
-            let observed_at = clock.now();
-            Some(ProbeQuotaSnapshot {
-                observed_at,
-                available_bytes: quota
-                    .available_bytes_with(observed_at, |at, by| clock.checked_add(at, by)),
-                config: *quota.config(),
-                next_refill_at: quota.next_refill_at_with(|at, by| clock.checked_add(at, by)),
-            })
+            Some(super::operations::quota_snapshot(
+                &state.client()?.quota,
+                clock,
+            ))
         })
     }
 
@@ -344,6 +339,7 @@ where
             let now = clock.now();
             if let Some(client) = state.client_mut() {
                 client.quota.refill_on_local_network_change(now);
+                state.wake_observers();
             }
         });
     }

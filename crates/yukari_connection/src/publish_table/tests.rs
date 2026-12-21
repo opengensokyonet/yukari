@@ -262,3 +262,37 @@ fn spurious_loss_followed_by_delayed_ack_syncs_slot_without_retransmission() {
     assert!(!table.has_pending_frames());
     assert_eq!(table.peek_pending_frame(), None);
 }
+
+#[test]
+fn ipv6_publication_uses_only_ip_and_port() {
+    let mut table = PublishTable::new(limit(2));
+    let wire = cand("[2001:db8::1]:443", Reachability::Open);
+    let scoped = PublishedCandidate {
+        address: SocketAddr::V6(core::net::SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            443,
+            12,
+            3,
+        )),
+        reachability: Reachability::Open,
+    };
+    table.set_slot(VarInt::ZERO, scoped.clone()).unwrap();
+    assert_eq!(table.lookup_current(wire.address), Some(&wire));
+    assert_eq!(table.lookup_current(scoped.address), Some(&wire));
+    let revision = table.revision();
+    table.take_pending_frame().unwrap();
+    table.set_slot(VarInt::ZERO, wire.clone()).unwrap();
+    table
+        .sync_desired(&[
+            PublishedCandidate {
+                reachability: Reachability::Punch,
+                ..wire.clone()
+            },
+            scoped,
+        ])
+        .unwrap();
+    assert_eq!(table.active_count(), 1);
+    assert_eq!(table.lookup_current(wire.address), Some(&wire));
+    assert_eq!(table.revision(), revision);
+    assert!(!table.has_pending_frames());
+}

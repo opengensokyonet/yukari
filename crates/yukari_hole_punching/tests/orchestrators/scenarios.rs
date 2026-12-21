@@ -138,6 +138,7 @@ fn beside_existing_link_pairs_keeps_alive_and_abandons_after_consent_timeout() {
 }
 
 mod client_retry;
+mod local_changes;
 mod pending_connect;
 mod publisher_cancellation;
 
@@ -289,6 +290,8 @@ fn drive_case(connector: Connector) {
         let entity_task = tokio::task::spawn_local(drive_entity_publisher(
             server_conn.clone(),
             server_table.reader.clone(),
+            server_table.reader.clone(),
+            core::time::Duration::from_secs(10),
         ));
         let attempts = Rc::new(RefCell::new(Vec::<Instant>::new()));
         // The memory binding reaches any IPv4 peer. Loopback is filtered
@@ -304,47 +307,36 @@ fn drive_case(connector: Connector) {
         });
         let source = Rc::new(client_table.writer.register_source());
         let new_local = addr("192.0.2.2:50001");
+        let selection = local_changes::Selection::new();
         let client_orch_task = if new_binding {
             let (handle, driver) = client_endpoint
                 .add_connect_only_binding(net.bind(new_local), BindingDeclarations::default())
                 .unwrap();
             tasks.push(spawn_binding_driver(driver));
             let handle = Rc::new(handle);
-            // The host exposes this binding only after the initial handshake.
-            let locals = Rc::new(RefCell::new(Vec::new()));
-            let available = Rc::clone(&locals);
-            let queried = Rc::new(std::cell::Cell::new(false));
-            let queried_by_host = Rc::clone(&queried);
-            let task = tokio::task::spawn_local(drive_client_with_locals(
+            let choices = selection.clone();
+            let attempts = selection.clone();
+            tokio::task::spawn_local(drive_client_with_locals(
                 client_conn.clone(),
                 OrchestratorConfig::standard(),
                 client_table.reader.clone(),
                 client_table.reader.clone(),
-                move || {
-                    queried_by_host.set(true);
-                    available.borrow().clone()
-                },
+                move |locals| choices.read(locals),
                 move |local, peer| {
-                    assert_eq!(local, new_local);
                     let handle = Rc::clone(&handle);
+                    let attempts = attempts.clone();
                     async move {
+                        if local == client_addr {
+                            attempts.block().await;
+                        }
+                        assert_eq!(local, new_local);
                         handle.connect_link(peer).await.map(|outgoing| {
                             assert_eq!(outgoing.link().id().local, Sum1::V0(new_local));
                             outgoing.link().clone()
                         })
                     }
                 },
-            ));
-            within(
-                "handshake before new local",
-                client_conn.handshake_completed(),
-            )
-            .await
-            .unwrap();
-            wait_until("initial local lookup", || queried.get()).await;
-            locals.borrow_mut().push(new_local);
-            client_table.writer.notify_network_change();
-            task
+            ))
         } else if beside {
             tokio::task::spawn_local(drive_client_beside(
                 client_conn.clone(),
@@ -427,6 +419,7 @@ fn drive_case(connector: Connector) {
                     address: server_addr_2,
                     local: server_addr_2,
                 }]);
+            selection.replace_pending(client_addr, new_local).await;
             let path = PathId::new(1);
             wait_until("host-selected binding opens a direct path", || {
                 path_state(&client_state, path) == Some(PathState::Open)
@@ -434,6 +427,7 @@ fn drive_case(connector: Connector) {
             })
             .await;
             assert!(!net.sent_to(new_local).is_empty());
+            selection.verify_quota(&client_conn).await;
             assert_eq!(
                 path_state(&client_state, PathId::ZERO),
                 Some(PathState::Open)
@@ -629,6 +623,8 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 tokio::task::spawn_local(drive_entity_publisher::<_, NoAddressLink, _>(
                     server_conn.clone(),
                     server_stub.clone(),
+                    server_stub.clone(),
+                    core::time::Duration::from_secs(10),
                 ));
             let client_task = if beside {
                 tokio::task::spawn_local(drive_client_beside::<_, NoAddressLink, _, _>(

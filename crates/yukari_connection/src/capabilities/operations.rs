@@ -11,13 +11,11 @@ use snafu::ResultExt as _;
 use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 
 use crate::{
-    capabilities::{
-        BeginPairAndProbeError, EntityMutationError, begin_pair_and_probe_error,
-        entity_mutation_error,
-    },
+    capabilities::{BeginPairAndProbeError, ProbeQuotaSnapshot, begin_pair_and_probe_error},
     driver_state::YukariState,
     policy::AddressFilterPolicy,
-    publish_table::PublishedCandidate,
+    publish_table::wire_address,
+    quota::ProbeTokenBucket,
 };
 
 /// Ask for a link to a pairing address using the current link's kind of
@@ -32,6 +30,21 @@ pub(crate) fn connect_beside<Peer: Sum + 'static, Attempt: Future>(
     connect(peer)
 }
 
+pub(super) fn quota_snapshot<C: nitori_clock::MonotonicClock>(
+    quota: &ProbeTokenBucket<C::Instant>,
+    clock: &nitori_driver::need::LentClock<C>,
+) -> ProbeQuotaSnapshot<C::Instant> {
+    let mut quota = quota.clone();
+    let observed_at = clock.now();
+    ProbeQuotaSnapshot {
+        observed_at,
+        available_bytes: quota
+            .available_bytes_with(observed_at, |at, by| clock.checked_add(at, by)),
+        config: *quota.config(),
+        next_refill_at: quota.next_refill_at_with(|at, by| clock.checked_add(at, by)),
+    }
+}
+
 /// Deduplicates socket addresses while preserving first-seen order.
 pub(crate) fn deduplicate_socket_addrs(
     addrs: impl IntoIterator<Item = SocketAddr>,
@@ -43,6 +56,16 @@ pub(crate) fn deduplicate_socket_addrs(
         }
     }
     out
+}
+
+fn wire_pair(addresses: PairAddresses) -> PairAddresses {
+    match addresses {
+        PairAddresses::V4 { .. } => addresses,
+        PairAddresses::V6 { entity, client } => PairAddresses::V6 {
+            entity: core::net::SocketAddrV6::new(*entity.ip(), entity.port(), 0, 0),
+            client: core::net::SocketAddrV6::new(*client.ip(), client.port(), 0, 0),
+        },
+    }
 }
 
 /// Validates candidate, address-filter, withdrawn-block, and link-peer
@@ -63,7 +86,8 @@ where
     let Some(client) = state.client_mut() else {
         return Err(BeginPairAndProbeError::NotEnabled);
     };
-    if link_peer_addr != Some(addresses.entity()) {
+    let addresses = wire_pair(addresses);
+    if link_peer_addr.map(wire_address) != Some(addresses.entity()) {
         return Err(BeginPairAndProbeError::LinkPeerMismatch {
             expected: addresses.entity(),
         });
@@ -138,6 +162,7 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
         debug_assert!(false, "prechecked client pair state must remain enabled");
         return;
     };
+    let addresses = wire_pair(addresses);
     let result = client.pairing.begin_pair_with(
         path_id,
         addresses,
@@ -154,20 +179,6 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
     if result.is_ok() {
         state.record_client_pair_started(path_id, addresses.entity());
     }
-}
-
-/// Synchronizes the entity publish table toward `desired` and returns whether
-/// outbound Yukari control frames are now pending.
-pub(crate) fn sync_entity_desired<I>(
-    state: &mut YukariState<I>,
-    desired: &[PublishedCandidate],
-) -> Result<bool, EntityMutationError> {
-    let entity = state.entity_mut().ok_or(EntityMutationError::NotEnabled)?;
-    entity
-        .publish_table
-        .sync_desired(desired)
-        .context(entity_mutation_error::PublishSnafu)?;
-    Ok(state.has_pending_control())
 }
 
 #[cfg(test)]
