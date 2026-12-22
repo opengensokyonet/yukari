@@ -552,8 +552,13 @@ impl<I> YukariState<I> {
         client
             .pairing
             .on_path_abandoned(path_id, error, current_max_generation);
-        if client.tracked_paths.remove(&path_id) {
+        let tracked = client.tracked_paths.remove(&path_id);
+        if tracked {
             path.abandon(PathAbandonment::Peer { at, error });
+        }
+        // A peer withdrawal can cross our own abandonment. The first path
+        // result stays final, but selection must recheck retry eligibility.
+        if tracked || error == CANDIDATE_ADDRESS_WITHDRAWN {
             self.wake_observers();
         }
     }

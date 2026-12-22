@@ -523,9 +523,28 @@ impl CustomEndpoints {
         server_yukari: yukari_connection::YukariArgs,
         client_yukari: yukari_connection::YukariArgs,
     ) -> Self {
+        Self::start_impaired(
+            Impairments::default(),
+            seed,
+            server_thresholds,
+            client_thresholds,
+            server_yukari,
+            client_yukari,
+        )
+        .await
+    }
+
+    pub async fn start_impaired(
+        impairments: Impairments,
+        seed: u64,
+        server_thresholds: sakuya_recovery_v1::loss::LossThresholds,
+        client_thresholds: sakuya_recovery_v1::loss::LossThresholds,
+        server_yukari: yukari_connection::YukariArgs,
+        client_yukari: yukari_connection::YukariArgs,
+    ) -> Self {
         let server_addr = addr("198.51.100.1:443");
         let client_addr = addr("192.0.2.1:50000");
-        let net = MemoryNetwork::new(TokioClock, seed, server_addr, Impairments::default());
+        let net = MemoryNetwork::new(TokioClock, seed, server_addr, impairments);
 
         let server_cfg = ServerConnectionConfig::new(
             ServerStarts,

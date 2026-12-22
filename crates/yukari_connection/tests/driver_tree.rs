@@ -14,6 +14,7 @@ mod driver_tree {
     pub mod scenarios;
     pub mod security_regressions;
     pub mod support;
+    pub mod withdrawal_crossing;
 }
 
 #[path = "support/host.rs"]

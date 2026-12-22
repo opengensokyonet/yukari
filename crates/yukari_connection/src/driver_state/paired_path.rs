@@ -294,6 +294,34 @@ mod tests {
     }
 
     #[test]
+    fn crossed_withdrawal_wakes_selection_after_local_abandonment() {
+        use sakuya_wire_multipath::error::PATH_UNSTABLE_OR_POOR;
+
+        let mut state = paired();
+        let id = PathId::new(1);
+        let path = state.client_path(id).unwrap();
+        let blocked = |s: &YukariState<TestInstant>| {
+            s.client()
+                .unwrap()
+                .pairing
+                .is_withdrawn_blocked(path.entity(), VarInt::from(1u8))
+        };
+        state.on_local_path_abandoned(id, PATH_UNSTABLE_OR_POOR, TestInstant(10));
+        let first = path.snapshot().abandoned;
+        assert!(matches!(first, Some(PathAbandonment::Local { .. })));
+        assert!(!blocked(&state));
+        let task = Arc::new(Task::default());
+        let mut wait = state.observer_changed();
+        assert!(poll(&mut wait, &task).is_pending());
+
+        state.on_path_abandoned(id, CANDIDATE_ADDRESS_WITHDRAWN, TestInstant(20));
+        assert!(blocked(&state));
+        assert_eq!(path.snapshot().abandoned, first);
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut wait, &task).is_ready());
+    }
+
+    #[test]
     fn slow_and_cancelled_observers_do_not_consume_each_others_results() {
         let mut state = paired();
         let id = PathId::new(1);
