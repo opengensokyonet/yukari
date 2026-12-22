@@ -1,0 +1,10 @@
+[package]
+name = "yukari_udp_network"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Tools for testing on real UDP, for tests only"
+
+[dependencies]
+snafu.workspace = true

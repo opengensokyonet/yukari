@@ -4,7 +4,7 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_connection`, `yukari_hole_punching`) and an in-memory NAT and firewall network simulator (`yukari_memory_network`, for tests only). The APIs are experimental and can change.
+This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_connection`, `yukari_hole_punching`), and two packages for tests only: an in-memory NAT and firewall network simulator (`yukari_memory_network`) and programs for testing on real UDP (`yukari_udp_network`). The APIs are experimental and can change.
 
 ## Layout
 
@@ -17,6 +17,7 @@ Each package documents itself in its crate documentation; `cargo doc --workspace
 | [`crates/yukari_connection`](crates/yukari_connection/src/lib.rs) | Multipath QUIC connection part and capabilities for negotiation, candidate addresses, pairing, probe quotas and path observation. | no |
 | [`crates/yukari_hole_punching`](crates/yukari_hole_punching/src/lib.rs) | Default client address selection, retries, keepalives and consent checks, plus entity candidate publication and active probes. | no |
 | [`crates/yukari_memory_network`](crates/yukari_memory_network/src/lib.rs) | A network in memory with NAT and firewall gateways, hosts, a forwarder and impairments, driven by a monotonic clock and a seed, for tests only. | no |
+| [`crates/yukari_udp_network`](crates/yukari_udp_network/src/lib.rs) | Programs for testing on real UDP sockets: a forwarder between a client and an entity that registers with a token, for tests only. | no |
 
 ### Running hole punching
 

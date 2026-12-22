@@ -1308,6 +1308,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "yukari_udp_network"
+version = "0.0.0"
+dependencies = [
+ "snafu",
+]
+
+[[package]]
 name = "yukari_wire"
 version = "0.0.0"
 dependencies = [

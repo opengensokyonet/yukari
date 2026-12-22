@@ -4,6 +4,7 @@ members = [
     "crates/yukari_connection",
     "crates/yukari_hole_punching",
     "crates/yukari_memory_network",
+    "crates/yukari_udp_network",
     "crates/yukari_wire",
 ]
 resolver = "3"
