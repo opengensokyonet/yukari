@@ -44,6 +44,15 @@ It checks that the Git dependencies are locked at the commits declared in `Cargo
 
 The `yukari_memory_network` integration targets exercise QUIC through a forwarder (`quic`) and direct paths across NATs (`hole_punching`). From the repository root, run both with `cargo test --locked -p yukari_memory_network --test quic --test hole_punching`. Both build the sakuya endpoint.
 
+The NAT lab checks real UDP sockets behind the NAT of the Linux kernel, between hosts in network namespaces of its own. It runs without root, leaves the network of the host alone and is not part of `scripts/check.sh`. It needs Python 3.11 or later, the commands `unshare`, `nsenter`, `ip` and `nft`, unprivileged user namespaces, and veth and nftables NAT in the kernel:
+
+```sh
+cargo build -p yukari_udp_network
+crates/yukari_udp_network/nat_lab/run.sh
+```
+
+Where the system lacks something it needs, it says what and exits with status 77. `run.sh --help` lists the options, and [the checks](crates/yukari_udp_network/nat_lab/checks.py) state what they expect.
+
 ## License
 
 Software and code examples are licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Explanatory documentation is licensed under [CC BY 4.0](LICENSE-CC-BY). Contributors retain copyright in their contributions. Project names and logos are not licensed as trademarks by these licenses.
