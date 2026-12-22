@@ -543,15 +543,7 @@ impl<I> YukariState<I> {
         let Some(path) = client.paths.get(&path_id) else {
             return;
         };
-        let current_max_generation = client
-            .candidates
-            .effective_candidates()
-            .into_iter()
-            .find(|entry| entry.address == path.entity())
-            .map(|entry| entry.generation);
-        client
-            .pairing
-            .on_path_abandoned(path_id, error, current_max_generation);
+        client.pairing.on_path_abandoned(path_id, error);
         let tracked = client.tracked_paths.remove(&path_id);
         if tracked {
             path.abandon(PathAbandonment::Peer { at, error });
@@ -577,7 +569,7 @@ impl<I> YukariState<I> {
                 if !client.pairing.is_abandoned(path_id) {
                     client
                         .pairing
-                        .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
+                        .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR);
                 }
                 if client.tracked_paths.remove(&path_id) {
                     client.paths[&path_id].abandon(PathAbandonment::Local { at, error });
@@ -644,7 +636,7 @@ impl<I> YukariState<I> {
         if !client.pairing.is_abandoned(path_id) {
             client
                 .pairing
-                .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR, None);
+                .on_path_abandoned(path_id, PATH_UNSTABLE_OR_POOR);
             if client.tracked_paths.remove(&path_id) {
                 client.paths[&path_id].abandon(reason);
             }

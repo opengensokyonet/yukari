@@ -95,7 +95,7 @@ fn negotiation_transitions_publish_state_and_wake_observers() {
 }
 
 #[test]
-fn client_abandon_uses_latest_candidate_generation_and_entity_flushes_pending_abandon() {
+fn late_withdrawal_leaves_a_republished_candidate_usable_and_entity_flushes_pending_abandon() {
     let clock = TestClock::default();
     let mut client: YukariState<TestInstant> = YukariState::new(YukariArgs::client(
         limit(8),
@@ -149,12 +149,13 @@ fn client_abandon_uses_latest_candidate_generation_and_entity_flushes_pending_ab
     assert!(
         c_ref
             .pairing
-            .is_withdrawn_blocked(entity_addr, VarInt::from(5u8))
+            .is_withdrawn_blocked(entity_addr, VarInt::from(2u8))
     );
+    // Generation 5 arrived before the abandon of the pair made with 2.
     assert!(
         !c_ref
             .pairing
-            .is_withdrawn_blocked(entity_addr, VarInt::from(6u8))
+            .is_withdrawn_blocked(entity_addr, VarInt::from(5u8))
     );
 
     let mut entity: YukariState<TestInstant> = YukariState::new(YukariArgs::entity(

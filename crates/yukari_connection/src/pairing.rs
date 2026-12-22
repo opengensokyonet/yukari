@@ -694,29 +694,21 @@ impl ClientPairingCore {
 
     /// Marks `path_id` as abandoned and stops retransmitting its `PAIR_PATH`.
     ///
-    /// When `error == CANDIDATE_ADDRESS_WITHDRAWN`, records the entity candidate
-    /// address with `record.candidate_generation.max(current_max_generation.unwrap_or(record.candidate_generation))`
-    /// so retries are blocked until the entity advertises a strictly newer
-    /// generation.
-    pub fn on_path_abandoned(
-        &mut self,
-        path_id: PathId,
-        error: TransportErrorCode,
-        current_max_generation: Option<VarInt>,
-    ) {
+    /// When `error == CANDIDATE_ADDRESS_WITHDRAWN`, blocks retries of the entity
+    /// address up to the generation the pair was made with. A newer generation
+    /// stays usable even if it arrived before this abandon.
+    pub fn on_path_abandoned(&mut self, path_id: PathId, error: TransportErrorCode) {
         let Some(record) = self.records.get_mut(&path_id) else {
             return;
         };
         record.state = PairFrameState::Abandoned;
         if error == CANDIDATE_ADDRESS_WITHDRAWN {
-            // `CANDIDATE_ADDRESS_WITHDRAWN` carries no generation on the wire,
-            // so block retries at `record.candidate_generation.max(current_max_generation)`
-            // to suppress same-generation retries; the entity must use a
-            // strictly larger generation if it later re-publishes the address.
+            // The error carries no generation, and a retransmitted abandon can
+            // arrive after the address was published again. It only speaks for
+            // the generation of this pair. If a newer one is withdrawn as well,
+            // one more attempt finds out.
             let entity_addr = record.addresses.entity();
-            let blocked_gen = record
-                .candidate_generation
-                .max(current_max_generation.unwrap_or(record.candidate_generation));
+            let blocked_gen = record.candidate_generation;
             self.record_withdrawn_block(entity_addr, blocked_gen);
         }
     }

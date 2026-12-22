@@ -327,7 +327,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
         )
         .unwrap();
     orch.on_pair_started(pid, entity, now);
-    pairing.on_path_abandoned(pid, CANDIDATE_ADDRESS_WITHDRAWN, Some(generation));
+    pairing.on_path_abandoned(pid, CANDIDATE_ADDRESS_WITHDRAWN);
     orch.on_path_failed_or_abandoned(&clock, pid, Some(CANDIDATE_ADDRESS_WITHDRAWN), now);
 
     // No backoff deadline was armed for CANDIDATE_ADDRESS_WITHDRAWN, and retry is blocked.

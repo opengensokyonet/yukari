@@ -531,12 +531,7 @@ fn client_pairing_withdrawn_block_and_abandoned_loss_suppression() {
     assert!(client.has_pending_frames());
     assert!(client.take_pending_frame().is_some());
 
-    // Abandon with CANDIDATE_ADDRESS_WITHDRAWN at generation 4.
-    client.on_path_abandoned(
-        PathId::new(1),
-        CANDIDATE_ADDRESS_WITHDRAWN,
-        Some(VarInt::from(4u8)),
-    );
+    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN);
     assert!(client.is_abandoned(PathId::new(1)));
 
     // Loss after abandon must NOT re-queue PAIR_PATH.
@@ -544,11 +539,10 @@ fn client_pairing_withdrawn_block_and_abandoned_loss_suppression() {
     assert!(!client.has_pending_frames());
     assert_eq!(client.take_pending_frame(), None);
 
-    // Blocked for generation <= 4, unblocked when generation >= 5 arrives.
+    // Only the generation of the pair is blocked.
     let entity_addr: SocketAddr = "9.9.9.9:5000".parse().unwrap();
-    assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(3u8)));
-    assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(4u8)));
-    assert!(!client.is_withdrawn_blocked(entity_addr, VarInt::from(5u8)));
+    assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(1u8)));
+    assert!(!client.is_withdrawn_blocked(entity_addr, VarInt::from(2u8)));
 
     // Drain remaining punch quota and verify BeginPairError::QuotaExhausted.
     while quota
@@ -570,7 +564,7 @@ fn client_pairing_withdrawn_block_and_abandoned_loss_suppression() {
 }
 
 #[test]
-fn withdrawn_block_without_active_generation_uses_begin_pair_generation_and_recovers() {
+fn withdrawn_block_covers_generations_up_to_that_of_the_pair() {
     let mut client = ClientPairingCore::new();
     let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
     let clock = TestClock::default();
@@ -589,9 +583,7 @@ fn withdrawn_block_without_active_generation_uses_begin_pair_generation_and_reco
         )
         .unwrap();
 
-    // Entity withdrew first, so current_max_generation is None on abandon.
-    // Block must hold up to generation 3 (not VarInt::MAX) and unblock at 4.
-    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN, None);
+    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN);
     assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(2u8)));
     assert!(client.is_withdrawn_blocked(entity_addr, VarInt::from(3u8)));
     assert!(!client.is_withdrawn_blocked(entity_addr, VarInt::from(4u8)));
@@ -655,11 +647,7 @@ fn dual_slot_same_address_uses_max_generation_and_stays_blocked_after_withdraw()
     assert_eq!(remaining[0].reachability, Reachability::Punch);
     assert_eq!(remaining[0].generation, VarInt::from(5u8));
 
-    client.on_path_abandoned(
-        PathId::new(1),
-        CANDIDATE_ADDRESS_WITHDRAWN,
-        Some(remaining[0].generation),
-    );
+    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN);
     assert!(client.is_withdrawn_blocked(remaining[0].address, remaining[0].generation));
 }
 
@@ -734,7 +722,7 @@ fn path_retirement_and_bounded_withdrawn_blocks_prevent_unbounded_growth() {
             TestInstant::ZERO,
         )
         .unwrap();
-    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN, None);
+    client.on_path_abandoned(PathId::new(1), CANDIDATE_ADDRESS_WITHDRAWN);
     assert!(client.is_abandoned(PathId::new(1)));
     client.on_path_retired(PathId::new(1));
     assert!(!client.is_abandoned(PathId::new(1)));
@@ -750,7 +738,7 @@ fn path_retirement_and_bounded_withdrawn_blocks_prevent_unbounded_growth() {
             TestInstant::ZERO,
         )
         .unwrap();
-    client.on_path_abandoned(PathId::new(2), CANDIDATE_ADDRESS_WITHDRAWN, None);
+    client.on_path_abandoned(PathId::new(2), CANDIDATE_ADDRESS_WITHDRAWN);
 
     // Adding a 3rd entry evicts the oldest generation (addrs1 at gen 1).
     client
@@ -764,7 +752,7 @@ fn path_retirement_and_bounded_withdrawn_blocks_prevent_unbounded_growth() {
             TestInstant::ZERO,
         )
         .unwrap();
-    client.on_path_abandoned(PathId::new(3), CANDIDATE_ADDRESS_WITHDRAWN, None);
+    client.on_path_abandoned(PathId::new(3), CANDIDATE_ADDRESS_WITHDRAWN);
 
     assert_eq!(client.withdrawn_block_count(), 2);
     assert!(!client.is_withdrawn_blocked(addrs1.entity(), VarInt::from(1u8)));

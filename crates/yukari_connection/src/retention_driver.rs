@@ -332,7 +332,7 @@ where
             // ObserveRetentionAbandon can emit the peer's exact error code.
             client
                 .pairing
-                .on_path_abandoned(key.0, PATH_UNSTABLE_OR_POOR, None);
+                .on_path_abandoned(key.0, PATH_UNSTABLE_OR_POOR);
         }
     }
 }
