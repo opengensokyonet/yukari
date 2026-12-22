@@ -53,6 +53,22 @@ crates/yukari_udp_network/nat_lab/run.sh
 
 Where the system lacks something it needs, it says what and exits with status 77. `run.sh --help` lists the options, and [the checks](crates/yukari_udp_network/nat_lab/checks.py) state what they expect.
 
+## Fuzzing
+
+The separate [verification/yukari-fuzz](verification/yukari-fuzz) workspace exercises the public APIs of `yukari_wire` with cargo-fuzz and libFuzzer; it does not build `yukari_connection`, `yukari_hole_punching` or the sakuya endpoint. The `frames` target reads packet payloads with the frames of the extension, alone and mixed with those of QUIC version 1, and checks every frame, the octets taken and every failure against a separate decoding of the wire format; each frame writes back to the octets it was read from. The `transport_parameters` target reads transport parameters that include `max_candidate_addresses`, in any order, repeated or with wrong lengths, and checks the result against a separate decoding, writes it back and reads it again, and reads it as remembered for 0-RTT.
+
+Cargo generates the verification workspace's lockfile locally. With cargo-fuzz installed, run from the repository root. Use a writable corpus directory first so the checked-in seeds remain available for repeat runs.
+
+```sh
+fuzz_dir=verification/yukari-fuzz
+for target in frames transport_parameters; do
+    mkdir -p "$fuzz_dir/corpus/$target"
+    cargo fuzz run --fuzz-dir "$fuzz_dir" "$target" "$fuzz_dir/corpus/$target" "$fuzz_dir/seeds/$target" -- -max_total_time=60
+done
+```
+
+To replay a saved input, pass its file path after the target, for example `cargo fuzz run --fuzz-dir verification/yukari-fuzz frames verification/yukari-fuzz/seeds/frames/all-frames`.
+
 ## License
 
 Software and code examples are licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Explanatory documentation is licensed under [CC BY 4.0](LICENSE-CC-BY). Contributors retain copyright in their contributions. Project names and logos are not licensed as trademarks by these licenses.
