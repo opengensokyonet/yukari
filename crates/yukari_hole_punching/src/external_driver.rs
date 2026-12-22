@@ -227,6 +227,10 @@ async fn wait_for_change(
 /// them from the latest source when a probe is affordable again. Report only
 /// actual local network changes via `network_changes`: these refill the bucket.
 ///
+/// Run one publisher per connection and merge address sources before passing
+/// them in. Each publisher replaces the whole publish table, so two of them
+/// with different candidates keep undoing each other's changes.
+///
 /// Waits for Yukari to be enabled before reading either source. Stops when
 /// negotiation disables Yukari, the connection closes, or publication fails.
 pub async fn drive_entity_publisher<S, AL, P>(
