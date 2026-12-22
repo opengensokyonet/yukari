@@ -18,15 +18,12 @@ use bytes::BytesMut;
 use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
-use nitori_driver::{driver::ViewField, need::Cap};
+use nitori_driver::need::Cap;
 use nitori_hetero::{list::List, list::list, sum::Sum};
-use sakuya_connection::{
-    kind::Open,
-    v1::{
-        self,
-        application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
-        retry::ContinueOnRetry,
-    },
+use sakuya_connection::v1::{
+    self,
+    application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
+    retry::ContinueOnRetry,
 };
 use sakuya_connection_multipath::{
     self as mp, paths::State as PathState, preparation::PathTableOf,
