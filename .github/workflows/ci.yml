@@ -13,6 +13,13 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # The test targets that assemble whole connections each take several
+      # gigabytes to compile. Building four of them at once, with incremental
+      # state and debug information, needs more than the 16 GB of the runner.
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned toolchain
