@@ -9,7 +9,10 @@ use yukari_memory_network::{
 };
 
 use super::harness::{ExternalRig, RigConfig, register_forwarder, run};
-use crate::common::{Lab, TIMEOUT, home_router, ip, nat};
+use crate::common::{Lab, TIMEOUT, addr, home_router, ip, nat};
+
+mod relay_only;
+mod short_timeout;
 
 fn seq_nat(mapping: MappingBehavior, filtering: FilteringBehavior) -> GatewayBehavior {
     nat(mapping, filtering, PortAssignment::Sequential)
@@ -72,6 +75,45 @@ fn public_and_single_nat_direct_punch() {
         assert_eq!(rig.client_active_peer(PathId::new(1)), Some(server_addr));
         let client_ext = rig.server_active_peer(PathId::new(1)).unwrap();
         assert_eq!(client_ext.ip(), ip("203.0.113.8"));
+
+        rig.sever_forwarder_and_verify_direct(&lab.net, fwd_host, lab.internet, PathId::new(1))
+            .await;
+        rig.shut_down().await;
+    });
+}
+
+#[test]
+fn dual_home_router_punches_directly() {
+    run(async {
+        let lab = Lab::new(12);
+        let fwd_host = lab.host(lab.internet, "192.0.2.1");
+        let fwd = lab.bind_forwarder(fwd_host, lab.internet, "192.0.2.1:443");
+        let (_, server_lan) = lab.nat_behind(lab.internet, "203.0.113.7", home_router());
+        let (_, client_lan) = lab.nat_behind(lab.internet, "203.0.113.8", home_router());
+        let server_sock = lab.socket(server_lan, "192.168.1.10:40000");
+        let client_sock = lab.socket(client_lan, "192.168.2.10:40001");
+        register_forwarder(&server_sock, fwd.local_addr());
+
+        let mut rig = ExternalRig::start(
+            RigConfig::standard(
+                server_sock.into_link_binding(),
+                client_sock.into_link_binding(),
+                fwd.local_addr(),
+            ),
+            Some(fwd),
+        )
+        .await;
+
+        rig.wait_path_open_and_validated(PathId::new(1)).await;
+        // Both NATs keep the ports, toward the peer as toward the forwarder.
+        assert_eq!(
+            rig.client_active_peer(PathId::new(1)),
+            Some(addr("203.0.113.7:40000"))
+        );
+        assert_eq!(
+            rig.server_active_peer(PathId::new(1)),
+            Some(addr("203.0.113.8:40001"))
+        );
 
         rig.sever_forwarder_and_verify_direct(&lab.net, fwd_host, lab.internet, PathId::new(1))
             .await;
