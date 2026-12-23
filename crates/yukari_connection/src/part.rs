@@ -85,6 +85,15 @@ pub struct YukariArgs {
 impl YukariArgs {
     /// Creates Yukari connection arguments for a client endpoint advertising
     /// `max_candidate_addresses`.
+    ///
+    /// The number also bounds how many candidate addresses the entity can make
+    /// this client keep and go through. A client that picks candidates goes
+    /// through all of them each time the entity changes one, which the entity
+    /// can do with every datagram it sends. A few dozen addresses cost next to
+    /// nothing; with tens of thousands, a single change takes milliseconds.
+    /// The entity cannot publish addresses beyond the number, so choose one
+    /// that covers the addresses an entity is expected to have, and not much
+    /// more.
     pub const fn client(
         max_candidate_addresses: MaxCandidateAddresses,
         quota: ProbeQuotaConfig,
