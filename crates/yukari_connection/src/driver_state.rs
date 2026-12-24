@@ -91,7 +91,7 @@ pub(crate) struct EntityMechanismState<I> {
     pub(crate) pending_probes: VecDeque<PendingProbe<I>>,
     pub(crate) probe_paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) started_paths: BTreeSet<PathId>,
-    pub(crate) prepayments: EntityPrepaymentTracker<I>,
+    pub(crate) prepayments: UnvalidatedPrepaymentTracker<I>,
 }
 
 impl<I> EntityMechanismState<I> {
@@ -136,7 +136,7 @@ pub use observation::ObserverChanged;
 pub use paired_path::{
     PairedPath, PairedPathEnd, PairedPathObservation, PairedPathSnapshot, PathAbandonment,
 };
-use prepayment::EntityPrepaymentTracker;
+use prepayment::UnvalidatedPrepaymentTracker;
 
 mod number {
     #[derive(nitori_driver::id::Numbered)]
@@ -270,7 +270,7 @@ impl<I> YukariState<I> {
                             pending_probes: VecDeque::new(),
                             probe_paths: BTreeMap::new(),
                             started_paths: BTreeSet::new(),
-                            prepayments: EntityPrepaymentTracker::new(),
+                            prepayments: UnvalidatedPrepaymentTracker::for_entity(),
                         });
                     }
                 }

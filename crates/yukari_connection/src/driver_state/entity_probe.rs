@@ -233,7 +233,16 @@ impl<I> EntityMechanismState<I> {
             &mut checked_add,
         )?;
         let req = self.quota.config().prepaid_per_probe();
-        Ok(self.prepayments.gate_action(action, req, now, checked_add))
+        match action {
+            EntityPairAction::ActiveProbe { path_id, addresses }
+                if !self
+                    .prepayments
+                    .can_queue_probe(addresses, req, now, checked_add) =>
+            {
+                Ok(EntityPairAction::AcceptWithoutActiveProbe { path_id })
+            }
+            other => Ok(other),
+        }
     }
 
     pub(crate) fn pair_on_ready_path(

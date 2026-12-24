@@ -8,7 +8,7 @@ use sakuya_link::{BindingId, LinkId};
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_wire::frame::pair_path::PairAddresses;
 
-use super::{EntityPrepaymentTracker, MAX_TRACKED_UNVALIDATED_TARGETS, UnvalidatedTargetKey};
+use super::{MAX_TRACKED_UNVALIDATED_TARGETS, UnvalidatedPrepaymentTracker, UnvalidatedTargetKey};
 use crate::{
     quota::{ProbeQuotaConfig, ProbeTokenBucket, ReachabilityReserve},
     test_support::{TestClock, TestInstant},
@@ -36,7 +36,7 @@ fn v6_pair(entity: &str, client: &str) -> PairAddresses {
 
 struct QuotaSim {
     bucket: ProbeTokenBucket<TestInstant>,
-    tracker: EntityPrepaymentTracker<TestInstant>,
+    tracker: UnvalidatedPrepaymentTracker<TestInstant>,
     next: u32,
 }
 
@@ -44,7 +44,7 @@ impl QuotaSim {
     fn new(config: ProbeQuotaConfig) -> Self {
         Self {
             bucket: ProbeTokenBucket::new(config, TestInstant::ZERO),
-            tracker: EntityPrepaymentTracker::new(),
+            tracker: UnvalidatedPrepaymentTracker::for_entity(),
             next: 1,
         }
     }
@@ -121,7 +121,7 @@ fn victim_total_with_rotation(config: ProbeQuotaConfig) -> u64 {
 
 #[test]
 fn active_four_tuple_dedup_tracks_overlapping_paths_and_requires_matching_link_validation() {
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     let pair_a = v4_pair("198.51.100.1:443", "192.0.2.99:55555");
     let pair_b = v4_pair("198.51.100.1:443", "192.0.2.99:55556");
     let link_a = dummy_link();
@@ -167,7 +167,7 @@ fn active_four_tuple_dedup_tracks_overlapping_paths_and_requires_matching_link_v
 
 #[test]
 fn same_link_id_across_distinct_entity_aliases_deduplicates_prepayment() {
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     let pair_primary = v4_pair("198.51.100.1:443", "192.0.2.99:1001");
     let pair_alias = v4_pair("203.0.113.7:4433", "192.0.2.99:1001");
     let shared_link = dummy_link();
@@ -218,7 +218,7 @@ fn same_link_id_across_distinct_entity_aliases_deduplicates_prepayment() {
 #[test]
 fn validation_from_another_port_on_same_ip_clears_target_without_clearing_other_victims() {
     let clock = TestClock::default();
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     let p1 = v4_pair("198.51.100.1:443", "192.0.2.77:50001");
     let p2 = v4_pair("198.51.100.1:443", "192.0.2.77:50002");
     let p3 = v4_pair("198.51.100.1:443", "192.0.2.77:50003");
@@ -322,7 +322,7 @@ fn teredo_addresses_of_one_ipv4_client_share_a_key() {
 #[test]
 fn target_budget_caps_at_1024_refills_512_per_15s_and_clears_on_network_change() {
     let clock = TestClock::default();
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     let p1 = v4_pair("198.51.100.1:443", "192.0.2.99:50001");
     let p2 = v4_pair("198.51.100.1:443", "192.0.2.99:50002");
     let p3 = v4_pair("198.51.100.1:443", "192.0.2.99:50003");
@@ -447,7 +447,7 @@ fn target_table_rejects_new_targets_when_full_instead_of_evicting_victim() {
 
     // Directly check table-full refusal and automatic recovery once full entries prune.
     let clock = TestClock::default();
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     for idx in 0..MAX_TRACKED_UNVALIDATED_TARGETS {
         let now = TestInstant(u64::try_from(idx).unwrap());
         let pair = PairAddresses::V4 {
@@ -506,7 +506,7 @@ fn target_table_rejects_new_targets_when_full_instead_of_evicting_victim() {
 
 #[test]
 fn ipv6_flowinfo_and_scope_id_normalize_to_same_tuple() {
-    let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_entity();
     let entity_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
     let client_ip: Ipv6Addr = "2001:db8::2".parse().unwrap();
     let scoped = PairAddresses::V6 {
@@ -527,4 +527,157 @@ fn ipv6_flowinfo_and_scope_id_normalize_to_same_tuple() {
         TestInstant::ZERO,
     );
     assert_eq!(tracker.link_prepayment(plain, None, 512), 0);
+}
+
+#[test]
+fn client_tracker_keys_and_lifts_by_entity_address() {
+    let clock = TestClock::default();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_client();
+    let p1 = v4_pair("198.51.100.99:40001", "192.0.2.1:50000");
+    let p2 = v4_pair("198.51.100.99:40002", "192.0.2.2:50001");
+    let p3 = v4_pair("198.51.100.99:40003", "192.0.2.3:50002");
+    let other_entity = v4_pair("203.0.113.50:443", "192.0.2.1:50000");
+    let link_1 = dummy_link();
+
+    tracker.commit_probe_prechecked(
+        PathId::new(1),
+        p1,
+        link_1.clone(),
+        512,
+        512,
+        TestInstant::ZERO,
+    );
+    tracker.commit_probe_prechecked(
+        PathId::new(2),
+        p2,
+        dummy_link(),
+        512,
+        512,
+        TestInstant::ZERO,
+    );
+
+    // Same entity IP across different client local IPs hits the exhausted target bucket,
+    // while another entity IP sharing the same client local IP stays unaffected.
+    assert!(
+        tracker
+            .check_target_charge(p3, 512, 512, TestInstant::ZERO, |a, d| clock
+                .checked_add(a, d))
+            .is_err()
+    );
+    assert!(
+        tracker
+            .check_target_charge(other_entity, 512, 512, TestInstant::ZERO, |a, d| clock
+                .checked_add(a, d))
+            .is_ok()
+    );
+
+    // Validating link_1 (toward 198.51.100.99) lifts the entity target immediately.
+    assert!(tracker.on_link_validated(&link_1, Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)))));
+    assert!(
+        tracker
+            .check_target_charge(p3, 512, 512, TestInstant::ZERO, |a, d| clock
+                .checked_add(a, d))
+            .is_ok()
+    );
+}
+
+#[test]
+fn target_retry_after_is_read_only_and_matches_check_target_charge() {
+    let clock = TestClock::default();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_client();
+    let target_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+    let p1 = v4_pair("198.51.100.99:40001", "192.0.2.1:50000");
+    let p2 = v4_pair("198.51.100.99:40002", "192.0.2.1:50000");
+
+    assert_eq!(
+        tracker.target_retry_after(target_ip, 512, 512, TestInstant::ZERO, |a, d| clock
+            .checked_add(a, d)),
+        None
+    );
+    tracker.commit_probe_prechecked(
+        PathId::new(1),
+        p1,
+        dummy_link(),
+        512,
+        512,
+        TestInstant::ZERO,
+    );
+    assert_eq!(
+        tracker.target_retry_after(target_ip, 512, 512, TestInstant::ZERO, |a, d| clock
+            .checked_add(a, d)),
+        None
+    );
+    tracker.commit_probe_prechecked(
+        PathId::new(2),
+        p2,
+        dummy_link(),
+        512,
+        512,
+        TestInstant::ZERO,
+    );
+
+    let snapshot_before = tracker.unvalidated_targets.clone();
+    assert_eq!(
+        tracker.target_retry_after(target_ip, 512, 512, TestInstant::from_secs(14), |a, d| {
+            clock.checked_add(a, d)
+        }),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        tracker.target_retry_after(target_ip, 512, 512, TestInstant::from_secs(15), |a, d| {
+            clock.checked_add(a, d)
+        }),
+        None
+    );
+    assert_eq!(
+        tracker.target_retry_after(target_ip, 512, 512, TestInstant::from_secs(30), |a, d| {
+            clock.checked_add(a, d)
+        }),
+        None
+    );
+    // Read-only queries must leave live buckets and refill timestamps untouched.
+    assert_eq!(tracker.unvalidated_targets, snapshot_before);
+}
+
+#[test]
+fn target_retry_after_reports_table_full_slot_release_without_pruning() {
+    let clock = TestClock::default();
+    let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_client();
+    for idx in 0..MAX_TRACKED_UNVALIDATED_TARGETS {
+        let now = TestInstant(u64::try_from(idx).unwrap());
+        let pair = PairAddresses::V4 {
+            entity: SocketAddrV4::new(
+                Ipv4Addr::new(198, 51, 100, u8::try_from(idx + 1).unwrap()),
+                443,
+            ),
+            client: "192.0.2.1:50000".parse().unwrap(),
+        };
+        tracker.commit_probe_prechecked(
+            PathId::new(u32::try_from(idx + 1).unwrap()),
+            pair,
+            dummy_link(),
+            512,
+            512,
+            now,
+        );
+    }
+
+    let extra_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    assert_eq!(
+        tracker.target_retry_after(extra_ip, 512, 512, TestInstant::from_secs(1), |a, d| {
+            clock.checked_add(a, d)
+        }),
+        Some(Duration::from_secs(14))
+    );
+    // At t=15s, the earliest 512 B debit has refilled to capacity so a slot can prune.
+    assert_eq!(
+        tracker.target_retry_after(extra_ip, 512, 512, TestInstant::from_secs(15), |a, d| {
+            clock.checked_add(a, d)
+        }),
+        None
+    );
+    assert_eq!(
+        tracker.unvalidated_targets.len(),
+        MAX_TRACKED_UNVALIDATED_TARGETS
+    );
 }
