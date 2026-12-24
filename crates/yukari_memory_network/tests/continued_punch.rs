@@ -8,8 +8,7 @@
 mod common;
 
 #[allow(dead_code, reason = "only admission and binding setup are shared here")]
-#[path = "../../yukari_connection/tests/support/host.rs"]
-mod host;
+use yukari_test_support::host;
 
 mod hole_punching {
     type Streams = sakuya_connection::v1::streams::owner::DeferredStreams;

@@ -153,7 +153,10 @@ fn dialer(net: &MemoryNetwork<TokioClock>, terms: Terms) -> ClientSide {
     .unwrap();
     let endpoint = crate::host::client(endpoint_config(0xc11e_7700_0000_0000));
     let (handle, driver) = endpoint
-        .add_connect_only_binding(net.bind(CLIENT_ADDR), BindingDeclarations::default())
+        .add_connect_only_binding::<_, Primary>(
+            net.bind(CLIENT_ADDR),
+            BindingDeclarations::default(),
+        )
         .unwrap();
     ClientSide {
         endpoint,
@@ -254,7 +257,7 @@ async fn add_source(
     tasks: &mut Vec<JoinHandle<()>>,
 ) -> ClientBinding {
     let (handle, driver) = client_endpoint
-        .add_connect_only_binding(net.bind(local), BindingDeclarations::default())
+        .add_connect_only_binding::<_, Primary>(net.bind(local), BindingDeclarations::default())
         .unwrap();
     tasks.push(spawn_binding_driver(driver));
     attach_client_source(client_state, &handle).await;

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::orchestrators::fixtures::{
-    BaseEndpointParts, BaseHost, CountingConnectionIds, InMemory, InMemorySynchronization,
+    BaseEndpointParts, BaseHost, CountingConnectionIds, InMemory, InMemorySynchronization, Primary,
     max_candidates,
 };
 use bytes::BytesMut;
@@ -335,7 +335,10 @@ impl Watching {
             crate::orchestrators::fixtures::DEADLINE,
         );
         let (_, server_binding_driver) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let client_cfg = ClientConfig::new(

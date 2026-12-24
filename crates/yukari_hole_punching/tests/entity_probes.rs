@@ -10,5 +10,4 @@ pub mod orchestrators {
     mod probe_cancellation;
 }
 
-#[path = "../../yukari_connection/tests/support/host.rs"]
-mod host;
+use yukari_test_support::host;

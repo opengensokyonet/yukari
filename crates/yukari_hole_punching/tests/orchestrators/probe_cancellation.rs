@@ -60,8 +60,8 @@ use yukari_wire::reachability::Reachability;
 
 use super::fixtures::{
     AppClose, BaseClient as Client, BaseClientChoices as ClientChoices, BaseHost as Host,
-    BaseParts as Parts, ClientTokens, CountingConnectionIds, InMemorySynchronization, addr,
-    aead_tokens, endpoint_config, run, spawn_binding_driver, standard_client_yukari,
+    BaseParts as Parts, ClientTokens, CountingConnectionIds, InMemorySynchronization, Primary,
+    addr, aead_tokens, endpoint_config, run, spawn_binding_driver, standard_client_yukari,
     standard_entity_yukari, target, thresholds, wait_until, within,
 };
 use yukari_address::shared::{LocalPunchAddress, shared_address_table};

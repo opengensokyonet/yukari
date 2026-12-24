@@ -74,7 +74,10 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
             crate::orchestrators::fixtures::DEADLINE,
         );
         let (_, server_binding_driver) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let client_cfg = ClientConfig::new(
@@ -91,7 +94,10 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_3000_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, Primary>(
+                net.bind(client_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let mut tasks = vec![

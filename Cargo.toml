@@ -4,6 +4,7 @@ members = [
     "crates/yukari_connection",
     "crates/yukari_hole_punching",
     "crates/yukari_memory_network",
+    "crates/yukari_test_support",
     "crates/yukari_udp_network",
     "crates/yukari_wire",
 ]
@@ -48,6 +49,7 @@ tokio = { version = "1", default-features = false }
 yukari_address = { path = "crates/yukari_address" }
 yukari_connection = { path = "crates/yukari_connection" }
 yukari_hole_punching = { path = "crates/yukari_hole_punching" }
+yukari_test_support = { path = "crates/yukari_test_support" }
 yukari_wire = { path = "crates/yukari_wire" }
 
 # The tests expand many compositions of a connection, each tens of megabytes of

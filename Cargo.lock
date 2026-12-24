@@ -1238,6 +1238,7 @@ dependencies = [
  "snafu",
  "tokio",
  "yukari_address",
+ "yukari_test_support",
  "yukari_wire",
 ]
 
@@ -1269,6 +1270,7 @@ dependencies = [
  "tokio",
  "yukari_address",
  "yukari_connection",
+ "yukari_test_support",
  "yukari_wire",
 ]
 
@@ -1306,6 +1308,32 @@ dependencies = [
  "yukari_address",
  "yukari_connection",
  "yukari_hole_punching",
+ "yukari_test_support",
+ "yukari_wire",
+]
+
+[[package]]
+name = "yukari_test_support"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "kasen_handshake",
+ "nitori_clock_tokio",
+ "nitori_crypto",
+ "nitori_crypto_aws_lc",
+ "nitori_hetero",
+ "nitori_sync",
+ "sakuya_connection",
+ "sakuya_connection_multipath",
+ "sakuya_datagram_routing_v1",
+ "sakuya_endpoint_v1",
+ "sakuya_recovery_v1",
+ "sakuya_test_support",
+ "sakuya_var_int",
+ "sakuya_wire",
+ "sakuya_wire_v1",
+ "tokio",
+ "yukari_connection",
  "yukari_wire",
 ]
 

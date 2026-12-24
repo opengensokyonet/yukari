@@ -1,4 +1,4 @@
-//! Endpoint admission and external TLS for the local integration fixtures.
+//! Endpoint admission and external TLS for the tests.
 
 use std::{cell::RefCell, future::Future, hash::RandomState, rc::Rc, sync::Arc, time::Duration};
 
@@ -60,18 +60,18 @@ use tokio::{
 };
 
 type Tokens = AeadAddressTokens<AwsLcBackend>;
-pub(crate) type Incoming<E> = mpsc::Receiver<ReadyInput<E, Tokens>>;
+pub type Incoming<E> = mpsc::Receiver<ReadyInput<E, Tokens>>;
 
-pub(crate) struct Listening<E: EndpointChoices>
+pub struct Listening<E: EndpointChoices>
 where
     Tokens: AddressTokens<PeerOf<E>>,
 {
-    pub(crate) endpoint: Endpoint<E>,
-    pub(crate) incoming: Incoming<E>,
-    pub(crate) service: JoinHandle<()>,
+    pub endpoint: Endpoint<E>,
+    pub incoming: Incoming<E>,
+    pub service: JoinHandle<()>,
 }
 
-pub(crate) fn server<E>(
+pub fn server<E>(
     config: EndpointConfig<E>,
     tokens: Tokens,
     retry: LoadStatelessRetryPolicy,
@@ -147,7 +147,7 @@ where
     }
 }
 
-pub(crate) fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
+pub fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
     config: EndpointConfig<E>,
 ) -> Endpoint<E> {
     let queues = queued::<E>(std::num::NonZeroUsize::MIN);
@@ -155,14 +155,14 @@ pub(crate) fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
     Endpoint::<E>::new(config, RoutingConfig::default(), queues.receiver).unwrap()
 }
 
-pub(crate) fn share<C: HandshakeConnection>(
+pub fn share<C: HandshakeConnection>(
     started: Started<C>,
     handshake: impl TestHandshake<C>,
 ) -> SharedStart<Rc<RefCell<ConnectionDriver<C>>>> {
     driving::share(started, handshake, |driver| Rc::new(RefCell::new(driver)))
 }
 
-pub(crate) fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {
+pub fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         let _ = driver.await;
     })
@@ -171,11 +171,10 @@ pub(crate) fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {
 // ---- the handshakes ----
 
 /// The tickets a client keeps, each of which can be taken once.
-pub(crate) type ClientTickets =
-    Arc<TakeOnceTicketMap<SystemClock, MutexSynchronization, RandomState>>;
+pub type ClientTickets = Arc<TakeOnceTicketMap<SystemClock, MutexSynchronization, RandomState>>;
 
 /// What a server runs its handshakes with.
-pub(crate) type ServerHandshake = ServerHandshakeConfiguration<
+pub type ServerHandshake = ServerHandshakeConfiguration<
     AwsLcBackend,
     PreferenceTable,
     ZeroRttOnceTicketTable<
@@ -196,7 +195,7 @@ pub(crate) type ServerHandshake = ServerHandshakeConfiguration<
 >;
 
 /// What a client runs its handshakes with.
-pub(crate) type ClientHandshake = ClientHandshakeConfiguration<
+pub type ClientHandshake = ClientHandshakeConfiguration<
     AwsLcBackend,
     PreferenceOffering<MutexSynchronization, RandomState>,
     ClientTickets,
@@ -213,7 +212,7 @@ fn h3() -> ProtocolName<Bytes> {
 
 /// A server for example.com, with a certificate issued by the test root and
 /// a table of tickets of its own.
-pub(crate) fn server_handshake() -> ServerHandshake {
+pub fn server_handshake() -> ServerHandshake {
     let mut targets = SniTargets::new();
     targets.insert("example.com", "web", vec![h3()]);
     ServerHandshakeConfiguration {
@@ -248,7 +247,7 @@ pub(crate) fn server_handshake() -> ServerHandshake {
 }
 
 /// An empty store of tickets.
-pub(crate) fn client_tickets() -> ClientTickets {
+pub fn client_tickets() -> ClientTickets {
     Arc::new(TakeOnceTicketMap::new(
         SystemClock,
         Duration::from_secs(86_400),
@@ -257,7 +256,7 @@ pub(crate) fn client_tickets() -> ClientTickets {
 }
 
 /// A client of example.com that trusts the test root alone.
-pub(crate) fn client_handshake(tickets: ClientTickets) -> ClientHandshake {
+pub fn client_handshake(tickets: ClientTickets) -> ClientHandshake {
     let roots = AnchorStore::from_certificates([pki::root(1).as_slice()]).unwrap();
     ClientHandshakeConfiguration {
         backend: AwsLcBackend,

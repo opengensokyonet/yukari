@@ -48,7 +48,10 @@ impl Preferring {
         .await;
         let (_, driver) = watching
             .server_endpoint
-            .add_accepting_binding(watching.net.bind(preferred), BindingDeclarations::default())
+            .add_accepting_binding::<_, Primary>(
+                watching.net.bind(preferred),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         watching.tasks.push(spawn_binding_driver(driver));
         let (second, driver) = watching

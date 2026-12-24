@@ -32,9 +32,9 @@ use yukari_hole_punching::{
 
 use super::fixtures::{
     AppClose, BaseClient, BaseClientChoices, BaseClientComposition, BaseParts, BaseServer,
-    BaseServerChoices, BaseServerComposition, ClientTokens, CountingAddressStub, addr, aead_tokens,
-    endpoint_config, multipath_args, path_state, run, spawn_binding_driver, standard_client_yukari,
-    standard_entity_yukari, target, thresholds, wait_until, within,
+    BaseServerChoices, BaseServerComposition, ClientTokens, CountingAddressStub, Primary, addr,
+    aead_tokens, endpoint_config, multipath_args, path_state, run, spawn_binding_driver,
+    standard_client_yukari, standard_entity_yukari, target, thresholds, wait_until, within,
 };
 
 fn client_crypto_capacities() -> ClientCryptoReceiveCapacities {
@@ -164,7 +164,7 @@ enum Connector {
 }
 
 fn drive_case(connector: Connector) {
-    use nitori_hetero::sum::Sum1;
+    use nitori_hetero::sum::Sum2;
     use sakuya_link::Link as _;
     use tokio::time::Instant;
 
@@ -209,10 +209,16 @@ fn drive_case(connector: Connector) {
             crate::orchestrators::fixtures::DEADLINE,
         );
         let (_, server_binding_driver_1) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+            .add_accepting_binding::<_, Primary>(
+                net.bind(server_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         let (_, server_binding_driver_2) = server_endpoint
-            .add_accepting_binding(net.bind(server_addr_2), BindingDeclarations::default())
+            .add_accepting_binding::<_, Primary>(
+                net.bind(server_addr_2),
+                BindingDeclarations::default(),
+            )
             .unwrap();
 
         let client_cfg = ClientConfig::new(
@@ -233,7 +239,10 @@ fn drive_case(connector: Connector) {
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_1000_0000_0000));
         let (client_handle, client_binding_driver) = client_endpoint
-            .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+            .add_connect_only_binding::<_, Primary>(
+                net.bind(client_addr),
+                BindingDeclarations::default(),
+            )
             .unwrap();
         let client_handle = Rc::new(client_handle);
 
@@ -249,7 +258,10 @@ fn drive_case(connector: Connector) {
             .and_then(pending_connect::Case::second_address)
         {
             let (_, driver) = server_endpoint
-                .add_accepting_binding(net.bind(address), BindingDeclarations::default())
+                .add_accepting_binding::<_, Primary>(
+                    net.bind(address),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
             tasks.push(spawn_binding_driver(driver));
         }
@@ -299,7 +311,10 @@ fn drive_case(connector: Connector) {
         let other_addr = addr("127.0.0.1:50001");
         let alternate_binding = wrong_local.then(|| {
             let (handle, driver) = client_endpoint
-                .add_connect_only_binding(net.bind(other_addr), BindingDeclarations::default())
+                .add_connect_only_binding::<_, Primary>(
+                    net.bind(other_addr),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
             tasks.push(spawn_binding_driver(driver));
             Rc::new(handle)
@@ -311,7 +326,10 @@ fn drive_case(connector: Connector) {
         let log = Rc::clone(&contacts);
         let client_orch_task = if new_binding {
             let (handle, driver) = client_endpoint
-                .add_connect_only_binding(net.bind(new_local), BindingDeclarations::default())
+                .add_connect_only_binding::<_, Primary>(
+                    net.bind(new_local),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
             tasks.push(spawn_binding_driver(driver));
             let handle = Rc::new(handle);
@@ -349,7 +367,7 @@ fn drive_case(connector: Connector) {
                             .await
                             .map_err(|_| ())
                             .map(|outgoing| {
-                                assert_eq!(outgoing.link().id().local, Sum1::V0(new_local));
+                                assert_eq!(outgoing.link().id().local, Sum2::V0(new_local));
                                 outgoing.link().clone()
                             })
                     }
@@ -407,8 +425,8 @@ fn drive_case(connector: Connector) {
                             let link = outgoing.link();
                             if let Some(observer) = &observer {
                                 super::fixtures::assert_live_source(observer, actual);
-                                assert_eq!(link.id().local, Sum1::V0(actual));
-                                assert_eq!(link.id().peer, Sum1::V0(peer));
+                                assert_eq!(link.id().local, Sum2::V0(actual));
+                                assert_eq!(link.id().peer, Sum2::V0(peer));
                                 times.borrow_mut().push(Instant::now());
                             }
                             if let Some(gate) = &gate {
@@ -588,7 +606,10 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 crate::orchestrators::fixtures::DEADLINE,
             );
             let (_, server_binding_driver) = server_endpoint
-                .add_accepting_binding(net.bind(server_addr), BindingDeclarations::default())
+                .add_accepting_binding::<_, Primary>(
+                    net.bind(server_addr),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
 
             let client_cfg = ClientConfig::new(
@@ -605,7 +626,10 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             .unwrap();
             let client_endpoint = crate::host::client(endpoint_config(0xc11e_3000_0000_0000));
             let (client_handle, client_binding_driver) = client_endpoint
-                .add_connect_only_binding(net.bind(client_addr), BindingDeclarations::default())
+                .add_connect_only_binding::<_, Primary>(
+                    net.bind(client_addr),
+                    BindingDeclarations::default(),
+                )
                 .unwrap();
             let client_handle = Rc::new(client_handle);
 

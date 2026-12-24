@@ -23,5 +23,4 @@ mod driver_tree {
     pub mod withdrawal_crossing;
 }
 
-#[path = "support/host.rs"]
-mod host;
+use yukari_test_support::host;

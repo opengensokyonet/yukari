@@ -9,5 +9,4 @@ mod orchestrators {
     pub mod scenarios;
 }
 
-#[path = "../../yukari_connection/tests/support/host.rs"]
-mod host;
+use yukari_test_support::host;

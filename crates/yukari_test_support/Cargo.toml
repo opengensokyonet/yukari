@@ -1,0 +1,33 @@
+[package]
+name = "yukari_test_support"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "What yukari's integration tests share: the hosts of their endpoints and a base composition of a connection, for tests only"
+
+[lib]
+# A test build of the library would compile every connection in it again.
+test = false
+doctest = false
+
+[dependencies]
+bytes.workspace = true
+kasen_handshake = { workspace = true, features = ["std"] }
+nitori_clock_tokio.workspace = true
+nitori_crypto.workspace = true
+nitori_crypto_aws_lc.workspace = true
+nitori_hetero.workspace = true
+nitori_sync = { workspace = true, features = ["std"] }
+sakuya_connection = { workspace = true, features = ["test-util"] }
+sakuya_connection_multipath.workspace = true
+sakuya_datagram_routing_v1.workspace = true
+sakuya_endpoint_v1.workspace = true
+sakuya_recovery_v1.workspace = true
+sakuya_test_support = { workspace = true, features = ["driving"] }
+sakuya_var_int.workspace = true
+sakuya_wire.workspace = true
+sakuya_wire_v1.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+yukari_connection.workspace = true
+yukari_wire.workspace = true
