@@ -11,13 +11,20 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use nitori_driver::need::Cap;
 use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
 use sakuya_connection_multipath::paths::State as PathState;
+use sakuya_endpoint_v1::config::BindingDeclarations;
 use sakuya_wire_multipath::path_id::PathId;
-use yukari_connection::{capabilities::YukariClientCap, publish_table::PublishedCandidate};
+use yukari_connection::{
+    capabilities::{YukariClientCap, YukariEntityCap, YukariEntityProbeCap},
+    publish_table::PublishedCandidate,
+};
 use yukari_wire::reachability::Reachability;
 
 use super::{
     client_prepayment::{ClientPrepaymentRig, ConnectCounts, DriverMode},
-    fixtures::{BaseClientChoices, BaseParts, addr, path_state, run, wait_until, within},
+    fixtures::{
+        BaseClientChoices, BaseParts, BaseServerChoices, Primary, addr, path_state, run,
+        spawn_binding_driver, wait_until, within,
+    },
 };
 
 #[test]
@@ -226,6 +233,158 @@ fn client_validated_peer_ip_lifts_per_target_cap_immediately() {
             .await;
         })
         .await;
+
+        rig.finish().await;
+    });
+}
+
+/// The entity answers one of the pairings toward a victim from an address of
+/// its own, on the same path ID. The path opens there, but only the address
+/// that validated is relieved of its limit.
+#[test]
+fn client_validation_from_another_ip_keeps_the_probed_targets_cap() {
+    run(async {
+        let counts: ConnectCounts = Rc::new(RefCell::new(BTreeMap::new()));
+        let mut rig = ClientPrepaymentRig::start(
+            909,
+            addr("198.51.100.1:443"),
+            addr("192.0.2.1:50000"),
+            8,
+            20,
+            DriverMode::CountingOrchestrator(counts.clone()),
+        )
+        .await;
+
+        let (own_binding, own_binding_driver) = rig
+            .server_endpoint
+            .add_connect_only_binding::<_, Primary>(
+                rig.net.bind(addr("198.51.100.7:7000")),
+                BindingDeclarations::default(),
+            )
+            .unwrap();
+        rig.tasks.push(spawn_binding_driver(own_binding_driver));
+        let own_link = within(
+            "link from the entity's own address",
+            own_binding.connect_link(rig.client_addr),
+        )
+        .await
+        .unwrap()
+        .link()
+        .clone();
+
+        let victim_ip = Ipv4Addr::new(203, 0, 113, 99);
+        let victims: Vec<SocketAddr> = (4001..=4005)
+            .map(|p| SocketAddr::V4(SocketAddrV4::new(victim_ip, p)))
+            .collect();
+        let candidates: Vec<_> = victims
+            .iter()
+            .map(|&address| PublishedCandidate {
+                address,
+                reachability: Reachability::Punch,
+            })
+            .collect();
+        rig.publish(&candidates);
+
+        let pending_probes = || {
+            rig.server_conn
+                .lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(|l| {
+                    let ConnectionLoan::Live(g) = l else {
+                        panic!("server ended");
+                    };
+                    g.pending_probes()
+                })
+        };
+        wait_until("victim burst exhausted and a pairing received", || {
+            rig.client_target_retry_after(victims[0]).is_some() && !pending_probes().is_empty()
+        })
+        .await;
+        let probe = pending_probes().remove(0);
+        let path_id = probe.path_id();
+        rig.server_conn
+            .lend_connection::<Cap<YukariEntityProbeCap<BaseServerChoices, BaseParts>>, (), _>(
+                |l| {
+                    let ConnectionLoan::Live(g) = l else {
+                        panic!("server ended");
+                    };
+                    assert!(g.submit(&probe, own_link).is_ok());
+                },
+            );
+        wait_until("path opens from the entity's own address", || {
+            path_state(&rig.client_state, path_id) == Some(PathState::Open)
+        })
+        .await;
+
+        // Stay inside the 15s cooldown window of the victim.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for &victim in &victims {
+            assert!(
+                rig.client_target_retry_after(victim).is_some(),
+                "validation from another IP lifted the cap of {victim}"
+            );
+        }
+        assert_eq!(
+            counts.borrow().values().sum::<usize>(),
+            2,
+            "no further victim port may be tried (counts={:?})",
+            *counts.borrow()
+        );
+        let (_pkts, victim_bytes, _) = rig.victim_stats(&victims);
+        assert!(
+            victim_bytes <= 1024,
+            "victim bytes must stay <= 1024 B, got {victim_bytes}"
+        );
+
+        drop(own_binding);
+        rig.finish().await;
+    });
+}
+
+/// A local network change clears the limits and wakes the sleeping driver.
+#[test]
+fn client_network_change_lifts_per_target_cap_immediately() {
+    run(async {
+        let counts: ConnectCounts = Rc::new(RefCell::new(BTreeMap::new()));
+        let rig = ClientPrepaymentRig::start(
+            1010,
+            addr("198.51.100.1:443"),
+            addr("192.0.2.1:50000"),
+            8,
+            20,
+            DriverMode::CountingOrchestrator(counts.clone()),
+        )
+        .await;
+
+        let targets: Vec<SocketAddr> = (4431..=4433)
+            .map(|p| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 60), p)))
+            .collect();
+        let candidates: Vec<_> = targets
+            .iter()
+            .map(|&address| PublishedCandidate {
+                address,
+                reachability: Reachability::Open,
+            })
+            .collect();
+        rig.publish(&candidates);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(counts.borrow().values().sum::<usize>(), 2);
+        assert!(rig.client_target_retry_after(targets[2]).is_some());
+
+        rig.client_conn
+            .lend_connection::<Cap<YukariClientCap<BaseClientChoices, BaseParts>>, (), _>(|l| {
+                let ConnectionLoan::Live(mut g) = l else {
+                    panic!("client ended");
+                };
+                g.refill_quota_on_network_change();
+            });
+        assert_eq!(rig.client_target_retry_after(targets[2]), None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            targets
+                .iter()
+                .all(|target| counts.borrow().get(target) == Some(&1)),
+            "the third port must go without waiting 15s (counts={:?})",
+            *counts.borrow()
+        );
 
         rig.finish().await;
     });

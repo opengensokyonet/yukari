@@ -427,7 +427,12 @@ pub enum BeginPairAndProbeError<C> {
         /// Expected entity address from `PAIR_PATH`.
         expected: SocketAddr,
     },
-    /// Client probe quota could not cover the probe prepayment and reserve floor.
+    /// Client probe quota could not cover the probe prepayment.
+    ///
+    /// Either the connection's bucket is short of the prepayment plus the
+    /// reserve floor, or the limit on the unvalidated entity target refused
+    /// the probe. The latter includes a full table of tracked targets.
+    /// [`YukariClientGuard::target_probe_retry_after`] reads that limit.
     #[snafu(display("insufficient client probe quota to start pairing"))]
     QuotaExhausted {
         /// Underlying quota exhaustion details.

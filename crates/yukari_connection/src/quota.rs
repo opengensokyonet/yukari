@@ -298,9 +298,9 @@ impl ProbePrepayment {
 
 /// Probe quota could not satisfy a charge request.
 ///
-/// This error may reflect either the per-connection probe token bucket or an
-/// entity's per-unvalidated-target prepayment budget (including when the
-/// tracked unvalidated-target table is full).
+/// This error may reflect either the per-connection probe token bucket or the
+/// prepayment budget that the client and the entity each keep per unvalidated
+/// target (including when the tracked unvalidated-target table is full).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
 #[snafu(display("probe quota exhausted: {available} bytes available, {required} bytes required"))]
 pub struct QuotaExhaustedError {

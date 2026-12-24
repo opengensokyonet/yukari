@@ -177,8 +177,10 @@ impl ClientPrepaymentRig {
         )
         .unwrap();
         let client_endpoint = crate::host::client(endpoint_config(0xc11e_9000_0000_0000 ^ seed));
+        // Like a UDP socket, also take packets from peers the client never
+        // contacted.
         let (client_binding, client_binding_driver) = client_endpoint
-            .add_connect_only_binding::<_, Primary>(
+            .add_accepting_binding::<_, Primary>(
                 net.bind(client_addr),
                 BindingDeclarations::default(),
             )
@@ -331,6 +333,16 @@ impl ClientPrepaymentRig {
                     panic!("client ended");
                 };
                 g.probe_quota().unwrap().available_bytes
+            })
+    }
+
+    pub(super) fn client_target_retry_after(&self, target: SocketAddr) -> Option<Duration> {
+        self.client_conn
+            .lend_connection::<Cap<YukariClientCap<BaseClientChoices, BaseParts>>, (), _>(|l| {
+                let ConnectionLoan::Live(mut g) = l else {
+                    panic!("client ended");
+                };
+                g.target_probe_retry_after(target)
             })
     }
 

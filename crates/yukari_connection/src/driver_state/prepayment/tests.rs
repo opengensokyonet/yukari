@@ -681,3 +681,72 @@ fn target_retry_after_reports_table_full_slot_release_without_pruning() {
         MAX_TRACKED_UNVALIDATED_TARGETS
     );
 }
+
+/// A driver sleeps for the predicted wait and then submits. A disagreement
+/// between the prediction and the check would make it spin or oversleep.
+#[test]
+fn target_retry_after_agrees_with_check_target_charge_over_random_schedules() {
+    let clock = TestClock::default();
+    let add = |at: TestInstant, by: Duration| clock.checked_add(at, by);
+    // xorshift64 from a fixed seed.
+    let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
+    let mut refused_by_budget = 0_u32;
+    let mut refused_by_full_table = 0_u32;
+    for prepaid in [1, 512, 1199] {
+        // Few hosts exhaust their budgets, many hosts fill the table.
+        for hosts in [3, 400] {
+            let mut tracker = UnvalidatedPrepaymentTracker::<TestInstant>::for_client();
+            let mut now = TestInstant::ZERO;
+            for id in 1..=2000_u32 {
+                // Alternate bursts with stretches in which budgets refill.
+                let max_step_ms = if id % 1000 < 500 { 20 } else { 700 };
+                now = now + Duration::from_millis(next() % max_step_ms);
+                let host = next() % hosts;
+                let entity = format!(
+                    "203.0.{}.{}:{}",
+                    host / 200,
+                    host % 200 + 1,
+                    1000 + next() % 5
+                );
+                let pair = v4_pair(&entity, "192.0.2.1:50000");
+                let ip = pair.entity().ip();
+
+                let predicted = tracker.target_retry_after(ip, prepaid, prepaid, now, add);
+                let checked = tracker.check_target_charge(pair, prepaid, prepaid, now, add);
+                assert_eq!(
+                    predicted,
+                    checked.err().map(|error| error.retry_after()),
+                    "{entity} at {now:?}"
+                );
+                let Some(wait) = predicted else {
+                    let path_id = PathId::new(id);
+                    let link = dummy_link();
+                    tracker.commit_probe_prechecked(path_id, pair, link, prepaid, prepaid, now);
+                    // Overlapping probes are not the subject here.
+                    tracker.on_path_ended(path_id);
+                    continue;
+                };
+                let key = UnvalidatedTargetKey::from_ip(ip);
+                if tracker.unvalidated_targets.contains_key(&key) {
+                    refused_by_budget += 1;
+                } else {
+                    refused_by_full_table += 1;
+                }
+                assert!(!wait.is_zero(), "a zero wait would make the driver spin");
+                assert_eq!(
+                    tracker.target_retry_after(ip, prepaid, prepaid, now + wait, add),
+                    None,
+                    "{entity} still refused after the announced {wait:?}"
+                );
+            }
+        }
+    }
+    assert!(refused_by_budget > 0);
+    assert!(refused_by_full_table > 0);
+}
