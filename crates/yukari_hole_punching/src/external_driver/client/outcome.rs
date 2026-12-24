@@ -31,7 +31,7 @@ impl<I, C> From<Result<PairedPath<I>, BeginPairAndProbeError<C>>> for PairOutcom
             Err(BeginPairAndProbeError::ClaimAndAdd { source }) => match source {
                 ClaimNextAndAddError::ConnectionClosed { .. }
                 | ClaimNextAndAddError::Claim {
-                    source: OpenPathError::NotNegotiated,
+                    source: OpenPathError::NotNegotiated { .. },
                 } => Self::Closed,
                 ClaimNextAndAddError::Claim {
                     source: OpenPathError::Blocked { .. },
@@ -43,7 +43,7 @@ impl<I, C> From<Result<PairedPath<I>, BeginPairAndProbeError<C>>> for PairOutcom
                     Self::MigrationRequired
                 }
                 ClaimNextAndAddError::Claim {
-                    source: OpenPathError::ConnectionIdsExhausted,
+                    source: OpenPathError::ConnectionIdsExhausted { .. },
                 }
                 | ClaimNextAndAddError::AddLink { .. } => Self::Failed,
             },
