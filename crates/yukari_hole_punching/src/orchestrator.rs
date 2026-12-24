@@ -15,20 +15,22 @@ use yukari_wire::error::CANDIDATE_ADDRESS_WITHDRAWN;
 use yukari_wire::frame::pair_path::PairAddresses;
 use yukari_wire::reachability::Reachability;
 
-use crate::policy::{OrchestratorConfig, select_pair_addresses};
-use yukari_connection::candidate_table::{CandidateEntry, CandidateTable};
+use crate::policy::OrchestratorConfig;
+use yukari_connection::candidate_table::CandidateTable;
 use yukari_connection::capabilities::{PairedPath, PathAbandonment, ProbeQuotaSnapshot};
 use yukari_connection::pairing::ClientPairingCore;
 use yukari_connection::policy::AddressFilterPolicy;
-use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
+use yukari_connection::quota::ProbeTokenBucket;
 
 mod backoff;
 mod refusals;
+mod selection;
 mod target_waits;
 
 use backoff::BackoffState;
 pub(crate) use refusals::AddressPair;
 use refusals::Refusals;
+use selection::{PairSelection, bytes_after_probe, orchestrator_priority};
 use target_waits::TargetWaits;
 
 /// Maximum number of unexpired retry backoff entries retained for addresses
@@ -106,21 +108,6 @@ struct ActiveDirectPath<I> {
 pub(crate) enum PairBudget<I> {
     Batch(ProbeQuotaSnapshot<I>),
     Sequential(ProbeQuotaSnapshot<I>),
-}
-
-struct PairSelection<'a> {
-    reserve_batch: bool,
-    pairing: &'a ClientPairingCore,
-    filter: AddressFilterPolicy,
-    locals: &'a [LocalSocketInfo],
-    available_bytes: u64,
-    quota_config: ProbeQuotaConfig,
-    target_retry_after: &'a BTreeMap<SocketAddr, Duration>,
-}
-
-struct QuotaDeferral {
-    remaining_bytes: Option<u64>,
-    earliest_target_retry: Option<Duration>,
 }
 
 /// Client-side orchestrator for pairing attempts, exponential retry backoff,
@@ -651,107 +638,6 @@ where
         actions
     }
 
-    // Return quota deferral signals only when connection quota or per-target
-    // prepayment limits deferred an eligible pair. The mechanism checks and
-    // charges each attempt when it actually starts.
-    fn select_pairs(
-        &self,
-        now: I,
-        sorted: &[CandidateEntry],
-        selection: PairSelection<'_>,
-        actions: &mut Vec<ClientOrchestratorAction>,
-    ) -> QuotaDeferral {
-        let PairSelection {
-            reserve_batch,
-            pairing,
-            filter,
-            locals,
-            available_bytes,
-            quota_config,
-            target_retry_after,
-        } = selection;
-        let mut virtual_tokens = available_bytes;
-        let mut deferred_by_quota = false;
-        let mut earliest_target_retry: Option<Duration> = None;
-
-        for entry in sorted {
-            if !filter.is_allowed(entry.address) {
-                continue;
-            }
-            if self.probing_paths.values().any(|&a| a == entry.address) {
-                continue;
-            }
-            if self
-                .active_paths
-                .values()
-                .any(|p| p.entity_addr == Some(entry.address))
-            {
-                continue;
-            }
-            if self.refusals.is_forbidden(entry.address) {
-                continue;
-            }
-            if pairing.is_withdrawn_blocked(entry.address, entry.generation) {
-                continue;
-            }
-            if self
-                .backoffs
-                .get(&entry.address)
-                .is_some_and(|backoff| backoff.is_waiting(now))
-            {
-                continue;
-            }
-
-            let chosen = self
-                .refusals
-                .choose_local(entry.address, now, locals, |info| {
-                    select_pair_addresses(
-                        entry.address,
-                        info.local,
-                        &info.external_observations,
-                        &filter,
-                    )
-                    .map(|addresses| (addresses, info.local))
-                });
-            let Some((addresses, local)) = chosen else {
-                continue;
-            };
-
-            let predicted = target_retry_after.get(&entry.address).copied();
-            if predicted.is_some() || self.target_waits.contains(&entry.address) {
-                let refused = self.target_waits.remaining(&entry.address, now);
-                if let Some(wait) = predicted.max(refused) {
-                    earliest_target_retry = min_opt(earliest_target_retry, wait);
-                }
-                continue;
-            }
-
-            let Some(after_virtual) =
-                bytes_after_probe(virtual_tokens, &quota_config, entry.reachability)
-            else {
-                deferred_by_quota = true;
-                continue;
-            };
-
-            // Only a batch needs to fit as a whole. A sequential driver
-            // keeps one eligible request alive and refreshes after admission.
-            if reserve_batch {
-                virtual_tokens = after_virtual;
-            }
-            actions.push(ClientOrchestratorAction::StartPair {
-                addresses,
-                local,
-                reachability: entry.reachability,
-                generation: entry.generation,
-            });
-        }
-
-        QuotaDeferral {
-            remaining_bytes: deferred_by_quota.then_some(virtual_tokens),
-            earliest_target_retry,
-        }
-    }
-
     /// Returns the earliest upcoming timer deadline across debounce, pending
     /// retry backoffs, quota refill waits, keepalive pings, and consent timeouts.
     ///
@@ -815,26 +701,6 @@ where
         }
 
         earliest
-    }
-}
-
-/// Bytes left in the connection bucket after one probe, or `None` if the probe
-/// would cut into the reserve for `reachability`.
-fn bytes_after_probe(
-    available_bytes: u64,
-    config: &ProbeQuotaConfig,
-    reachability: Reachability,
-) -> Option<u64> {
-    available_bytes
-        .checked_sub(config.prepaid_per_probe())
-        .filter(|&left| left >= config.reserve().for_reachability(reachability))
-}
-
-const fn orchestrator_priority(reachability: Reachability) -> u8 {
-    match reachability {
-        Reachability::Open => 0,
-        Reachability::Punch => 1,
-        Reachability::Relay => 2,
     }
 }
 
