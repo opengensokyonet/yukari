@@ -17,6 +17,7 @@ use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
 mod backoff_bounds;
 mod keepalive;
+mod refusals;
 
 /// The candidate address limit that the client mechanism advertises in these
 /// tests.

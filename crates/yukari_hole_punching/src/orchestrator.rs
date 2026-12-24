@@ -22,6 +22,13 @@ use yukari_connection::pairing::ClientPairingCore;
 use yukari_connection::policy::AddressFilterPolicy;
 use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 
+mod backoff;
+mod refusals;
+
+use backoff::BackoffState;
+pub(crate) use refusals::AddressPair;
+use refusals::Refusals;
+
 /// Maximum number of unexpired retry backoff entries retained for addresses
 /// that are no longer present in the current candidate table.
 ///
@@ -88,13 +95,6 @@ pub enum ClientOrchestratorAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BackoffState<I> {
-    failures: u32,
-    retry_after: Option<I>,
-    deadline_armed: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveDirectPath<I> {
     entity_addr: Option<SocketAddr>,
     last_new_ack_at: I,
@@ -123,6 +123,7 @@ pub struct ClientOrchestrator<I> {
     debounce_until: Option<I>,
     quota_wait_until: Option<I>,
     backoffs: BTreeMap<SocketAddr, BackoffState<I>>,
+    refusals: Refusals<I>,
     probing_paths: BTreeMap<PathId, SocketAddr>,
     active_paths: BTreeMap<PathId, ActiveDirectPath<I>>,
 }
@@ -138,6 +139,7 @@ where
             debounce_until: None,
             quota_wait_until: None,
             backoffs: BTreeMap::new(),
+            refusals: Refusals::new(),
             probing_paths: BTreeMap::new(),
             active_paths: BTreeMap::new(),
         }
@@ -178,6 +180,48 @@ where
         if let Some(backoff) = self.backoffs.get_mut(&entity_addr) {
             backoff.deadline_armed = false;
         }
+    }
+
+    /// Records that pairing on `path_id` was started from `local`, from where
+    /// the connection no longer refuses it.
+    pub(crate) fn started_from(
+        &mut self,
+        path_id: PathId,
+        local: SocketAddr,
+        entity_addr: SocketAddr,
+    ) {
+        self.refusals.pair_started(local, entity_addr);
+        self.started(path_id, entity_addr);
+    }
+
+    /// Names the pair of the link request under way, if any, for the next
+    /// polls to keep to it.
+    pub(crate) fn set_connecting(&mut self, connecting: Option<AddressPair>) {
+        self.refusals.set_connecting(connecting);
+    }
+
+    /// Records that the peer forbids additional paths to its handshake
+    /// address. The connection never lifts this, so neither a network change
+    /// nor a new generation makes the address a choice again.
+    pub(crate) fn on_handshake_address_forbidden(&mut self, entity_addr: SocketAddr) {
+        self.refusals.forbid_handshake_address(entity_addr);
+        self.backoffs.remove(&entity_addr);
+    }
+
+    /// Records that `entity_addr` is a preferred address, which the initial
+    /// path has to migrate to before another path uses it from `local`.
+    ///
+    /// Other local ends remain a choice at once. This one is retried after
+    /// the exponential backoff, as the initial path can leave it meanwhile.
+    pub(crate) fn on_migration_required_with(
+        &mut self,
+        local: SocketAddr,
+        entity_addr: SocketAddr,
+        now: I,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
+        self.refusals
+            .refuse_pair(local, entity_addr, &self.config, now, checked_add);
     }
 
     /// Records that `path_id` completed validation, moving it into active
@@ -271,24 +315,13 @@ where
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let failures = self
-            .backoffs
-            .get(&entity_addr)
-            .map_or(1, |b| b.failures.saturating_add(1));
-        let delay = compute_backoff(
-            self.config.retry_backoff_initial(),
-            self.config.retry_backoff_max(),
-            failures,
+        let backoff = BackoffState::after_failure(
+            self.backoffs.get(&entity_addr),
+            &self.config,
+            now,
+            checked_add,
         );
-        let retry_after = checked_add(now, delay).filter(|&at| at > now);
-        self.backoffs.insert(
-            entity_addr,
-            BackoffState {
-                failures,
-                retry_after,
-                deadline_armed: retry_after.is_some(),
-            },
-        );
+        self.backoffs.insert(entity_addr, backoff);
     }
 
     /// Records failure or abandonment of `path_id`.
@@ -382,6 +415,7 @@ where
         if self.debounce_until.is_some_and(|deadline| now >= deadline) {
             self.debounce_until = None;
             self.backoffs.clear();
+            self.refusals.on_network_change();
             return true;
         }
         false
@@ -477,13 +511,9 @@ where
 
         // 3. Disarm any backoff deadlines that have arrived.
         for backoff in self.backoffs.values_mut() {
-            if backoff
-                .retry_after
-                .is_none_or(|retry_after| now >= retry_after)
-            {
-                backoff.deadline_armed = false;
-            }
+            backoff.disarm_if_due(now);
         }
+        self.refusals.disarm_due(now);
 
         // 4. Select new candidates if not waiting in network change debounce.
         self.quota_wait_until = None;
@@ -519,6 +549,8 @@ where
                 self.backoffs.remove(&addr);
             }
         }
+
+        self.refusals.retain_current(&candidate_addrs, locals);
 
         sorted.sort_by_key(|entry| {
             // In a sequential search, two slow failures could otherwise
@@ -592,28 +624,32 @@ where
             {
                 continue;
             }
+            if self.refusals.is_forbidden(entry.address) {
+                continue;
+            }
             if pairing.is_withdrawn_blocked(entry.address, entry.generation) {
                 continue;
             }
-            // An unrepresentable deadline cannot expire. Retrying on
-            // every refresh would loop between immediately failing links.
             if self
                 .backoffs
                 .get(&entry.address)
-                .is_some_and(|b| b.retry_after.is_none_or(|retry_after| now < retry_after))
+                .is_some_and(|backoff| backoff.is_waiting(now))
             {
                 continue;
             }
 
-            let Some((addresses, local)) = locals.iter().find_map(|info| {
-                select_pair_addresses(
-                    entry.address,
-                    info.local,
-                    &info.external_observations,
-                    &filter,
-                )
-                .map(|addresses| (addresses, info.local))
-            }) else {
+            let chosen = self
+                .refusals
+                .choose_local(entry.address, now, locals, |info| {
+                    select_pair_addresses(
+                        entry.address,
+                        info.local,
+                        &info.external_observations,
+                        &filter,
+                    )
+                    .map(|addresses| (addresses, info.local))
+                });
+            let Some((addresses, local)) = chosen else {
                 continue;
             };
 
@@ -664,13 +700,11 @@ where
             earliest = min_opt(earliest, refill_at);
         }
 
-        for (&addr, backoff) in &self.backoffs {
-            if !backoff.deadline_armed {
-                continue;
-            }
-            let Some(retry_after) = backoff.retry_after else {
-                continue;
-            };
+        let backoffs = self
+            .backoffs
+            .iter()
+            .filter_map(|(&addr, backoff)| Some((addr, backoff.armed_deadline()?)));
+        for (addr, retry_after) in backoffs.chain(self.refusals.armed_deadlines()) {
             if self.probing_paths.values().any(|&a| a == addr)
                 || self
                     .active_paths
@@ -728,12 +762,6 @@ where
     } else {
         Duration::ZERO
     }
-}
-
-fn compute_backoff(initial: Duration, max: Duration, failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(31);
-    let factor = 1u32 << shift;
-    initial.checked_mul(factor).unwrap_or(max).min(max)
 }
 
 fn min_opt<I: Ord + Copy>(current: Option<I>, candidate: I) -> Option<I> {

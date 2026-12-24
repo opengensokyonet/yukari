@@ -34,6 +34,7 @@ use yukari_connection::{
 };
 
 use super::{ChoicesOf, LinkOf, ProtocolOf, YukariEntityAccess, with_open_entity};
+use crate::policy::same_wire_address;
 
 /// A server composition whose Yukari probe guard can claim a prepared path.
 pub trait YukariEntityProbeAccess:
@@ -169,10 +170,6 @@ enum State<F, L> {
     Connecting(Pin<Box<F>>),
     Ready(L),
     Failed,
-}
-
-fn same_wire_address(a: SocketAddr, b: SocketAddr) -> bool {
-    a.ip() == b.ip() && a.port() == b.port()
 }
 
 // Match PublishTable::sync_desired, including first entry on ties.

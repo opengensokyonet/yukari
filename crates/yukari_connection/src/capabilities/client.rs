@@ -484,6 +484,11 @@ where
     /// Returns [`BeginPairAndProbeError`] without debiting quota or queuing any
     /// `PAIR_PATH` frame if Yukari is not enabled, candidate/filter/link checks
     /// fail, quota is exhausted, or claiming/adding the link path fails.
+    ///
+    /// Claiming also fails for an entity address the connection refuses (RFC
+    /// 10069 §2.2): the address of the handshake if the entity sent
+    /// `disable_active_migration`, and a preferred address of the entity from
+    /// the local address of the initial path before that path has migrated.
     pub fn begin_pair_and_probe(
         self,
         link: T::Link,

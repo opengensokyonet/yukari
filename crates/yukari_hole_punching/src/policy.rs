@@ -5,6 +5,11 @@ use snafu::Snafu;
 use yukari_connection::policy::AddressFilterPolicy;
 use yukari_wire::frame::pair_path::PairAddresses;
 
+/// Whether both have the IP address and the port that the wire carries.
+pub(crate) fn same_wire_address(a: SocketAddr, b: SocketAddr) -> bool {
+    a.ip() == b.ip() && a.port() == b.port()
+}
+
 /// Selects the same-family `(entity, client)` [`PairAddresses`] for pairing.
 ///
 /// Selection rules:

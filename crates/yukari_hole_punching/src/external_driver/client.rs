@@ -6,7 +6,6 @@ use core::{
     ops::ControlFlow,
     pin::{Pin, pin},
     task::Poll,
-    time::Duration,
 };
 
 use nitori_driver::{
@@ -32,7 +31,7 @@ use sakuya_connection::{
 use sakuya_connection_multipath::{
     MultipathChoices, Part as MultipathPart,
     application::{AbandonPaths, PathAccess},
-    paths::{ClaimNextAndAddError, ClaimPathPosition, PathAdmissions, claim::OpenPathError},
+    paths::{ClaimPathPosition, PathAdmissions},
 };
 use sakuya_link::Link;
 use sakuya_var_int::VarInt;
@@ -52,7 +51,7 @@ use yukari_connection::{
 };
 
 use crate::orchestrator::{
-    ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairBudget,
+    AddressPair, ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairBudget,
 };
 use crate::policy::OrchestratorConfig;
 
@@ -200,15 +199,6 @@ enum Negotiation {
     Waiting(ObserverChanged),
 }
 
-enum PairOutcome<I> {
-    Started(PairedPath<I>),
-    QuotaBlocked(Duration),
-    Blocked,
-    Skipped,
-    Failed,
-    Closed,
-}
-
 // A link request may span observer changes, timer deadlines and a
 // replacement of a candidate by a new generation at the same address.
 struct PairLink<F, L> {
@@ -226,6 +216,13 @@ enum LinkRequest<F, L> {
 }
 
 impl<F, L> PairLink<F, L> {
+    fn address_pair(&self) -> AddressPair {
+        AddressPair {
+            entity: self.addresses.entity(),
+            local: self.local,
+        }
+    }
+
     fn action(&self) -> ClientOrchestratorAction {
         ClientOrchestratorAction::StartPair {
             addresses: self.addresses,
@@ -388,6 +385,12 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 /// replies on returned links to reach this connection and keep the selected
 /// local end consistent with its external observations. A changed selection
 /// cancels the outstanding request. A mismatched link follows failure backoff.
+///
+/// The connection can refuse a selected address (RFC 10069 §2.2). The next
+/// local address is tried at once when the peer address is a preferred
+/// address of the server that only the initial path can use from this one,
+/// which is retried after a backoff. The address of the handshake is not
+/// requested again once the peer forbids additional paths to it.
 pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
     handle: ConnectionHandle<S>,
     config: OrchestratorConfig,
@@ -455,6 +458,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             return;
         };
         let mut actions = Vec::new();
+        orchestrator.set_connecting(connecting.as_ref().map(PairLink::address_pair));
         if !with_client_clock(&handle, |clock, _| {
             for (id, at) in facts.acknowledgments {
                 orchestrator.on_new_ack(id, at);
@@ -594,6 +598,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             };
             let PairLink {
                 addresses,
+                local,
                 reachability,
                 generation,
                 ..
@@ -614,63 +619,21 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 .lend_connection::<Cap<YukariClientPairCap<ChoicesOf<S>, ProtocolOf<S>>>, (), _>(
                     |loan| match loan {
                         ConnectionLoan::Ended(_) => PairOutcome::Closed,
-                        ConnectionLoan::Live(guard) => {
-                            match DriverOf::<S>::begin_pair_and_track(
-                                guard,
-                                link,
-                                addresses,
-                                reachability,
-                                generation,
-                            ) {
-                                Ok(path) => PairOutcome::Started(path),
-                                Err(BeginPairAndProbeError::NotEnabled) => PairOutcome::Closed,
-                                Err(BeginPairAndProbeError::QuotaExhausted { source }) => {
-                                    PairOutcome::QuotaBlocked(source.retry_after())
-                                }
-                                Err(BeginPairAndProbeError::ClaimAndAdd {
-                                    source: ClaimNextAndAddError::ConnectionClosed { .. },
-                                }) => PairOutcome::Closed,
-                                Err(BeginPairAndProbeError::ClaimAndAdd {
-                                    source:
-                                        ClaimNextAndAddError::Claim {
-                                            source: OpenPathError::NotNegotiated,
-                                        },
-                                }) => PairOutcome::Closed,
-                                Err(BeginPairAndProbeError::ClaimAndAdd {
-                                    source:
-                                        ClaimNextAndAddError::Claim {
-                                            source: OpenPathError::Blocked { .. },
-                                        },
-                                }) => PairOutcome::Blocked,
-                                Err(BeginPairAndProbeError::ClaimAndAdd {
-                                    source:
-                                        ClaimNextAndAddError::Claim {
-                                            source: OpenPathError::ConnectionIdsExhausted,
-                                        }
-                                        | ClaimNextAndAddError::AddLink { .. }
-                                        | ClaimNextAndAddError::HandshakeAddressForbidden { .. }
-                                        | ClaimNextAndAddError::PreferredAddressRequiresMigration {
-                                            ..
-                                        },
-                                }) => PairOutcome::Failed,
-                                Err(
-                                    BeginPairAndProbeError::CandidateNotFound { .. }
-                                    | BeginPairAndProbeError::CandidateMismatch { .. }
-                                    | BeginPairAndProbeError::CandidateWithdrawnBlocked { .. }
-                                    | BeginPairAndProbeError::AddressFiltered { .. },
-                                ) => PairOutcome::Skipped,
-                                Err(BeginPairAndProbeError::LinkPeerMismatch { .. }) => {
-                                    PairOutcome::Failed
-                                }
-                            }
-                        }
+                        ConnectionLoan::Live(guard) => DriverOf::<S>::begin_pair_and_track(
+                            guard,
+                            link,
+                            addresses,
+                            reachability,
+                            generation,
+                        )
+                        .into(),
                     },
                 );
 
             match outcome {
                 PairOutcome::Closed => return,
                 PairOutcome::Started(path) => {
-                    orchestrator.started(path.path_id(), path.entity());
+                    orchestrator.started_from(path.path_id(), local, path.entity());
                     paths.insert(path.path_id(), path);
                     continue 'refresh;
                 }
@@ -683,6 +646,24 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }
                 }
                 PairOutcome::Blocked => actions.clear(),
+                PairOutcome::HandshakeAddressForbidden => {
+                    orchestrator.on_handshake_address_forbidden(addresses.entity());
+                    continue 'refresh;
+                }
+                PairOutcome::MigrationRequired => {
+                    if !with_client_clock(&handle, |clock, now| {
+                        orchestrator.on_migration_required_with(
+                            local,
+                            addresses.entity(),
+                            now,
+                            |at, by| clock.checked_add(at, by),
+                        );
+                    }) {
+                        return;
+                    }
+                    yield_after_failure().await;
+                    continue 'refresh;
+                }
                 PairOutcome::Failed => {
                     if !with_client_clock(&handle, |clock, now| {
                         orchestrator.on_pair_start_failed_with(
@@ -753,4 +734,6 @@ where
 }
 
 mod changes;
+mod outcome;
 use changes::wait_client_triggers;
+use outcome::PairOutcome;
