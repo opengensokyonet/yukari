@@ -22,13 +22,12 @@ use sakuya_connection::{
     shared::SharedConnection,
     start::PartStarts,
     v1::{
-        Choices, CloseCauseOf,
+        Choices, CloseCauseOf, ServerSide,
         application_handles::{
             connection::{ConnectionAccess, ConnectionHandle},
             entry::ConnectionLoan,
         },
         close::CloseReasonRecord,
-        common_choices::ServerSideTypes,
     },
 };
 use sakuya_link::Link;
@@ -59,7 +58,7 @@ type PublisherNeeds<T, P> = List![
 /// [`yukari_connection::Part`].
 pub trait YukariEntityAccess:
     ConnectionAccess<
-        Choices: Choices<Side: ServerSideTypes, Clock: 'static>,
+        Choices: Choices<Side: ServerSide, Clock: 'static>,
         Protocol: LogicalPathKeys
                       + PartStarts<Self::Choices, Self::Protocol>
                       + ConnectionErrorsOf
@@ -75,7 +74,7 @@ pub trait YukariEntityAccess:
 
 impl<C> YukariEntityAccess for C where
     C: ConnectionAccess<
-            Choices: Choices<Side: ServerSideTypes, Clock: 'static>,
+            Choices: Choices<Side: ServerSide, Clock: 'static>,
             Protocol: LogicalPathKeys
                           + PartStarts<Self::Choices, Self::Protocol>
                           + ConnectionErrorsOf

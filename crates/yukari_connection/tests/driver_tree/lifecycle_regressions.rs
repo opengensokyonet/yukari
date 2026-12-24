@@ -4,10 +4,9 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use std::{cell::RefCell, sync::Arc};
+use std::cell::RefCell;
 
 use bytes::Bytes;
-use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::{driver::ViewField, need::Cap};
@@ -76,10 +75,10 @@ use yukari_wire::{frame::pair_path::PairPathFrame, reachability::Reachability};
 
 use super::{
     fixtures::{
-        AppClose, Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Parts,
-        Server, ServerChoices, ServerComposition, ServerStarts, addr, aead_tokens, endpoint_config,
-        run, spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target,
-        thresholds, wait_until, within,
+        AppClose, Client, ClientChoices, ClientComposition, ClientTokens, Parts, Server,
+        ServerChoices, ServerComposition, addr, aead_tokens, endpoint_config, run,
+        spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target, thresholds,
+        wait_until, within,
     },
     support::{CustomEndpoints, Harness, pair_addrs},
 };
@@ -198,7 +197,6 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         let net = MemoryNetwork::new(TokioClock, 11, server_addr, Impairments::default());
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             ServerCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
                 handshake: 4096,
@@ -239,13 +237,6 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
 
         // Client advertises initial_max_path_id = 0 so server PathId(1) remains truly Unused.
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: Arc::new(TakeOnceTicketMap::new(
-                    SystemClock,
-                    Duration::from_secs(86_400),
-                    4,
-                )),
-            },
             ClientCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
                 handshake: 64 * 1024 + 4,
@@ -295,18 +286,21 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
         let sakuya_test_support::driving::SharedStart {
             connection: client_state,
             driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        } = crate::host::share(
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
+        );
         let client_conn = ConnectionHandle::new(client_state.clone());
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let configured = input.configure::<Server>(server_cfg);
+        let started = input.start::<Server>(server_cfg).unwrap();
         let sakuya_test_support::driving::SharedStart {
             connection: server_state,
             driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        } = crate::host::share(started, crate::host::server_handshake());
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 

@@ -13,9 +13,9 @@ resolver = "3"
 
 [dependencies]
 yukari_wire = { path = "../../crates/yukari_wire" }
-sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "0deffd405dc85e88b91f52811c3512a968367072" }
-sakuya_wire = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "0deffd405dc85e88b91f52811c3512a968367072" }
-sakuya_wire_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "0deffd405dc85e88b91f52811c3512a968367072" }
+sakuya_var_int = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_wire = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
+sakuya_wire_v1 = { version = "0.0.0", git = "https://github.com/opengensokyonet/sakuya", rev = "3291f9d58f3105d2c648ec353a1853079a44847e" }
 libfuzzer-sys = "0.4.13"
 
 [[bin]]

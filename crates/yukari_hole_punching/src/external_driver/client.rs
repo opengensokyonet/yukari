@@ -24,10 +24,9 @@ use sakuya_connection::{
     shared::SharedConnection,
     start::PartStarts,
     v1::{
-        Choices, CloseCauseOf,
+        Choices, ClientSide, CloseCauseOf,
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
         close::CloseReasonRecord,
-        common_choices::ClientSideTypes,
     },
 };
 use sakuya_connection_multipath::{
@@ -98,7 +97,7 @@ pub trait YukariClientOperations<T, P>:
     + Lend<kind::Connection<T, P>, Clock<<T as ConnectionChoices>::Clock>>
 where
     T: Choices<
-            Side: ClientSideTypes,
+            Side: ClientSide,
             Host: MultipathChoices,
             Clock: 'static,
             Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
@@ -122,7 +121,7 @@ where
 impl<Q, T, P> YukariClientOperations<T, P> for Q
 where
     T: Choices<
-            Side: ClientSideTypes,
+            Side: ClientSide,
             Host: MultipathChoices,
             Clock: 'static,
             Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
@@ -160,7 +159,7 @@ where
 pub trait YukariClientAccess:
     PathAccess<
         Choices: Choices<
-            Side: ClientSideTypes,
+            Side: ClientSide,
             Host: MultipathChoices,
             Clock: 'static,
             Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
@@ -179,7 +178,7 @@ pub trait YukariClientAccess:
 impl<C> YukariClientAccess for C where
     C: PathAccess<
             Choices: Choices<
-                Side: ClientSideTypes,
+                Side: ClientSide,
                 Host: MultipathChoices,
                 Clock: 'static,
                 Link: Link<Local: LocalSocketAddr, Peer: LocalSocketAddr>,
@@ -648,7 +647,11 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                                         ClaimNextAndAddError::Claim {
                                             source: OpenPathError::ConnectionIdsExhausted,
                                         }
-                                        | ClaimNextAndAddError::AddLink { .. },
+                                        | ClaimNextAndAddError::AddLink { .. }
+                                        | ClaimNextAndAddError::HandshakeAddressForbidden { .. }
+                                        | ClaimNextAndAddError::PreferredAddressRequiresMigration {
+                                            ..
+                                        },
                                 }) => PairOutcome::Failed,
                                 Err(
                                     BeginPairAndProbeError::CandidateNotFound { .. }

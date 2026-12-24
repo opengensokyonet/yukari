@@ -1,7 +1,7 @@
 use core::{net::SocketAddr, pin::Pin, time::Duration};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
+use kasen_handshake::clock::SystemClock;
 use nitori_clock_tokio::TokioClock;
 use nitori_hetero::list::list;
 use sakuya_connection::{
@@ -32,10 +32,9 @@ use yukari_hole_punching::{
 
 use super::fixtures::{
     AppClose, BaseClient, BaseClientChoices, BaseClientComposition, BaseParts, BaseServer,
-    BaseServerChoices, BaseServerComposition, ClientStarts, ClientTokens, CountingAddressStub,
-    ServerStarts, addr, aead_tokens, endpoint_config, multipath_args, path_state, run,
-    spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target, thresholds,
-    wait_until, within,
+    BaseServerChoices, BaseServerComposition, ClientTokens, CountingAddressStub, addr, aead_tokens,
+    endpoint_config, multipath_args, path_state, run, spawn_binding_driver, standard_client_yukari,
+    standard_entity_yukari, target, thresholds, wait_until, within,
 };
 
 fn client_crypto_capacities() -> ClientCryptoReceiveCapacities {
@@ -51,16 +50,6 @@ fn server_crypto_capacities() -> ServerCryptoReceiveCapacities {
         initial: 16 * 1024 + 4,
         handshake: 4096,
     }
-}
-
-fn client_tickets()
--> Arc<TakeOnceTicketMap<SystemClock, super::fixtures::TlsSynchronization, std::hash::RandomState>>
-{
-    Arc::new(TakeOnceTicketMap::new(
-        SystemClock,
-        Duration::from_secs(86_400),
-        4,
-    ))
 }
 
 async fn verify_auto_pair_keepalive_and_consent_abandon(
@@ -198,7 +187,6 @@ fn drive_case(connector: Connector) {
         let client_table = shared_address_table::<MemoryLink<TokioClock>>();
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             server_crypto_capacities(),
             thresholds(),
             list![
@@ -228,9 +216,6 @@ fn drive_case(connector: Connector) {
             .unwrap();
 
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: client_tickets(),
-            },
             client_crypto_capacities(),
             thresholds(),
             list![
@@ -279,18 +264,21 @@ fn drive_case(connector: Connector) {
         let sakuya_test_support::driving::SharedStart {
             connection: client_state,
             driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        } = crate::host::share(
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
+        );
         let client_conn = ConnectionHandle::new(client_state.clone());
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let configured = input.configure::<BaseServer>(server_cfg);
+        let started = input.start::<BaseServer>(server_cfg).unwrap();
         let sakuya_test_support::driving::SharedStart {
             connection: server_state,
             driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        } = crate::host::share(started, crate::host::server_handshake());
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 
@@ -578,7 +566,6 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             let client_stub = CountingAddressStub::default();
 
             let server_cfg = ServerConnectionConfig::new(
-                ServerStarts,
                 server_crypto_capacities(),
                 thresholds(),
                 list![
@@ -605,9 +592,6 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 .unwrap();
 
             let client_cfg = ClientConfig::new(
-                ClientStarts {
-                    tickets: client_tickets(),
-                },
                 client_crypto_capacities(),
                 thresholds(),
                 list![
@@ -641,18 +625,21 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
             let sakuya_test_support::driving::SharedStart {
                 connection: client_state,
                 driver: client_work,
-            } = crate::host::share(outgoing.start().unwrap());
+            } = crate::host::share(
+                outgoing.start().unwrap(),
+                crate::host::client_handshake(crate::host::client_tickets()),
+            );
             let client_conn = ConnectionHandle::new(client_state.clone());
             tasks.push(crate::host::spawn(client_work));
 
             let Some(input) = within("incoming connection", incoming.recv()).await else {
                 panic!("server stopped accepting");
             };
-            let configured = input.configure::<BaseServer>(server_cfg);
+            let started = input.start::<BaseServer>(server_cfg).unwrap();
             let sakuya_test_support::driving::SharedStart {
                 connection: server_state,
                 driver: server_work,
-            } = crate::host::share(configured.start().unwrap());
+            } = crate::host::share(started, crate::host::server_handshake());
             let server_conn = ConnectionHandle::new(server_state.clone());
             tasks.push(crate::host::spawn(server_work));
 

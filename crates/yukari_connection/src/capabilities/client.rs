@@ -18,10 +18,9 @@ use sakuya_connection::{
     share::LogicalPathKeys,
     start::PartStarts,
     v1::{
-        Choices, CloseCauseOf,
+        Choices, ClientSide, CloseCauseOf,
         application_handles::atomic_caps::{PingPathCap, WakeNormalCap},
         close_request::DatagramAcceptance,
-        common_choices::ClientSideTypes,
         link::LinkClone,
         migration::rules::LinkPathMigrationOf,
     },
@@ -121,7 +120,7 @@ pub struct YukariClientCap<T, P>(PhantomData<fn() -> (T, P)>);
 /// Guard lent by [`YukariClientCap`].
 pub struct YukariClientGuard<
     'a,
-    T: Choices<Side: ClientSideTypes, Clock: 'static>,
+    T: Choices<Side: ClientSide, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
     I: Pos,
 > {
@@ -130,7 +129,7 @@ pub struct YukariClientGuard<
 
 impl<T, P, I> YukariClientGuard<'_, T, P, I>
 where
-    T: Choices<Side: ClientSideTypes, Clock: 'static>,
+    T: Choices<Side: ClientSide, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
     I: YukariClientPosition<T, P>,
 {
@@ -347,7 +346,7 @@ where
 
 impl<T, P> Capability for YukariClientCap<T, P>
 where
-    T: Choices<Side: ClientSideTypes, Clock: 'static>,
+    T: Choices<Side: ClientSide, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     type Needs = YukariClientCapNeeds<T, P>;
@@ -360,7 +359,7 @@ where
 
 impl<T, P> AuthorizedCapability for YukariClientCap<T, P>
 where
-    T: Choices<Side: ClientSideTypes, Clock: 'static>,
+    T: Choices<Side: ClientSide, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
@@ -446,7 +445,7 @@ pub struct YukariClientPairCap<T, P>(PhantomData<fn() -> (T, P)>);
 /// Guard lent by [`YukariClientPairCap`].
 pub struct YukariClientPairGuard<
     'a,
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ClientSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -460,7 +459,7 @@ pub struct YukariClientPairGuard<
 impl<T, P, I> YukariClientPairGuard<'_, T, P, I>
 where
     T: Choices<
-            Side: ClientSideTypes,
+            Side: ClientSide,
             Host: MultipathChoices,
             Clock: 'static,
             Link: Link<Peer: LocalSocketAddr>,
@@ -565,7 +564,7 @@ where
 
 impl<T, P> Capability for YukariClientPairCap<T, P>
 where
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ClientSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -582,7 +581,7 @@ where
 
 impl<T, P> AuthorizedCapability for YukariClientPairCap<T, P>
 where
-    T: Choices<Side: ClientSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ClientSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf

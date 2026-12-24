@@ -24,38 +24,14 @@ use std::{
 };
 
 use bytes::Bytes;
-use kasen_handshake::{
-    cipher_suite::CipherSuite,
-    client::{
-        ServerTarget,
-        engine::{ClientHandshake, ClientHandshakeSettings},
-        identity::NoClientCertificate,
-        offering::PreferenceOffering,
-        ticket::TakeOnceTicketMap,
-    },
-    clock::SystemClock,
-    extension::alpn::{ProtocolName, ProtocolNameList},
-    message::{MessageLimits, new_session_ticket::TicketLifetime},
-    server::{
-        choice::{GroupPreference, PreferenceTable},
-        engine::{ServerHandshake, ServerHandshakeSettings},
-        identity::CertifiedKey,
-        layers::PassThroughLayers,
-        peer::NoCertificateRequest,
-        targets::SniTargets,
-        ticket::ZeroRttOnceTicketTable,
-    },
-    verify::AnchorStore,
-};
+use kasen_handshake::{client::ServerTarget, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
-use nitori_crypto::NamedGroup;
-use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
+use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_hetero::{
     list::{List, list},
     sum::Sum,
 };
 use nitori_io::{ReadChunkHostExt as _, calls::WriteAllHostExt as _};
-use nitori_sync::MutexSynchronization;
 use sakuya_connection::{
     prelude::*,
     v1::{
@@ -75,17 +51,12 @@ use sakuya_endpoint_v1::{
         ServerConnectionConfig, ServerCryptoReceiveCapacities,
     },
     endpoint::{BindingHandle, Endpoint},
-    handshake::{ClientHandshakeConfig, ServerHandshakeConfig},
     retry::{CapacityFraction, LoadStatelessRetryPolicy},
     role::ServerConnectionChoices,
     role::{AcceptingServer, ClientConnectionChoices, ConnectingClient},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
 use sakuya_stream_v1::connection::{CloseReason, ImmediateClose};
-use sakuya_test_support::{
-    pki,
-    verify::{TestRootsVerifier, test_roots_verifier},
-};
 use sakuya_var_int::VarInt;
 use sakuya_wire_v1::{
     connection_id::{ConnectionIdLength, NonEmptyCid, StatelessResetToken},
@@ -175,149 +146,26 @@ impl v1::close::ApplicationClose for AppClose {
 /// What the tests choose of version 1: their application error, and the
 /// default of everything else.
 pub struct Mine;
+sakuya_test_support::handshake_types!(Mine, server crate::host::ServerHandshake, client crate::host::ClientHandshake);
 
 impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T> for Mine {
     type ApplicationError = AppClose;
 }
 impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T> for Mine {}
 
-type ServerChoices =
-    ServerConnectionChoices<InMemory, Mine, ServerStarts, AeadNewTokenIssuer<AwsLcBackend>>;
-type ClientChoices =
-    ClientConnectionChoices<InMemory, Mine, ClientStarts, ClientTokens, ContinueOnRetry>;
+type ServerChoices = ServerConnectionChoices<InMemory, Mine, AeadNewTokenIssuer<AwsLcBackend>>;
+type ClientChoices = ClientConnectionChoices<InMemory, Mine, ClientTokens, ContinueOnRetry>;
 
 type Parts = List![v1::Part];
 
 struct ServerComposition;
 struct ClientComposition;
 
-type Server =
-    AcceptingServer<ServerComposition, Parts, ServerStarts, AeadAddressTokens<AwsLcBackend>>;
+type Server = AcceptingServer<ServerComposition, Parts, AeadAddressTokens<AwsLcBackend>>;
 type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
-type Client =
-    ConnectingClient<ClientComposition, Parts, ClientStarts, ClientTokens, ContinueOnRetry>;
+type Client = ConnectingClient<ClientComposition, Parts, ClientTokens, ContinueOnRetry>;
 sakuya_connection::composition!(impl for ServerComposition: ServerChoices => sakuya_v1_test_server);
 sakuya_connection::composition!(impl for ClientComposition: ClientChoices => sakuya_v1_test_client);
-
-// ---- the handshakes ----
-
-type TlsSynchronization = MutexSynchronization;
-
-type ServerEngine = ServerHandshake<
-    AwsLcBackend,
-    PreferenceTable,
-    ZeroRttOnceTicketTable<
-        &'static str,
-        AwsLcBackend,
-        SystemClock,
-        TlsSynchronization,
-        RandomState,
-    >,
-    PassThroughLayers,
-    SniTargets<&'static str>,
-    CertifiedKey<Ed25519SigningKey>,
-    NoCertificateRequest,
-    SystemClock,
-    (),
->;
-
-type ClientEngine = ClientHandshake<
-    AwsLcBackend,
-    PreferenceOffering<TlsSynchronization, RandomState>,
-    Arc<TakeOnceTicketMap<SystemClock, TlsSynchronization, RandomState>>,
-    TestRootsVerifier<AwsLcBackend, SystemClock, TlsSynchronization>,
-    NoClientCertificate,
-    SystemClock,
-    (),
->;
-
-fn h3() -> ProtocolName<Bytes> {
-    ProtocolName::new(Bytes::from_static(b"h3")).unwrap()
-}
-
-/// Makes each server connection's engine afresh.
-#[derive(Clone)]
-pub struct ServerStarts;
-
-impl ServerHandshakeConfig for ServerStarts {
-    type Start = ServerEngine;
-
-    fn start(&self) -> ServerEngine {
-        let mut targets = SniTargets::new();
-        targets.insert("example.com", "web", vec![h3()]);
-        ServerHandshake::new(
-            AwsLcBackend,
-            PreferenceTable::new(
-                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
-                vec![NamedGroup::X25519],
-                GroupPreference::KeyShareFirst,
-            ),
-            ZeroRttOnceTicketTable::new(
-                AwsLcBackend,
-                SystemClock,
-                2,
-                TicketLifetime::new(3600).unwrap(),
-                false,
-                16,
-            ),
-            PassThroughLayers,
-            targets,
-            CertifiedKey::new(
-                vec![Bytes::from(pki::leaf(2, 1, "example.com"))],
-                pki::key(2),
-            )
-            .unwrap(),
-            NoCertificateRequest,
-            SystemClock,
-            (),
-            ServerHandshakeSettings::default(),
-        )
-    }
-
-    fn limits(&self) -> MessageLimits {
-        ServerHandshakeSettings::default().limits
-    }
-
-    fn requests_client_certificate(&self) -> bool {
-        false
-    }
-}
-
-/// Makes each client connection's engine, which trusts the test root.
-#[derive(Clone)]
-pub struct ClientStarts {
-    tickets: Arc<TakeOnceTicketMap<SystemClock, TlsSynchronization, RandomState>>,
-}
-
-impl ClientHandshakeConfig for ClientStarts {
-    type ServerName = ServerTarget;
-    type Start = ClientEngine;
-
-    fn start(&self, server_name: &ServerTarget) -> ClientEngine {
-        let roots = AnchorStore::from_certificates([pki::root(1).as_slice()]).unwrap();
-        ClientHandshake::new(
-            AwsLcBackend,
-            PreferenceOffering::new(
-                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
-                vec![NamedGroup::X25519],
-                vec![NamedGroup::X25519],
-            )
-            .unwrap(),
-            Arc::clone(&self.tickets),
-            test_roots_verifier(AwsLcBackend, roots, SystemClock),
-            NoClientCertificate,
-            SystemClock,
-            (),
-            server_name.clone(),
-            Some(ProtocolNameList::new(vec![h3()]).unwrap()),
-            ClientHandshakeSettings::default(),
-        )
-    }
-
-    fn limits(&self) -> MessageLimits {
-        ClientHandshakeSettings::default().limits
-    }
-}
 
 // ---- the configurations ----
 
@@ -374,9 +222,8 @@ fn tokens() -> AeadAddressTokens<AwsLcBackend> {
     .unwrap()
 }
 
-fn server_config() -> ServerConnectionConfig<ServerChoices, Parts, ServerStarts> {
+fn server_config() -> ServerConnectionConfig<ServerChoices, Parts> {
     ServerConnectionConfig::new(
-        ServerStarts,
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 4096,
@@ -387,16 +234,8 @@ fn server_config() -> ServerConnectionConfig<ServerChoices, Parts, ServerStarts>
     .unwrap()
 }
 
-fn client_config() -> ClientConfig<ClientChoices, Parts, ClientStarts, ClientTokens, ContinueOnRetry>
-{
+fn client_config() -> ClientConfig<ClientChoices, Parts, ClientTokens, ContinueOnRetry> {
     ClientConfig::new(
-        ClientStarts {
-            tickets: Arc::new(TakeOnceTicketMap::new(
-                SystemClock,
-                Duration::from_secs(86_400),
-                4,
-            )),
-        },
         ClientCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 64 * 1024 + 4,
@@ -658,7 +497,8 @@ pub struct Endpoints {
     server: ServerEndpoint,
     incoming: crate::host::Incoming<InMemory>,
     client: ClientEndpoint,
-    config: ClientConfig<ClientChoices, Parts, ClientStarts, ClientTokens, ContinueOnRetry>,
+    config: ClientConfig<ClientChoices, Parts, ClientTokens, ContinueOnRetry>,
+    tickets: crate::host::ClientTickets,
     client_handle: BindingHandle<TestLinkBinding, InMemory>,
     drivers: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -691,6 +531,7 @@ impl Endpoints {
             incoming,
             client,
             config: client_config(),
+            tickets: crate::host::client_tickets(),
             client_handle,
             drivers: vec![
                 service,
@@ -716,18 +557,21 @@ impl Endpoints {
         let sakuya_test_support::driving::SharedStart {
             connection: client,
             driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        } = crate::host::share(
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(self.tickets.clone()),
+        );
         let client_handle = ConnectionHandle::new(client.clone());
         let client_driver = crate::host::spawn(client_work);
 
         let Some(input) = within("an incoming connection", self.incoming.recv()).await else {
             panic!("the server endpoint ends before a connection comes");
         };
-        let configured = input.configure::<Server>(server_config());
+        let started = input.start::<Server>(server_config()).unwrap();
         let sakuya_test_support::driving::SharedStart {
             connection: server,
             driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        } = crate::host::share(started, crate::host::server_handshake());
         let server_handle = ConnectionHandle::new(server.clone());
         let server_driver = crate::host::spawn(server_work);
 
@@ -767,6 +611,7 @@ impl Endpoints {
             config: _,
             client_handle,
             drivers,
+            tickets: _,
         } = self;
         drop((incoming, client_handle));
         server.close();

@@ -14,9 +14,9 @@ mod hole_punching {
     type Streams = sakuya_connection::v1::streams::owned::OwnedStreamSetFamily;
 
     macro_rules! start_transport {
-        ($side:ident, $started:expr, $tasks:expr) => {{
+        ($side:ident, $started:expr, $handshake:expr, $tasks:expr) => {{
             let sakuya_test_support::driving::SharedStart { connection, driver } =
-                crate::host::share($started);
+                crate::host::share($started, $handshake);
             $tasks.push(crate::host::spawn(driver));
             let observer = ConnectionHandle::new(connection.clone());
             (connection, observer)

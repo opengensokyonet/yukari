@@ -373,7 +373,7 @@ impl<SC, CC> PunchRig<SC, CC>
 where
     SC: ConnectionAccess<
         Choices: v1::Choices<
-            Side: v1::common_choices::ServerSideTypes,
+            Side: v1::ServerSide,
             Host: MultipathChoices,
             Clock = TokioClock,
             Link: Link<Peer: LocalSocketAddr>,
@@ -381,7 +381,7 @@ where
     >,
     CC: ConnectionAccess<
         Choices: v1::Choices<
-            Side: v1::common_choices::ClientSideTypes,
+            Side: v1::ClientSide,
             Host: MultipathChoices,
             Clock = TokioClock,
             Link: Link<Peer: LocalSocketAddr>,

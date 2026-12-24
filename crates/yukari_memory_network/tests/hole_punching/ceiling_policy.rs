@@ -55,9 +55,9 @@ use yukari_memory_network::{
 use super::{
     endpoint::{
         AppClose, BaseEndpointParts, BaseParts, BaseServer, BaseServerChoices,
-        BaseServerComposition, ClientStarts, ClientTokens, InMemory, ServerStarts, aead_tokens,
-        client_crypto_capacities, client_tickets, endpoint_config, max_candidates, path_budget,
-        retry_policy, server_crypto_capacities, target, thresholds, v1_config,
+        BaseServerComposition, ClientTokens, InMemory, aead_tokens, client_crypto_capacities,
+        endpoint_config, max_candidates, path_budget, retry_policy, server_crypto_capacities,
+        target, thresholds, v1_config,
     },
     harness::{
         PunchRig, path_state, register_forwarder, run, spawn_binding_driver, wait_until, within,
@@ -66,6 +66,7 @@ use super::{
 use crate::common::{Lab, ip, nat};
 
 pub struct CeilingClientHost;
+sakuya_test_support::handshake_types!(CeilingClientHost, client crate::host::ClientHandshake);
 
 impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T>
     for CeilingClientHost
@@ -79,25 +80,15 @@ impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoice
 impl MultipathChoices for CeilingClientHost {
     type PathLimitPolicy = CeilingPathLimitPolicy;
 }
-pub type CeilingClientChoices = ClientConnectionChoices<
-    InMemory,
-    CeilingClientHost,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
+pub type CeilingClientChoices =
+    ClientConnectionChoices<InMemory, CeilingClientHost, ClientTokens, ContinueOnRetry>;
 pub struct CeilingClientComposition;
 sakuya_connection::composition!(
     impl for CeilingClientComposition: client CeilingClientChoices,
     [v1::Part, mp::Part, yukari_connection::Part]
 );
-pub type CeilingClient = ConnectingClient<
-    CeilingClientComposition,
-    BaseEndpointParts,
-    ClientStarts,
-    ClientTokens,
-    ContinueOnRetry,
->;
+pub type CeilingClient =
+    ConnectingClient<CeilingClientComposition, BaseEndpointParts, ClientTokens, ContinueOnRetry>;
 
 fn seq_nat(mapping: MappingBehavior, filtering: FilteringBehavior) -> GatewayBehavior {
     nat(mapping, filtering, PortAssignment::Sequential)
@@ -194,7 +185,6 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
         })];
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             server_crypto_capacities(),
             thresholds(),
             list![
@@ -219,9 +209,6 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
         );
 
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: client_tickets(),
-            },
             client_crypto_capacities(),
             thresholds(),
             list![
@@ -284,18 +271,21 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
         let sakuya_test_support::driving::SharedStart {
             connection: client_state,
             driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        } = crate::host::share(
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
+        );
         let client_conn = ConnectionHandle::new(client_state.clone());
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let configured = input.configure::<BaseServer>(server_cfg);
+        let started = input.start::<BaseServer>(server_cfg).unwrap();
         let sakuya_test_support::driving::SharedStart {
             connection: server_state,
             driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        } = crate::host::share(started, crate::host::server_handshake());
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 

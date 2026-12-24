@@ -1,12 +1,7 @@
 //! Hostile-peer security audit regression tests.
 
-use core::{
-    num::{NonZeroU32, NonZeroU64},
-    time::Duration,
-};
-use std::sync::Arc;
+use core::num::{NonZeroU32, NonZeroU64};
 
-use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::need::Cap;
 use nitori_hetero::list::list;
@@ -50,9 +45,9 @@ use yukari_wire::{
 
 use super::{
     fixtures::{
-        AppClose, Client, ClientChoices, ClientStarts, ClientTokens, Parts, Primary, Server,
-        ServerChoices, ServerStarts, addr, aead_tokens, endpoint_config, run, spawn_binding_driver,
-        target, thresholds, wait_until, within,
+        AppClose, Client, ClientChoices, ClientTokens, Parts, Primary, Server, ServerChoices, addr,
+        aead_tokens, endpoint_config, run, spawn_binding_driver, target, thresholds, wait_until,
+        within,
     },
     raw_frames::{
         seal_and_send_client_on_path_zero, seal_and_send_server_on_path_zero, server_target,
@@ -88,7 +83,6 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
         );
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             ServerCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
                 handshake: 4096,
@@ -117,13 +111,6 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
             .unwrap();
 
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: Arc::new(TakeOnceTicketMap::new(
-                    SystemClock,
-                    Duration::from_secs(86_400),
-                    4,
-                )),
-            },
             ClientCryptoReceiveCapacities {
                 initial: 16 * 1024 + 4,
                 handshake: 64 * 1024 + 4,
@@ -161,6 +148,7 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
                 .configure::<Client>(client_cfg, target())
                 .start()
                 .unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
         );
         let client_conn = ConnectionHandle::new(client_state.clone());
         tasks.push(crate::host::spawn(client_work));
@@ -169,7 +157,10 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
         let sakuya_test_support::driving::SharedStart {
             connection: server_state,
             driver: server_work,
-        } = crate::host::share(input.configure::<Server>(server_cfg).start().unwrap());
+        } = crate::host::share(
+            input.start::<Server>(server_cfg).unwrap(),
+            crate::host::server_handshake(),
+        );
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 

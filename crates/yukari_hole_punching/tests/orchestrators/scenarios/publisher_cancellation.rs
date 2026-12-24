@@ -52,7 +52,6 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         let net = MemoryNetwork::new(TokioClock, 4, server_addr, Impairments::default());
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             server_crypto_capacities(),
             thresholds(),
             list![
@@ -79,9 +78,6 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
             .unwrap();
 
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: client_tickets(),
-            },
             client_crypto_capacities(),
             thresholds(),
             list![
@@ -114,18 +110,21 @@ fn entity_publisher_releases_replaced_and_cancelled_tasks() {
         let sakuya_test_support::driving::SharedStart {
             connection: client_state,
             driver: client_work,
-        } = crate::host::share(outgoing.start().unwrap());
+        } = crate::host::share(
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
+        );
         let client_conn = ConnectionHandle::new(client_state.clone());
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let configured = input.configure::<BaseServer>(server_cfg);
+        let started = input.start::<BaseServer>(server_cfg).unwrap();
         let sakuya_test_support::driving::SharedStart {
             connection: server_state,
             driver: server_work,
-        } = crate::host::share(configured.start().unwrap());
+        } = crate::host::share(started, crate::host::server_handshake());
         let server_conn = ConnectionHandle::new(server_state.clone());
 
         let observe = |source: CountingAddressStub| {

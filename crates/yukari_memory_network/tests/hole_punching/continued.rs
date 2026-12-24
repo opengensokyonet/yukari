@@ -12,26 +12,21 @@ use std::{
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
     prelude::*,
-    protocol::StreamResetsOfParts,
     shared::SharedConnectionDriver,
     v1::{
-        CloseCauseOf,
         application_handles::connection::ConnectionHandle,
-        common_choices::V1Choices,
         continuation::{ApplicationHandle, ApplicationSlot, Running, Selection, UseStreams},
         handshake::Started,
-        send::SendTypes,
         streams::{
-            StreamSet,
+            StreamWaiter,
             access::InDriver,
-            native_set::StreamSetPositions,
             owned::OwnedStreamSetFamily,
             owner::{HeldReader, HeldStream, HeldWriter, SelectedStreams},
         },
     },
 };
+use sakuya_connection_handshake::connection_io::{HandshakeIo, SharedHandshakeIo};
 use sakuya_stream_v1::send_options::destination::AnyActiveLinkPath;
-use sakuya_test_support::driving::HandshakeRole;
 use sakuya_wire_v1::stream_id::Directionality;
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -46,41 +41,36 @@ use super::{
     harness::{ANSWER_PREFIX, Command, Side, closed_as, within},
 };
 
-type Intent = <BaseParts as StreamSetPositions>::Intent;
-type Resets = StreamResetsOfParts<BaseParts>;
-
 // The two concrete roles have different TLS engines, error types and stream
 // sets. Keep the static loans local to their respective compositions.
 macro_rules! endpoint {
-    ($name:ident, $composition:ty, $choices:ty) => {
+    ($name:ident, $composition:ty, $choices:ty, $handshake:ty) => {
         pub(super) mod $name {
             use super::*;
 
             type State = Rc<RefCell<ConnectionDriver<$composition>>>;
-            type Role = <$choices as V1Choices>::Side;
             type Selected = SelectedStreams<$choices, BaseParts, OwnedStreamSetFamily>;
             type Live = Running<SharedConnectionDriver<State>, Selected>;
-            pub(in crate::hole_punching) type App = ApplicationHandle<Rc<RefCell<ApplicationSlot<Live>>>>;
-            type Cause = CloseCauseOf<$choices, BaseParts>;
-            type Strategy = SendTypes<$choices, BaseParts>;
+            pub(in crate::hole_punching) type App =
+                ApplicationHandle<Rc<RefCell<ApplicationSlot<Live>>>>;
 
             pub(in crate::hole_punching) fn start(
                 started: Started<$composition>,
+                handshake: $handshake,
                 tasks: &mut Vec<JoinHandle<()>>,
             ) -> (State, oneshot::Receiver<App>) {
                 let state = Rc::new(RefCell::new(started.driver));
                 let handle = ConnectionHandle::new(state.clone());
                 let mut running = Running::new(SharedConnectionDriver::new(state.clone()));
-                let mut tls = Some(<Role as HandshakeRole<$composition>>::start::<State>(
-                    started.handshake,
-                ));
+                let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle);
+                let mut tls = Some(Box::pin(kasen_handshake::$name::handshake(io, handshake)));
                 let (ready, app) = oneshot::channel();
                 tasks.push(tokio::task::spawn_local(async move {
                     let mut advance_tls = |cx: &mut std::task::Context<'_>| {
-                        let Some(flow) = tls.as_mut() else { return false };
-                        if let Poll::Ready(result) = <Role as HandshakeRole<$composition>>::poll_shared::<State>(
-                            flow, &handle, cx,
-                        ) {
+                        let Some(flow) = tls.as_mut() else {
+                            return false;
+                        };
+                        if let Poll::Ready(result) = flow.as_mut().poll(cx) {
                             result.expect("external TLS and ticket processing");
                             tls = None;
                         }
@@ -92,7 +82,9 @@ macro_rules! endpoint {
                         let choice = poll_fn(|cx| match running.poll_step(cx) {
                             Poll::Pending if advance_tls(cx) => running.poll_step(cx),
                             step => step,
-                        }).await.expect("the transport survives TLS");
+                        })
+                        .await
+                        .expect("the transport survives TLS");
                         match choice {
                             Selection::EarlyWrite => {
                                 assert!(running.stage().is_none());
@@ -102,10 +94,12 @@ macro_rules! endpoint {
                             Selection::EarlyReceive => panic!("no early data was offered"),
                         }
                     }
-                    let selected = running.select(
-                        UseStreams::<OwnedStreamSetFamily>::new(Default::default()),
-                        InDriver,
-                    ).expect("select the stream set after TLS");
+                    let selected = running
+                        .select(
+                            UseStreams::<OwnedStreamSetFamily>::new(Default::default()),
+                            InDriver,
+                        )
+                        .expect("select the stream set after TLS");
                     let mut shared = selected
                         .share_established(|slot| Rc::new(RefCell::new(slot)))
                         .unwrap();
@@ -115,7 +109,8 @@ macro_rules! endpoint {
                     let _ = poll_fn(|cx| match Pin::new(&mut shared.driver).poll(cx) {
                         Poll::Pending if advance_tls(cx) => Pin::new(&mut shared.driver).poll(cx),
                         step => step,
-                    }).await;
+                    })
+                    .await;
                 }));
                 (state, app)
             }
@@ -125,23 +120,25 @@ macro_rules! endpoint {
                     let before = bytes.len();
                     poll_fn(|cx| {
                         app.with_stream_access(|access| {
-                            access.with_writer(&writer, |set, publish, credential| {
-                                StreamSet::<Cause, Strategy, Resets>::poll_write::<Intent, _, _>(
-                                    set, publish, credential, cx, &mut bytes,
-                                    &Default::default(), &AnyActiveLinkPath,
+                            access
+                                .writer(&writer)
+                                .expect("this layer owns the writer")
+                                .poll_write_with(
+                                    cx,
+                                    &mut bytes,
+                                    &Default::default(),
+                                    &AnyActiveLinkPath,
                                 )
-                            }).expect("this layer owns the writer")
-                        }).expect("the stream set is live")
-                    }).await.expect("stream write");
+                        })
+                        .expect("the stream set is live")
+                    })
+                    .await
+                    .expect("stream write");
                     assert!(bytes.len() < before);
                 }
-                app.with_stream_access(|access| {
-                    access.with_writer(&writer, |set, publish, credential| {
-                        StreamSet::<Cause, Strategy, Resets>::close::<Intent, _>(
-                            set, publish, credential,
-                        )
-                    }).unwrap()
-                }).unwrap().expect("stream FIN");
+                app.with_stream_access(|access| access.writer(&writer).unwrap().close())
+                    .unwrap()
+                    .expect("stream FIN");
             }
 
             async fn read(app: &App, reader: HeldReader<$choices, BaseParts>) -> Vec<u8> {
@@ -149,13 +146,15 @@ macro_rules! endpoint {
                 loop {
                     let count = poll_fn(|cx| {
                         app.with_stream_access(|access| {
-                            access.with_reader(&reader, |set, publish, credential| {
-                                StreamSet::<Cause, Strategy, Resets>::poll_read_into::<Intent, _, _>(
-                                    set, publish, credential, cx, &mut bytes,
-                                )
-                            }).expect("this layer owns the reader")
-                        }).expect("the stream set is live")
-                    }).await.expect("stream read");
+                            access
+                                .reader(&reader)
+                                .expect("this layer owns the reader")
+                                .poll_read_into(cx, &mut bytes)
+                        })
+                        .expect("the stream set is live")
+                    })
+                    .await
+                    .expect("stream read");
                     if count == 0 {
                         return bytes;
                     }
@@ -163,9 +162,13 @@ macro_rules! endpoint {
             }
 
             pub(super) async fn request(app: &App, request: &[u8]) -> Vec<u8> {
-                let HeldStream::Bidirectional { writer, reader } = app.with_stream_access(|access| {
-                    access.open_held(Directionality::Bidirectional, None)
-                }).unwrap().expect("the peer granted streams") else {
+                let HeldStream::Bidirectional { writer, reader } = app
+                    .with_stream_access(|access| {
+                        access.open_held(Directionality::Bidirectional, None)
+                    })
+                    .unwrap()
+                    .expect("the peer granted streams")
+                else {
                     panic!("opened a bidirectional stream");
                 };
                 send(app, writer, request).await;
@@ -173,11 +176,18 @@ macro_rules! endpoint {
             }
 
             pub(super) async fn echo(app: &App) {
+                let mut waiting = None;
                 let HeldStream::Bidirectional { writer, reader } = poll_fn(|cx| {
                     app.with_stream_access(|access| {
-                        access.poll_accept_held(cx, Directionality::Bidirectional)
-                    }).unwrap()
-                }).await.expect("accept the peer's stream") else {
+                        access.poll_accept_held(
+                            Directionality::Bidirectional,
+                            StreamWaiter::new(&mut waiting, cx.waker()),
+                        )
+                    })
+                    .unwrap()
+                })
+                .await
+                .expect("accept the peer's stream") else {
                     panic!("accepted a bidirectional stream");
                 };
                 let mut answer = ANSWER_PREFIX.to_vec();
@@ -188,8 +198,18 @@ macro_rules! endpoint {
     };
 }
 
-endpoint!(client, BaseClientComposition, BaseClientChoices);
-endpoint!(server, BaseServerComposition, BaseServerChoices);
+endpoint!(
+    client,
+    BaseClientComposition,
+    BaseClientChoices,
+    crate::host::ClientHandshake
+);
+endpoint!(
+    server,
+    BaseServerComposition,
+    BaseServerChoices,
+    crate::host::ServerHandshake
+);
 
 // Only the command starts a bidirectional exchange. No stream operation
 // runs while the address publisher and the two probe tasks establish the path.
@@ -247,8 +267,8 @@ pub(super) async fn sides(
 }
 
 macro_rules! start_transport {
-    ($side:ident, $started:expr, $tasks:expr) => {
-        super::continued::$side::start($started, &mut $tasks)
+    ($side:ident, $started:expr, $handshake:expr, $tasks:expr) => {
+        super::continued::$side::start($started, $handshake, &mut $tasks)
     };
 }
 

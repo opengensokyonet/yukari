@@ -1,14 +1,38 @@
 //! Endpoint admission and external TLS for the local integration fixtures.
 
-use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
+use std::{cell::RefCell, future::Future, hash::RandomState, rc::Rc, sync::Arc, time::Duration};
 
-use nitori_crypto_aws_lc::AwsLcBackend;
-use sakuya_connection::{
-    connection_driver::{ConnectionComposition, ConnectionDriver},
-    v1::{
-        common_choices::V1Choices,
-        handshake::{HandshakeConnection, Started},
+use bytes::Bytes;
+use kasen_handshake::{
+    cipher_suite::CipherSuite,
+    client::{
+        ServerTarget,
+        handshake::{ClientHandshakeConfiguration, ClientHandshakeSettings},
+        identity::NoClientCertificate,
+        offering::PreferenceOffering,
+        ticket::TakeOnceTicketMap,
     },
+    clock::SystemClock,
+    extension::alpn::{ProtocolName, ProtocolNameList},
+    message::new_session_ticket::TicketLifetime,
+    server::{
+        choice::{GroupPreference, PreferenceTable},
+        handshake::{ServerHandshakeConfiguration, ServerHandshakeSettings},
+        identity::CertifiedKey,
+        layers::PassThroughLayers,
+        peer::NoCertificateRequest,
+        targets::SniTargets,
+        ticket::ZeroRttOnceTicketTable,
+    },
+    verify::AnchorStore,
+};
+use nitori_crypto::NamedGroup;
+
+use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
+use nitori_sync::MutexSynchronization;
+use sakuya_connection::{
+    connection_driver::ConnectionDriver,
+    v1::handshake::{HandshakeConnection, Started},
 };
 use sakuya_endpoint_v1::{
     address_token::{AddressTokens, AeadAddressTokens},
@@ -25,7 +49,11 @@ use sakuya_endpoint_v1::{
         serving::{InitialService, initial_server, serve_versions},
     },
 };
-use sakuya_test_support::driving::{self, HandshakeRole, SharedStart};
+use sakuya_test_support::{
+    driving::{self, SharedStart, TestHandshake},
+    pki,
+    verify::{TestRootsVerifier, test_roots_verifier},
+};
 use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet},
@@ -129,15 +157,124 @@ pub(crate) fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
 
 pub(crate) fn share<C: HandshakeConnection>(
     started: Started<C>,
-) -> SharedStart<Rc<RefCell<ConnectionDriver<C>>>>
-where
-    <<C as ConnectionComposition>::Choices as V1Choices>::Side: HandshakeRole<C>,
-{
-    driving::share(started, |driver| Rc::new(RefCell::new(driver)))
+    handshake: impl TestHandshake<C>,
+) -> SharedStart<Rc<RefCell<ConnectionDriver<C>>>> {
+    driving::share(started, handshake, |driver| Rc::new(RefCell::new(driver)))
 }
 
 pub(crate) fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         let _ = driver.await;
     })
+}
+
+// ---- the handshakes ----
+
+/// The tickets a client keeps, each of which can be taken once.
+pub(crate) type ClientTickets =
+    Arc<TakeOnceTicketMap<SystemClock, MutexSynchronization, RandomState>>;
+
+/// What a server runs its handshakes with.
+pub(crate) type ServerHandshake = ServerHandshakeConfiguration<
+    AwsLcBackend,
+    PreferenceTable,
+    ZeroRttOnceTicketTable<
+        &'static str,
+        AwsLcBackend,
+        SystemClock,
+        MutexSynchronization,
+        RandomState,
+    >,
+    PassThroughLayers,
+    SniTargets<&'static str>,
+    CertifiedKey<Ed25519SigningKey>,
+    NoCertificateRequest,
+    SystemClock,
+    (),
+    (),
+    (),
+>;
+
+/// What a client runs its handshakes with.
+pub(crate) type ClientHandshake = ClientHandshakeConfiguration<
+    AwsLcBackend,
+    PreferenceOffering<MutexSynchronization, RandomState>,
+    ClientTickets,
+    TestRootsVerifier<AwsLcBackend, SystemClock, MutexSynchronization>,
+    NoClientCertificate,
+    SystemClock,
+    (),
+    (),
+>;
+
+fn h3() -> ProtocolName<Bytes> {
+    ProtocolName::new(Bytes::from_static(b"h3")).unwrap()
+}
+
+/// A server for example.com, with a certificate issued by the test root and
+/// a table of tickets of its own.
+pub(crate) fn server_handshake() -> ServerHandshake {
+    let mut targets = SniTargets::new();
+    targets.insert("example.com", "web", vec![h3()]);
+    ServerHandshakeConfiguration {
+        backend: AwsLcBackend,
+        choice: PreferenceTable::new(
+            vec![CipherSuite::TLS_AES_128_GCM_SHA256],
+            vec![NamedGroup::X25519],
+            GroupPreference::KeyShareFirst,
+        ),
+        tickets: ZeroRttOnceTicketTable::new(
+            AwsLcBackend,
+            SystemClock,
+            2,
+            TicketLifetime::new(3600).unwrap(),
+            false,
+            16,
+        ),
+        layers: PassThroughLayers,
+        targets,
+        identity: CertifiedKey::new(
+            vec![Bytes::from(pki::leaf(2, 1, "example.com"))],
+            pki::key(2),
+        )
+        .unwrap(),
+        peer: NoCertificateRequest,
+        clock: SystemClock,
+        key_log: (),
+        ticket_issue_failures: (),
+        protocol_configuration: (),
+        settings: ServerHandshakeSettings::default(),
+    }
+}
+
+/// An empty store of tickets.
+pub(crate) fn client_tickets() -> ClientTickets {
+    Arc::new(TakeOnceTicketMap::new(
+        SystemClock,
+        Duration::from_secs(86_400),
+        4,
+    ))
+}
+
+/// A client of example.com that trusts the test root alone.
+pub(crate) fn client_handshake(tickets: ClientTickets) -> ClientHandshake {
+    let roots = AnchorStore::from_certificates([pki::root(1).as_slice()]).unwrap();
+    ClientHandshakeConfiguration {
+        backend: AwsLcBackend,
+        offering: PreferenceOffering::new(
+            vec![CipherSuite::TLS_AES_128_GCM_SHA256],
+            vec![NamedGroup::X25519],
+            vec![NamedGroup::X25519],
+        )
+        .unwrap(),
+        tickets,
+        verifier: test_roots_verifier(AwsLcBackend, roots, SystemClock),
+        identity: NoClientCertificate,
+        clock: SystemClock,
+        key_log: (),
+        protocol_configuration: (),
+        target: ServerTarget::from_host_name("example.com").unwrap(),
+        application_protocols: Some(ProtocolNameList::new(vec![h3()]).unwrap()),
+        settings: ClientHandshakeSettings::default(),
+    }
 }

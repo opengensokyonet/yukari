@@ -2,11 +2,9 @@
 //! to emit `max_candidate_addresses` from a server without triggering
 //! server-side self-close in `NegotiateYukari`.
 
-use core::{fmt, future::Future, marker::PhantomData, num::NonZeroU32, time::Duration};
-use std::sync::Arc;
+use core::{fmt, future::Future, marker::PhantomData, num::NonZeroU32};
 
 use bytes::{Buf, Bytes};
-use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
 use nitori_bytes::SplitTo;
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
@@ -66,9 +64,9 @@ use yukari_wire::{
 };
 
 use super::fixtures::{
-    Client, ClientChoices, ClientComposition, ClientStarts, ClientTokens, Handle, Parts,
-    ServerChoices, ServerStarts, addr, aead_tokens, endpoint_config, max_candidates,
-    multipath_args, spawn_binding_driver, standard_client_yukari, target, thresholds, within,
+    Client, ClientChoices, ClientComposition, ClientTokens, Handle, Parts, ServerChoices, addr,
+    aead_tokens, endpoint_config, max_candidates, multipath_args, spawn_binding_driver,
+    standard_client_yukari, target, thresholds, within,
 };
 
 type MaxCandErr = <MaxCandidateAddresses as KeyedParameter>::ValueError;
@@ -314,12 +312,8 @@ pub type RogueEndpointParts = List![
 
 pub struct RogueServerComposition;
 
-pub type RogueServer = AcceptingServer<
-    RogueServerComposition,
-    RogueEndpointParts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
->;
+pub type RogueServer =
+    AcceptingServer<RogueServerComposition, RogueEndpointParts, AeadAddressTokens<AwsLcBackend>>;
 
 sakuya_connection::composition!(impl for RogueServerComposition: server ServerChoices, [v1::Part, mp::Part, crate::driver_tree::rogue_part::RoguePart]);
 
@@ -337,7 +331,6 @@ pub async fn connect_rogue_server_with_param(
     let net = MemoryNetwork::new(TokioClock, 2, server_addr, Impairments::default());
 
     let server_cfg = ServerConnectionConfig::new(
-        ServerStarts,
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 4096,
@@ -370,13 +363,6 @@ pub async fn connect_rogue_server_with_param(
         .unwrap();
 
     let client_cfg = ClientConfig::new(
-        ClientStarts {
-            tickets: Arc::new(TakeOnceTicketMap::new(
-                SystemClock,
-                Duration::from_secs(86_400),
-                4,
-            )),
-        },
         ClientCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 64 * 1024 + 4,
@@ -416,7 +402,10 @@ pub async fn connect_rogue_server_with_param(
     let sakuya_test_support::driving::SharedStart {
         connection: client_state,
         driver: client_work,
-    } = crate::host::share(outgoing.start().unwrap());
+    } = crate::host::share(
+        outgoing.start().unwrap(),
+        crate::host::client_handshake(crate::host::client_tickets()),
+    );
     let client_conn = ConnectionHandle::new(client_state.clone());
     let client_driver = crate::host::spawn(client_work);
     tasks.push(client_driver);
@@ -424,11 +413,11 @@ pub async fn connect_rogue_server_with_param(
     let Some(input) = within("incoming connection on rogue server", incoming.recv()).await else {
         panic!("rogue server stopped accepting");
     };
-    let configured = input.configure::<RogueServer>(server_cfg);
+    let started = input.start::<RogueServer>(server_cfg).unwrap();
     let sakuya_test_support::driving::SharedStart {
         connection: server_state,
         driver: server_work,
-    } = crate::host::share(configured.start().unwrap());
+    } = crate::host::share(started, crate::host::server_handshake());
     let server_conn = ConnectionHandle::new(server_state.clone());
     let server_driver = crate::host::spawn(server_work);
     tasks.push(server_driver);

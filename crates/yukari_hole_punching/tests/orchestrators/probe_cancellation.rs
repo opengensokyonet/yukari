@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::BytesMut;
-use kasen_handshake::{client::ticket::TakeOnceTicketMap, clock::SystemClock};
+use kasen_handshake::clock::SystemClock;
 use nitori_clock_tokio::TokioClock;
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::need::Cap;
@@ -60,8 +60,8 @@ use yukari_wire::reachability::Reachability;
 
 use super::fixtures::{
     AppClose, BaseClient as Client, BaseClientChoices as ClientChoices, BaseHost as Host,
-    BaseParts as Parts, ClientStarts, ClientTokens, CountingConnectionIds, InMemorySynchronization,
-    ServerStarts, addr, aead_tokens, endpoint_config, multipath_args, run, spawn_binding_driver,
+    BaseParts as Parts, ClientTokens, CountingConnectionIds, InMemorySynchronization, addr,
+    aead_tokens, endpoint_config, multipath_args, run, spawn_binding_driver,
     standard_client_yukari, standard_entity_yukari, target, thresholds, wait_until, within,
 };
 use yukari_address::shared::{LocalPunchAddress, shared_address_table};
@@ -439,7 +439,7 @@ fn gated_config(seed: u64) -> EndpointConfig<GatedEndpoint> {
 }
 
 type PendingServerChoices =
-    ServerConnectionChoices<GatedEndpoint, Host, ServerStarts, AeadNewTokenIssuer<AwsLcBackend>>;
+    ServerConnectionChoices<GatedEndpoint, Host, AeadNewTokenIssuer<AwsLcBackend>>;
 type PendingEndpointParts = List![
     v1::Part,
     PassThroughPart<mp::Part>,
@@ -449,7 +449,6 @@ struct PendingServerComposition;
 type PendingServer = AcceptingServer<
     PendingServerComposition,
     PendingEndpointParts,
-    ServerStarts,
     AeadAddressTokens<AwsLcBackend>,
 >;
 

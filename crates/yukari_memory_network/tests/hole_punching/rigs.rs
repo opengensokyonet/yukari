@@ -38,9 +38,9 @@ use yukari_memory_network::SocketLink;
 use super::{
     endpoint::{
         BaseClient, BaseClientChoices, BaseClientComposition, BaseParts, BaseServer,
-        BaseServerChoices, BaseServerComposition, ClientStarts, ClientTokens, ServerStarts,
-        aead_tokens, client_crypto_capacities, client_tickets, endpoint_config, max_candidates,
-        path_budget, retry_policy, server_crypto_capacities, target, thresholds, v1_config,
+        BaseServerChoices, BaseServerComposition, ClientTokens, aead_tokens,
+        client_crypto_capacities, endpoint_config, max_candidates, path_budget, retry_policy,
+        server_crypto_capacities, target, thresholds, v1_config,
     },
     harness::{PunchRig, RigConfig, spawn_binding_driver, within},
 };
@@ -126,16 +126,20 @@ macro_rules! finish_rig_connect {
         .await
         .unwrap();
         let outgoing = outgoing.configure::<BaseClient>($client_cfg, target());
-        let (client_state, client_ready) =
-            start_transport!(client, outgoing.start().unwrap(), $tasks);
+        let (client_state, client_ready) = start_transport!(
+            client,
+            outgoing.start().unwrap(),
+            crate::host::client_handshake(crate::host::client_tickets()),
+            $tasks
+        );
         let client_conn = ConnectionHandle::new(client_state.clone());
 
         let Some(input) = within("incoming connection", $incoming.recv()).await else {
             panic!("server stopped accepting");
         };
-        let configured = input.configure::<BaseServer>($server_cfg);
+        let started = input.start::<BaseServer>($server_cfg).unwrap();
         let (server_state, server_ready) =
-            start_transport!(server, configured.start().unwrap(), $tasks);
+            start_transport!(server, started, crate::host::server_handshake(), $tasks);
         let server_conn = ConnectionHandle::new(server_state.clone());
 
         (
@@ -215,7 +219,6 @@ impl ExternalRig {
         let mut tasks = Vec::new();
 
         let server_cfg = ServerConnectionConfig::new(
-            ServerStarts,
             server_crypto_capacities(),
             thresholds(),
             list![
@@ -240,9 +243,6 @@ impl ExternalRig {
         );
 
         let client_cfg = ClientConfig::new(
-            ClientStarts {
-                tickets: client_tickets(),
-            },
             client_crypto_capacities(),
             thresholds(),
             list![

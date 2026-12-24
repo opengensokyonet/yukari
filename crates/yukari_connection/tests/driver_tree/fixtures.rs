@@ -18,35 +18,10 @@ use std::{
     },
 };
 
-use bytes::Bytes;
-use kasen_handshake::{
-    cipher_suite::CipherSuite,
-    client::{
-        ServerTarget,
-        engine::{ClientHandshake, ClientHandshakeSettings},
-        identity::NoClientCertificate,
-        offering::PreferenceOffering,
-        ticket::TakeOnceTicketMap,
-    },
-    clock::SystemClock,
-    extension::alpn::{ProtocolName, ProtocolNameList},
-    message::{MessageLimits, new_session_ticket::TicketLifetime},
-    server::{
-        choice::{GroupPreference, PreferenceTable},
-        engine::{ServerHandshake, ServerHandshakeSettings},
-        identity::CertifiedKey,
-        layers::PassThroughLayers,
-        peer::NoCertificateRequest,
-        targets::SniTargets,
-        ticket::ZeroRttOnceTicketTable,
-    },
-    verify::AnchorStore,
-};
+use kasen_handshake::{client::ServerTarget, clock::SystemClock};
 use nitori_clock_tokio::TokioClock;
-use nitori_crypto::NamedGroup;
-use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
+use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_hetero::{list::List, sum::Sum};
-use nitori_sync::MutexSynchronization;
 use sakuya_connection::connection_driver::ConnectionDriver;
 use sakuya_connection::v1::{
     self, application_handles::connection::ConnectionHandle, retry::ContinueOnRetry,
@@ -63,15 +38,10 @@ use sakuya_endpoint_v1::{
     choices::EndpointChoices,
     client_token::BoundedAddressTokenStore,
     config::EndpointConfig,
-    handshake::{ClientHandshakeConfig, ServerHandshakeConfig},
     role::{AcceptingServer, ClientConnectionChoices, ConnectingClient, ServerConnectionChoices},
 };
 use sakuya_recovery_v1::loss::LossThresholds;
-use sakuya_test_support::{
-    network::MemoryLink,
-    pki,
-    verify::{TestRootsVerifier, test_roots_verifier},
-};
+use sakuya_test_support::network::MemoryLink;
 use sakuya_var_int::VarInt;
 use sakuya_wire_v1::connection_id::{ConnectionIdLength, NonEmptyCid, StatelessResetToken};
 use yukari_connection::{
@@ -145,6 +115,7 @@ impl v1::close::ApplicationClose for AppClose {
 }
 
 pub struct Host;
+sakuya_test_support::handshake_types!(Host, server crate::host::ServerHandshake, client crate::host::ClientHandshake);
 
 impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoices<T> for Host {
     type ApplicationError = AppClose;
@@ -152,10 +123,8 @@ impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoi
 impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T> for Host {}
 impl MultipathChoices for Host {}
 
-pub type ServerChoices =
-    ServerConnectionChoices<InMemory, Host, ServerStarts, AeadNewTokenIssuer<AwsLcBackend>>;
-pub type ClientChoices =
-    ClientConnectionChoices<InMemory, Host, ClientStarts, ClientTokens, ContinueOnRetry>;
+pub type ServerChoices = ServerConnectionChoices<InMemory, Host, AeadNewTokenIssuer<AwsLcBackend>>;
+pub type ClientChoices = ClientConnectionChoices<InMemory, Host, ClientTokens, ContinueOnRetry>;
 pub type Parts = List![v1::Part, mp::Part, YukariPart];
 pub type EndpointParts = List![
     v1::Part,
@@ -166,134 +135,13 @@ pub type EndpointParts = List![
 pub struct ServerComposition;
 pub struct ClientComposition;
 
-pub type Server = AcceptingServer<
-    ServerComposition,
-    EndpointParts,
-    ServerStarts,
-    AeadAddressTokens<AwsLcBackend>,
->;
+pub type Server =
+    AcceptingServer<ServerComposition, EndpointParts, AeadAddressTokens<AwsLcBackend>>;
 pub type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
-pub type Client =
-    ConnectingClient<ClientComposition, EndpointParts, ClientStarts, ClientTokens, ContinueOnRetry>;
+pub type Client = ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
 
 sakuya_connection::composition!(impl for ServerComposition: server ServerChoices, [v1::Part, mp::Part, yukari_connection::Part]);
 sakuya_connection::composition!(impl for ClientComposition: client ClientChoices, [v1::Part, mp::Part, yukari_connection::Part]);
-
-pub type TlsSynchronization = MutexSynchronization;
-
-pub type ServerEngine = ServerHandshake<
-    AwsLcBackend,
-    PreferenceTable,
-    ZeroRttOnceTicketTable<
-        &'static str,
-        AwsLcBackend,
-        SystemClock,
-        TlsSynchronization,
-        RandomState,
-    >,
-    PassThroughLayers,
-    SniTargets<&'static str>,
-    CertifiedKey<Ed25519SigningKey>,
-    NoCertificateRequest,
-    SystemClock,
-    (),
->;
-
-pub type ClientEngine = ClientHandshake<
-    AwsLcBackend,
-    PreferenceOffering<TlsSynchronization, RandomState>,
-    Arc<TakeOnceTicketMap<SystemClock, TlsSynchronization, RandomState>>,
-    TestRootsVerifier<AwsLcBackend, SystemClock, TlsSynchronization>,
-    NoClientCertificate,
-    SystemClock,
-    (),
->;
-
-fn h3() -> ProtocolName<Bytes> {
-    ProtocolName::new(Bytes::from_static(b"h3")).unwrap()
-}
-
-#[derive(Clone)]
-pub struct ServerStarts;
-
-impl ServerHandshakeConfig for ServerStarts {
-    type Start = ServerEngine;
-
-    fn start(&self) -> ServerEngine {
-        let mut targets = SniTargets::new();
-        targets.insert("example.com", "web", vec![h3()]);
-        ServerHandshake::new(
-            AwsLcBackend,
-            PreferenceTable::new(
-                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
-                vec![NamedGroup::X25519],
-                GroupPreference::KeyShareFirst,
-            ),
-            ZeroRttOnceTicketTable::new(
-                AwsLcBackend,
-                SystemClock,
-                2,
-                TicketLifetime::new(3600).unwrap(),
-                false,
-                16,
-            ),
-            PassThroughLayers,
-            targets,
-            CertifiedKey::new(
-                vec![Bytes::from(pki::leaf(2, 1, "example.com"))],
-                pki::key(2),
-            )
-            .unwrap(),
-            NoCertificateRequest,
-            SystemClock,
-            (),
-            ServerHandshakeSettings::default(),
-        )
-    }
-
-    fn limits(&self) -> MessageLimits {
-        ServerHandshakeSettings::default().limits
-    }
-
-    fn requests_client_certificate(&self) -> bool {
-        false
-    }
-}
-
-#[derive(Clone)]
-pub struct ClientStarts {
-    pub tickets: Arc<TakeOnceTicketMap<SystemClock, TlsSynchronization, RandomState>>,
-}
-
-impl ClientHandshakeConfig for ClientStarts {
-    type ServerName = ServerTarget;
-    type Start = ClientEngine;
-
-    fn start(&self, server_name: &ServerTarget) -> ClientEngine {
-        let roots = AnchorStore::from_certificates([pki::root(1).as_slice()]).unwrap();
-        ClientHandshake::new(
-            AwsLcBackend,
-            PreferenceOffering::new(
-                vec![CipherSuite::TLS_AES_128_GCM_SHA256],
-                vec![NamedGroup::X25519],
-                vec![NamedGroup::X25519],
-            )
-            .unwrap(),
-            Arc::clone(&self.tickets),
-            test_roots_verifier(AwsLcBackend, roots, SystemClock),
-            NoClientCertificate,
-            SystemClock,
-            (),
-            server_name.clone(),
-            Some(ProtocolNameList::new(vec![h3()]).unwrap()),
-            ClientHandshakeSettings::default(),
-        )
-    }
-
-    fn limits(&self) -> MessageLimits {
-        ClientHandshakeSettings::default().limits
-    }
-}
 
 macro_rules! v1_config {
     ($t:ty, $p:ty) => {{

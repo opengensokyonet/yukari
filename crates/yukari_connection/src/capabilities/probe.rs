@@ -15,9 +15,8 @@ use sakuya_connection::{
     share::LogicalPathKeys,
     start::PartStarts,
     v1::{
-        Choices, CloseCauseOf, application_handles::atomic_caps::CandidateLinkOptions,
-        close::CloseReasonRecord, close_request::DatagramAcceptance,
-        common_choices::ServerSideTypes, link::LinkClone,
+        Choices, CloseCauseOf, ServerSide, application_handles::atomic_caps::CandidateLinkOptions,
+        close::CloseReasonRecord, close_request::DatagramAcceptance, link::LinkClone,
     },
 };
 use sakuya_connection_multipath::{
@@ -83,7 +82,7 @@ pub struct YukariEntityProbeCap<T, P>(PhantomData<fn() -> (T, P)>);
 /// A short loan for an entity's outstanding active probes.
 pub struct YukariEntityProbeGuard<'a, T, P, I>
 where
-    T: Choices<Side: ServerSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ServerSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -95,7 +94,7 @@ where
 
 impl<T, P, I> YukariEntityProbeGuard<'_, T, P, I>
 where
-    T: Choices<Side: ServerSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ServerSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -253,7 +252,7 @@ where
 
 impl<T, P> Capability for YukariEntityProbeCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ServerSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf
@@ -270,7 +269,7 @@ where
 
 impl<T, P> AuthorizedCapability for YukariEntityProbeCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes, Host: MultipathChoices, Clock: 'static>,
+    T: Choices<Side: ServerSide, Host: MultipathChoices, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId, Admission = PathAdmissions>
         + PartStarts<T, P>
         + ConnectionErrorsOf

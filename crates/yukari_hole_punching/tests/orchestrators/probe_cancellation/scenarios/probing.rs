@@ -11,10 +11,8 @@ const CLIENT_ADDR: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 1), 50000);
 pub(super) const CLIENT_ADDR_2: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 2), 50001);
 pub(super) const CLIENT_ADDR_3: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 3), 50002);
 
-type DialConfig =
-    ClientConfig<ClientChoices, BaseEndpointParts, ClientStarts, ClientTokens, ContinueOnRetry>;
-type EntityConfig =
-    ServerConnectionConfig<PendingServerChoices, PendingEndpointParts, ServerStarts>;
+type DialConfig = ClientConfig<ClientChoices, BaseEndpointParts, ClientTokens, ContinueOnRetry>;
+type EntityConfig = ServerConnectionConfig<PendingServerChoices, PendingEndpointParts>;
 type ClientState = Rc<RefCell<ConnectionDriver<BaseClientComposition>>>;
 type EntityState = Rc<RefCell<ConnectionDriver<PendingServerComposition>>>;
 pub(super) type ClientConnection = ConnectionHandle<ClientState>;
@@ -67,7 +65,6 @@ fn listen(
         gate,
     };
     let config = ServerConnectionConfig::new(
-        ServerStarts,
         ServerCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 4096,
@@ -112,13 +109,6 @@ struct ClientSide {
 
 fn dialer(net: &MemoryNetwork<TokioClock>) -> ClientSide {
     let config = ClientConfig::new(
-        ClientStarts {
-            tickets: Arc::new(TakeOnceTicketMap::new(
-                SystemClock,
-                Duration::from_secs(86_400),
-                4,
-            )),
-        },
         ClientCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
             handshake: 64 * 1024 + 4,
@@ -158,8 +148,10 @@ async fn start_client(
     .await
     .unwrap();
     let outgoing = outgoing.configure::<Client>(config, target());
-    let sakuya_test_support::driving::SharedStart { connection, driver } =
-        crate::host::share(outgoing.start().unwrap());
+    let sakuya_test_support::driving::SharedStart { connection, driver } = crate::host::share(
+        outgoing.start().unwrap(),
+        crate::host::client_handshake(crate::host::client_tickets()),
+    );
     tasks.push(crate::host::spawn(driver));
     connection
 }
@@ -172,9 +164,9 @@ async fn accept(
     let Some(input) = within("incoming connection", incoming.recv()).await else {
         panic!("server stopped accepting");
     };
-    let configured = input.configure::<PendingServer>(config);
+    let started = input.start::<PendingServer>(config).unwrap();
     let sakuya_test_support::driving::SharedStart { connection, driver } =
-        crate::host::share(configured.start().unwrap());
+        crate::host::share(started, crate::host::server_handshake());
     tasks.push(crate::host::spawn(driver));
     connection
 }

@@ -23,6 +23,7 @@ nitori_hetero.workspace = true
 nitori_io = { workspace = true, features = ["std"] }
 nitori_sync = { workspace = true, features = ["std"] }
 sakuya_connection.workspace = true
+sakuya_connection_handshake.workspace = true
 sakuya_connection_multipath.workspace = true
 sakuya_datagram_routing_v1.workspace = true
 sakuya_endpoint_v1.workspace = true

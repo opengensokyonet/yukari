@@ -15,9 +15,8 @@ use sakuya_connection::{
     share::LogicalPathKeys,
     start::PartStarts,
     v1::{
-        Choices,
+        Choices, ServerSide,
         application_handles::atomic_caps::{WakeNormal, WakeNormalCap},
-        common_choices::ServerSideTypes,
     },
 };
 use sakuya_var_int::VarInt;
@@ -54,7 +53,7 @@ pub struct YukariEntityCap<T, P>(PhantomData<fn() -> (T, P)>);
 /// Guard lent by [`YukariEntityCap`].
 pub struct YukariEntityGuard<
     'a,
-    T: Choices<Side: ServerSideTypes, Clock: 'static>,
+    T: Choices<Side: ServerSide, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 > {
     state: &'a mut YukariStateOf<T>,
@@ -64,7 +63,7 @@ pub struct YukariEntityGuard<
 
 impl<T, P> YukariEntityGuard<'_, T, P>
 where
-    T: Choices<Side: ServerSideTypes, Clock: 'static>,
+    T: Choices<Side: ServerSide, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn wake_if_pending(&mut self) {
@@ -251,7 +250,7 @@ where
 
 impl<T, P> Capability for YukariEntityCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes, Clock: 'static>,
+    T: Choices<Side: ServerSide, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     type Needs = List![
@@ -270,7 +269,7 @@ where
 
 impl<T, P> AuthorizedCapability for YukariEntityCap<T, P>
 where
-    T: Choices<Side: ServerSideTypes, Clock: 'static>,
+    T: Choices<Side: ServerSide, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
