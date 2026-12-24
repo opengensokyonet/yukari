@@ -92,6 +92,7 @@ pub(crate) struct EntityMechanismState<I> {
     pub(crate) pending_probes: VecDeque<PendingProbe<I>>,
     pub(crate) probe_paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) started_paths: BTreeSet<PathId>,
+    pub(crate) prepayments: EntityPrepaymentTracker,
 }
 
 impl<I> EntityMechanismState<I> {
@@ -204,6 +205,7 @@ pub struct YukariState<I> {
 
 mod entity_probe;
 mod paired_path;
+mod prepayment;
 use entity_probe::PendingProbe;
 pub use entity_probe::{EntityProbe, EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
 mod observation;
@@ -211,6 +213,7 @@ pub use observation::ObserverChanged;
 pub use paired_path::{
     PairedPath, PairedPathEnd, PairedPathObservation, PairedPathSnapshot, PathAbandonment,
 };
+use prepayment::EntityPrepaymentTracker;
 
 mod number {
     #[derive(nitori_driver::id::Numbered)]
@@ -344,6 +347,7 @@ impl<I> YukariState<I> {
                             pending_probes: VecDeque::new(),
                             probe_paths: BTreeMap::new(),
                             started_paths: BTreeSet::new(),
+                            prepayments: EntityPrepaymentTracker::new(),
                         });
                     }
                 }
@@ -401,6 +405,9 @@ impl<I> YukariState<I> {
         entity
             .started_paths
             .retain(|&path_id| status_of(path_id) != PathIdStatus::Ended);
+        entity
+            .prepayments
+            .retain_paths(|&path_id| status_of(path_id) != PathIdStatus::Ended);
         entity.probe_paths.retain(|&path_id, path| {
             if status_of(path_id) == PathIdStatus::Ended {
                 path.end(PairedPathEnd::Retired { at });
@@ -598,6 +605,9 @@ impl<I> YukariState<I> {
                 }
             }
             MechanismPhase::Entity(entity) => {
+                entity
+                    .prepayments
+                    .on_path_validated(path_id, entity.pairing.seen_addresses(path_id));
                 if let Some(path) = entity.probe_paths.get(&path_id) {
                     path.validate(at);
                 }
@@ -741,6 +751,7 @@ impl<I> YukariState<I> {
                 // conflicting PAIR_PATH frames arriving during PathIdStatus::Held
                 // are still rejected with PROTOCOL_VIOLATION.
                 entity.clear_path(path_id);
+                entity.prepayments.on_path_ended(path_id);
                 if let Some(path) = entity.probe_paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at });
                 }
@@ -763,6 +774,7 @@ impl<I> YukariState<I> {
             MechanismPhase::Entity(entity) => {
                 entity.pairing.on_path_retired(path_id);
                 entity.clear_path(path_id);
+                entity.prepayments.on_path_ended(path_id);
                 if let Some(path) = entity.probe_paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at });
                 }

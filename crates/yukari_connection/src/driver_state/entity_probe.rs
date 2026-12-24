@@ -260,6 +260,7 @@ impl<I> YukariState<I> {
     {
         if let Some(entity) = self.entity_mut() {
             entity.pending_probes.clear();
+            entity.prepayments.clear_active_probes();
             for path in entity.probe_paths.values() {
                 path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
             }

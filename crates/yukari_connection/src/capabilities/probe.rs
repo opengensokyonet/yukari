@@ -217,18 +217,23 @@ where
                 .quota
                 .check_charge_entity_with(at, |at, by| clock.checked_add(at, by))
             {
-                Ok(bytes) => Ok(bytes),
+                Ok(quota_bytes) => {
+                    let link_prepayment = entity
+                        .prepayments
+                        .link_prepayment(probe.addresses(), quota_bytes);
+                    Ok((quota_bytes, link_prepayment))
+                }
                 Err(source) => {
                     state.finish_probe(probe, EntityProbeOutcome::QuotaExhausted { at, source });
                     Err(StartEntityProbeError::QuotaExhausted { source })
                 }
             }
         });
-        let prepaid = checked?;
+        let (quota_bytes, link_prepayment) = checked?;
         let next = next.skip().skip();
         let options = CandidateLinkOptions {
             peer_address_may_change: false,
-            ..operations::candidate_link_options(prepaid)
+            ..operations::candidate_link_options(link_prepayment)
         };
         let (claimed, next) =
             next.next(|claim| claim.claim_and_add::<Part>(YUKARI_AUTH, id, link, options));
@@ -247,7 +252,10 @@ where
             let entity = state.entity_mut().expect("claimed entity probe");
             let charged = entity.quota.commit_entity_charge();
             entity.quota_epoch = entity.quota_epoch.wrapping_add(1);
-            debug_assert_eq!(charged.bytes(), prepaid);
+            debug_assert_eq!(charged.bytes(), quota_bytes);
+            entity
+                .prepayments
+                .record_unvalidated_probe(id, probe.addresses());
             let recorded = state.finish_probe(
                 probe,
                 EntityProbeOutcome::Started {
