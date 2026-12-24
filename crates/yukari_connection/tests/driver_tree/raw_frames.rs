@@ -146,7 +146,6 @@ pub fn seal_and_send_client_on_path_zero(
     (number, datagram_len)
 }
 
-#[allow(dead_code)]
 pub fn seal_and_send_server_on_path_zero(
     net: &MemoryNetwork<TokioClock>,
     server_addr: SocketAddr,
