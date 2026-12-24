@@ -18,13 +18,12 @@ use sakuya_connection::{
     v1::Choices,
 };
 use sakuya_connection_multipath::paths::{PathIdStatus, Paths, State as PathState};
+use sakuya_link::LinkId;
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
 use sakuya_wire_v1::{role::Role, transport_error::TransportErrorCode};
 use yukari_wire::{
-    error::CANDIDATE_ADDRESS_WITHDRAWN,
-    frame::{pair_path::PairPathFrame, request_pairing::RequestPairingFrame},
-    reachability::Reachability,
-    transport_parameter::MaxCandidateAddresses,
+    error::CANDIDATE_ADDRESS_WITHDRAWN, frame::request_pairing::RequestPairingFrame,
+    reachability::Reachability, transport_parameter::MaxCandidateAddresses,
 };
 
 use crate::{
@@ -32,8 +31,8 @@ use crate::{
     candidate_table::CandidateTable,
     negotiation::NegotiationState,
     pairing::{
-        ClientPairingCore, EntityPairAction, EntityPairingCore, EntityPathStatus,
-        PairPathProtocolError, RequestPairingReceiver, RequestPairingSender,
+        ClientPairingCore, EntityPairingCore, EntityPathStatus, RequestPairingReceiver,
+        RequestPairingSender,
     },
     policy::AddressFilterPolicy,
     publish_table::{OutboundCandidateFrame, PublishTable},
@@ -92,86 +91,10 @@ pub(crate) struct EntityMechanismState<I> {
     pub(crate) pending_probes: VecDeque<PendingProbe<I>>,
     pub(crate) probe_paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) started_paths: BTreeSet<PathId>,
-    pub(crate) prepayments: EntityPrepaymentTracker,
+    pub(crate) prepayments: EntityPrepaymentTracker<I>,
 }
 
 impl<I> EntityMechanismState<I> {
-    // Decide eligibility at receipt. Only the path ID needs to wait: the
-    // pairing core already holds the addresses and rejects conflicting frames.
-    pub(crate) fn defer_pair(
-        &mut self,
-        frame: &PairPathFrame,
-        now: I,
-        checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<(), PairPathProtocolError>
-    where
-        I: Ord + Copy + Sub<Output = Duration>,
-    {
-        let status = EntityPathStatus::UnusedOrPrepared;
-        let action = if self.pending_ready_pairs.len() >= MAX_PENDING_READY_PAIRS {
-            self.pairing
-                .record_pair_without_active_probe(frame, status, &self.publish_table)?
-        } else {
-            self.receive_pair(frame, status, now, checked_add)?
-        };
-        match action {
-            EntityPairAction::ActiveProbe { path_id, .. } => {
-                self.pending_ready_pairs.insert(path_id);
-            }
-            EntityPairAction::AbandonPath { path_id, error } => {
-                self.insert_pending_abandon(path_id, error)
-            }
-            EntityPairAction::Ignore | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
-        }
-        Ok(())
-    }
-
-    fn receive_pair(
-        &mut self,
-        frame: &PairPathFrame,
-        status: EntityPathStatus,
-        now: I,
-        checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<EntityPairAction, PairPathProtocolError>
-    where
-        I: Ord + Copy + Sub<Output = Duration>,
-    {
-        if self.pending_probes.len() >= MAX_PENDING_PROBES {
-            return self.pairing.record_pair_without_active_probe(
-                frame,
-                status,
-                &self.publish_table,
-            );
-        }
-        self.pairing.on_pair_path_with(
-            frame,
-            status,
-            &self.publish_table,
-            &mut self.quota,
-            &self.address_filter,
-            now,
-            checked_add,
-        )
-    }
-
-    pub(crate) fn pair_on_ready_path(
-        &mut self,
-        frame: &PairPathFrame,
-        status: EntityPathStatus,
-        now: I,
-        checked_add: impl FnOnce(I, Duration) -> Option<I>,
-    ) -> Result<EntityPairAction, PairPathProtocolError>
-    where
-        I: Ord + Copy + Sub<Output = Duration>,
-    {
-        let action = self.receive_pair(frame, status, now, checked_add)?;
-        if let EntityPairAction::ActiveProbe { path_id, addresses } = action {
-            self.pending_probes
-                .push_back(PendingProbe::new(path_id, addresses));
-        }
-        Ok(action)
-    }
-
     pub(crate) fn insert_pending_abandon(&mut self, path_id: PathId, error: TransportErrorCode) {
         self.pending_abandons.insert(path_id, error);
     }
@@ -594,7 +517,17 @@ impl<I> YukariState<I> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn on_path_validated(&mut self, path_id: PathId, at: I) {
+        self.on_link_path_validated(path_id, None, at);
+    }
+
+    pub(crate) fn on_link_path_validated(
+        &mut self,
+        path_id: PathId,
+        link: Option<&LinkId<(), ()>>,
+        at: I,
+    ) {
         if path_id == PathId::ZERO {
             return;
         }
@@ -605,9 +538,9 @@ impl<I> YukariState<I> {
                 }
             }
             MechanismPhase::Entity(entity) => {
-                entity
-                    .prepayments
-                    .on_path_validated(path_id, entity.pairing.seen_addresses(path_id));
+                if let Some(validated_link) = link {
+                    entity.prepayments.on_link_validated(validated_link);
+                }
                 if let Some(path) = entity.probe_paths.get(&path_id) {
                     path.validate(at);
                 }
@@ -696,7 +629,7 @@ impl<I> YukariState<I> {
         path_id: PathId,
         current_status: EntityPathStatus,
         now: I,
-        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Option<TransportErrorCode>
     where
         I: Ord + Copy + Sub<Output = Duration>,
@@ -715,14 +648,18 @@ impl<I> YukariState<I> {
         let Some(candidate) = entity.publish_table.lookup_current(addresses.entity()) else {
             return Some(CANDIDATE_ADDRESS_WITHDRAWN);
         };
+        let req = entity.quota.config().prepaid_per_probe();
         if deferred
             && current_status == EntityPathStatus::UnusedOrPrepared
             && candidate.reachability == Reachability::Punch
             && entity.pending_probes.len() < MAX_PENDING_PROBES
             && entity
                 .quota
-                .check_charge_entity_with(now, checked_add)
+                .check_charge_entity_with(now, &mut checked_add)
                 .is_ok()
+            && entity
+                .prepayments
+                .can_queue_probe(addresses, req, now, checked_add)
         {
             entity
                 .pending_probes

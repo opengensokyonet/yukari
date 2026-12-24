@@ -1,16 +1,22 @@
 //! An active probe request stays in the connection until one decision wins.
 
-use core::mem;
+use core::{mem, ops::Sub, time::Duration};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sakuya_wire_multipath::path_id::PathId;
-use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
+use yukari_wire::{
+    frame::pair_path::{PairAddresses, PairPathFrame},
+    reachability::Reachability,
+};
 
 use super::{
-    EntityMechanismState, ObserverChanged, PairedPath, PairedPathEnd, YukariState,
-    observation::Observations,
+    EntityMechanismState, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, ObserverChanged, PairedPath,
+    PairedPathEnd, YukariState, observation::Observations,
 };
-use crate::quota::QuotaExhaustedError;
+use crate::{
+    pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
+    quota::QuotaExhaustedError,
+};
 
 /// Why an active probe was given up. No link is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +176,84 @@ impl<I> Drop for EntityMechanismState<I> {
 }
 
 impl<I> EntityMechanismState<I> {
+    // Decide eligibility at receipt. Only the path ID needs to wait: the
+    // pairing core already holds the addresses and rejects conflicting frames.
+    pub(crate) fn defer_pair(
+        &mut self,
+        frame: &PairPathFrame,
+        now: I,
+        checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> Result<(), PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let status = EntityPathStatus::UnusedOrPrepared;
+        let action = if self.pending_ready_pairs.len() >= MAX_PENDING_READY_PAIRS {
+            self.pairing
+                .record_pair_without_active_probe(frame, status, &self.publish_table)?
+        } else {
+            self.receive_pair(frame, status, now, checked_add)?
+        };
+        match action {
+            EntityPairAction::ActiveProbe { path_id, .. } => {
+                self.pending_ready_pairs.insert(path_id);
+            }
+            EntityPairAction::AbandonPath { path_id, error } => {
+                self.insert_pending_abandon(path_id, error)
+            }
+            EntityPairAction::Ignore | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn receive_pair(
+        &mut self,
+        frame: &PairPathFrame,
+        status: EntityPathStatus,
+        now: I,
+        mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction, PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        if self.pending_probes.len() >= MAX_PENDING_PROBES {
+            return self.pairing.record_pair_without_active_probe(
+                frame,
+                status,
+                &self.publish_table,
+            );
+        }
+        let action = self.pairing.on_pair_path_with(
+            frame,
+            status,
+            &self.publish_table,
+            &mut self.quota,
+            &self.address_filter,
+            now,
+            &mut checked_add,
+        )?;
+        let req = self.quota.config().prepaid_per_probe();
+        Ok(self.prepayments.gate_action(action, req, now, checked_add))
+    }
+
+    pub(crate) fn pair_on_ready_path(
+        &mut self,
+        frame: &PairPathFrame,
+        status: EntityPathStatus,
+        now: I,
+        checked_add: impl FnMut(I, Duration) -> Option<I>,
+    ) -> Result<EntityPairAction, PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let action = self.receive_pair(frame, status, now, checked_add)?;
+        if let EntityPairAction::ActiveProbe { path_id, addresses } = action {
+            self.pending_probes
+                .push_back(PendingProbe::new(path_id, addresses));
+        }
+        Ok(action)
+    }
+
     pub(super) fn cancel_probe(&mut self, path_id: PathId, reason: EntityProbeOutcome<I>) -> bool {
         let Some(index) = self
             .pending_probes
@@ -260,7 +344,7 @@ impl<I> YukariState<I> {
     {
         if let Some(entity) = self.entity_mut() {
             entity.pending_probes.clear();
-            entity.prepayments.clear_active_probes();
+            entity.prepayments.clear_all();
             for path in entity.probe_paths.values() {
                 path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
             }

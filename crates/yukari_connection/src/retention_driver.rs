@@ -131,16 +131,18 @@ where
 {
     type Needs = List![
         Ref<PathEntryKey<P>>,
+        OwnKey<LinkIdOf<T>>,
         Mut<YukariStateOf<T>>,
         Clock<<T as ConnectionChoices>::Clock>,
     ];
 
     fn run<I: Pos>(
-        list_pat![key, state, clock]: View<'_, Self::Needs, I>,
+        list_pat![key, link, state, clock]: View<'_, Self::Needs, I>,
         outcome: PathValidationOutcome,
     ) {
         if outcome == PathValidationOutcome::Validated {
-            state.on_path_validated(key.0, clock.now());
+            let opaque_link = link.clone().map(|_| (), |_| ());
+            state.on_link_path_validated(key.0, Some(&opaque_link), clock.now());
         }
     }
 }

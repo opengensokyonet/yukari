@@ -104,6 +104,7 @@ where
             entity
                 .quota
                 .refill_on_local_network_change(self.clock.now());
+            entity.prepayments.on_local_network_change();
             entity.quota_epoch = entity.quota_epoch.wrapping_add(1);
             self.state.wake_observers();
         }

@@ -211,23 +211,33 @@ where
         {
             return Err(StartEntityProbeError::LinkMismatch);
         }
+        let opaque_link = link.id().clone().map(|_| (), |_| ());
         let (checked, next) = self.steps.next(|list_pat![_closing, state, clock]| {
             let entity = state.entity_mut().expect("pending entity probe");
-            match entity
+            let quota_bytes = match entity
                 .quota
                 .check_charge_entity_with(at, |at, by| clock.checked_add(at, by))
             {
-                Ok(quota_bytes) => {
-                    let link_prepayment = entity
-                        .prepayments
-                        .link_prepayment(probe.addresses(), quota_bytes);
-                    Ok((quota_bytes, link_prepayment))
-                }
+                Ok(bytes) => bytes,
                 Err(source) => {
                     state.finish_probe(probe, EntityProbeOutcome::QuotaExhausted { at, source });
-                    Err(StartEntityProbeError::QuotaExhausted { source })
+                    return Err(StartEntityProbeError::QuotaExhausted { source });
                 }
+            };
+            let link_prepayment = entity
+                .prepayments
+                .link_prepayment(probe.addresses(), quota_bytes);
+            if let Err(source) = entity.prepayments.check_target_charge(
+                probe.addresses(),
+                link_prepayment,
+                quota_bytes,
+                at,
+                |at, by| clock.checked_add(at, by),
+            ) {
+                state.finish_probe(probe, EntityProbeOutcome::QuotaExhausted { at, source });
+                return Err(StartEntityProbeError::QuotaExhausted { source });
             }
+            Ok((quota_bytes, link_prepayment))
         });
         let (quota_bytes, link_prepayment) = checked?;
         let next = next.skip().skip();
@@ -253,9 +263,14 @@ where
             let charged = entity.quota.commit_entity_charge();
             entity.quota_epoch = entity.quota_epoch.wrapping_add(1);
             debug_assert_eq!(charged.bytes(), quota_bytes);
-            entity
-                .prepayments
-                .record_unvalidated_probe(id, probe.addresses());
+            entity.prepayments.commit_probe_prechecked(
+                id,
+                probe.addresses(),
+                opaque_link,
+                link_prepayment,
+                quota_bytes,
+                at,
+            );
             let recorded = state.finish_probe(
                 probe,
                 EntityProbeOutcome::Started {

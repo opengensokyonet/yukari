@@ -18,6 +18,7 @@ mod driver_tree {
     pub mod security_audit;
     pub mod security_regressions;
     pub mod support;
+    pub mod target_prepayment_bounds;
     pub mod withdrawal_crossing;
 }
 

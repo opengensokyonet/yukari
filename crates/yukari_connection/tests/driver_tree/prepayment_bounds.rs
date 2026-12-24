@@ -42,7 +42,7 @@ use sakuya_wire_multipath::{
 };
 use sakuya_wire_v1::{frame::write::DelimitedFrame as _, transport_error::TransportErrorCode};
 use yukari_connection::{
-    capabilities::{YukariEntityCap, YukariEntityProbeCap},
+    capabilities::{PairedPath, StartEntityProbeError, YukariEntityCap, YukariEntityProbeCap},
     publish_table::PublishedCandidate,
 };
 use yukari_wire::{frame::pair_path::PairPathFrame, reachability::Reachability};
@@ -58,23 +58,23 @@ use super::{
     support::pair_addrs,
 };
 
-struct PairRig {
-    net: MemoryNetwork<TokioClock>,
-    server_addr: SocketAddr,
-    server_endpoint: Endpoint<InMemory>,
-    client_endpoint: Endpoint<InMemory>,
+pub(super) struct PairRig {
+    pub(super) net: MemoryNetwork<TokioClock>,
+    pub(super) server_addr: SocketAddr,
+    pub(super) server_endpoint: Endpoint<InMemory>,
+    pub(super) client_endpoint: Endpoint<InMemory>,
     _client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
     _incoming: crate::host::Incoming<InMemory>,
-    link_0: <ClientChoices as ConnectionChoices>::Link,
-    client_state: Rc<RefCell<ConnectionDriver<ClientComposition>>>,
-    server_state: Rc<RefCell<ConnectionDriver<ServerComposition>>>,
-    client_conn: ConnectionHandle<Rc<RefCell<ConnectionDriver<ClientComposition>>>>,
-    server_conn: ConnectionHandle<Rc<RefCell<ConnectionDriver<ServerComposition>>>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub(super) link_0: <ClientChoices as ConnectionChoices>::Link,
+    pub(super) client_state: Rc<RefCell<ConnectionDriver<ClientComposition>>>,
+    pub(super) server_state: Rc<RefCell<ConnectionDriver<ServerComposition>>>,
+    pub(super) client_conn: ConnectionHandle<Rc<RefCell<ConnectionDriver<ClientComposition>>>>,
+    pub(super) server_conn: ConnectionHandle<Rc<RefCell<ConnectionDriver<ServerComposition>>>>,
+    pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl PairRig {
-    async fn start(
+    pub(super) async fn start(
         seed: u64,
         server_addr: SocketAddr,
         client_addr: SocketAddr,
@@ -217,7 +217,13 @@ impl PairRig {
         }
     }
 
-    async fn submit_probe_expect_ok(&self, pid: PathId) {
+    pub(super) async fn submit_probe(
+        &self,
+        pid: PathId,
+    ) -> Result<
+        PairedPath<sakuya_connection::clock::InstantOf<ServerChoices>>,
+        StartEntityProbeError<sakuya_connection::v1::CloseCauseOf<ServerChoices, Parts>>,
+    > {
         let probe = self
             .server_conn
             .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
@@ -245,11 +251,16 @@ impl PairRig {
                     panic!("server ended");
                 };
                 g.submit(&probe, link)
-                    .expect("expected probe submission to succeed");
-            });
+            })
     }
 
-    fn datagrams_sent_to(&self, destination: SocketAddr) -> Vec<usize> {
+    pub(super) async fn submit_probe_expect_ok(&self, pid: PathId) {
+        self.submit_probe(pid)
+            .await
+            .expect("expected probe submission to succeed");
+    }
+
+    pub(super) fn datagrams_sent_to(&self, destination: SocketAddr) -> Vec<usize> {
         self.net
             .sent_to(destination)
             .into_iter()
@@ -257,7 +268,7 @@ impl PairRig {
             .collect()
     }
 
-    async fn shut_down(self) {
+    pub(super) async fn shut_down(self) {
         self.client_conn.close(AppClose(0));
         let _ = within("client close", self.client_conn.closed()).await;
         drop((self._incoming, self._client_handle));

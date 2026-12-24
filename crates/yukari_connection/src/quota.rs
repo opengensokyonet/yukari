@@ -306,6 +306,14 @@ pub struct QuotaExhaustedError {
 }
 
 impl QuotaExhaustedError {
+    pub(crate) const fn new(available: u64, required: u64, retry_after: Duration) -> Self {
+        Self {
+            available,
+            required,
+            retry_after,
+        }
+    }
+
     /// Bytes currently available in the bucket after time refill.
     pub const fn available(&self) -> u64 {
         self.available
