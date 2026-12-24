@@ -49,3 +49,14 @@ yukari_address = { path = "crates/yukari_address" }
 yukari_connection = { path = "crates/yukari_connection" }
 yukari_hole_punching = { path = "crates/yukari_hole_punching" }
 yukari_wire = { path = "crates/yukari_wire" }
+
+# The tests expand many compositions of a connection, each tens of megabytes of
+# generated code. These three handle its tokens in the procedural macros.
+[profile.dev.package.proc-macro2]
+opt-level = 1
+
+[profile.dev.package.quote]
+opt-level = 1
+
+[profile.dev.package.syn]
+opt-level = 1
