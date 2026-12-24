@@ -14,6 +14,7 @@ mod driver_tree {
     #[macro_use]
     pub mod rogue_part;
     pub mod scenarios;
+    pub mod security_audit;
     pub mod security_regressions;
     pub mod support;
     pub mod withdrawal_crossing;
