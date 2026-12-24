@@ -15,6 +15,7 @@ use yukari_wire::frame::withdraw_candidate_address::WithdrawCandidateAddressFram
 use yukari_wire::reachability::Reachability;
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
+mod backoff_bounds;
 mod keepalive;
 
 /// The candidate address limit that the client mechanism advertises in these

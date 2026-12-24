@@ -22,6 +22,19 @@ use yukari_connection::pairing::ClientPairingCore;
 use yukari_connection::policy::AddressFilterPolicy;
 use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 
+/// Maximum number of unexpired retry backoff entries retained for addresses
+/// that are no longer present in the current candidate table.
+///
+/// Entries for addresses still in the candidate table are already bounded by
+/// the client's `max_candidate_addresses` limit and are always retained so
+/// backing off cannot be defeated into a tight retry loop. Matches
+/// [`yukari_connection::pairing::DEFAULT_MAX_WITHDRAWN_BLOCKS`] (1024), capping
+/// memory for stale rotated addresses (~64–96 KiB for the
+/// `BTreeMap<SocketAddr, BackoffState<I>>`, ~64–96 B per entry including map
+/// node overhead) if a hostile server cycles addresses within the backoff
+/// window while local path starts fail quickly without consuming probe quota.
+const MAX_RETAINED_REMOVED_BACKOFFS: usize = 1024;
+
 /// Local socket address paired with the external addresses observed for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalSocketInfo {
@@ -486,6 +499,26 @@ where
                 .is_none_or(|retry_after| now >= retry_after);
             !expired || candidate_addrs.contains(addr)
         });
+        let removed_count = self
+            .backoffs
+            .keys()
+            .filter(|addr| !candidate_addrs.contains(addr))
+            .count();
+        if removed_count > MAX_RETAINED_REMOVED_BACKOFFS {
+            let excess = removed_count - MAX_RETAINED_REMOVED_BACKOFFS;
+            // All remaining removed entries have `Some(retry_after) > Some(now)`
+            // after `retain` above; evict the earliest-expiring ones first.
+            let mut removed: Vec<(Option<I>, SocketAddr)> = self
+                .backoffs
+                .iter()
+                .filter(|(addr, _)| !candidate_addrs.contains(addr))
+                .map(|(&addr, backoff)| (backoff.retry_after, addr))
+                .collect();
+            removed.select_nth_unstable(excess);
+            for &(_, addr) in &removed[..excess] {
+                self.backoffs.remove(&addr);
+            }
+        }
 
         sorted.sort_by_key(|entry| {
             // In a sequential search, two slow failures could otherwise
