@@ -648,9 +648,19 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     continue 'refresh;
                 }
                 PairOutcome::QuotaBlocked(wait) => {
-                    if !with_client_clock(&handle, |clock, now| {
-                        orchestrator
-                            .on_quota_blocked_with(now, wait, |at, by| clock.checked_add(at, by));
+                    // The limit on a target holds from every local end.
+                    let Some(Some(quota)) = lend_client_open(&handle, |guard| guard.probe_quota())
+                    else {
+                        return;
+                    };
+                    if !with_client_clock(&handle, |clock, _| {
+                        orchestrator.on_quota_refused_with(
+                            addresses.entity(),
+                            reachability,
+                            wait,
+                            &quota,
+                            |at, by| clock.checked_add(at, by),
+                        );
                     }) {
                         return;
                     }

@@ -24,10 +24,12 @@ use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
 
 mod backoff;
 mod refusals;
+mod target_waits;
 
 use backoff::BackoffState;
 pub(crate) use refusals::AddressPair;
 use refusals::Refusals;
+use target_waits::TargetWaits;
 
 /// Maximum number of unexpired retry backoff entries retained for addresses
 /// that are no longer present in the current candidate table.
@@ -130,6 +132,7 @@ pub struct ClientOrchestrator<I> {
     quota_wait_until: Option<I>,
     backoffs: BTreeMap<SocketAddr, BackoffState<I>>,
     refusals: Refusals<I>,
+    target_waits: TargetWaits<I>,
     probing_paths: BTreeMap<PathId, SocketAddr>,
     active_paths: BTreeMap<PathId, ActiveDirectPath<I>>,
 }
@@ -146,6 +149,7 @@ where
             quota_wait_until: None,
             backoffs: BTreeMap::new(),
             refusals: Refusals::new(),
+            target_waits: TargetWaits::new(),
             probing_paths: BTreeMap::new(),
             active_paths: BTreeMap::new(),
         }
@@ -234,6 +238,8 @@ where
     /// keepalive/consent monitoring and clearing any failure backoff for its
     /// candidate address.
     pub fn on_path_validated(&mut self, path_id: PathId, now: I) {
+        // Validation can lift the limit on other addresses of the same target.
+        self.target_waits.clear();
         let entity_addr = self.probing_paths.remove(&path_id).or_else(|| {
             self.active_paths
                 .get(&path_id)
@@ -315,6 +321,30 @@ where
         }
     }
 
+    /// Records that the mechanism refused a pairing toward `entity_addr` for
+    /// lack of probe quota and asks to retry after `wait`. `quota` is read
+    /// after the refusal.
+    ///
+    /// If the connection bucket can pay for the pairing, the limit on that one
+    /// target refused it. Only this candidate then waits, and selection stays
+    /// open for the others.
+    pub(crate) fn on_quota_refused_with(
+        &mut self,
+        entity_addr: SocketAddr,
+        reachability: Reachability,
+        wait: Duration,
+        quota: &ProbeQuotaSnapshot<I>,
+        checked_add: impl FnOnce(I, Duration) -> Option<I>,
+    ) {
+        let now = quota.observed_at;
+        if bytes_after_probe(quota.available_bytes, &quota.config, reachability).is_some() {
+            self.target_waits
+                .insert(entity_addr, checked_add(now, wait));
+        } else {
+            self.on_quota_blocked_with(now, wait, checked_add);
+        }
+    }
+
     fn record_backoff_with(
         &mut self,
         entity_addr: SocketAddr,
@@ -376,6 +406,13 @@ where
     /// deducts when executing [`ClientPairingCore::begin_pair`] and notifies
     /// [`Self::on_pair_started`].
     ///
+    /// `quota` covers the connection's bucket only. This method does not know
+    /// the limit on each unvalidated target, so it can return a `StartPair`
+    /// that the mechanism refuses. A host that drives the orchestrator itself
+    /// should skip an entity address while
+    /// [`YukariClientGuard::target_probe_retry_after`](yukari_connection::capabilities::YukariClientGuard::target_probe_retry_after)
+    /// returns a wait for it.
+    ///
     /// `address_filter` is the mechanism's own policy
     /// ([`YukariArgs::address_filter`](yukari_connection::YukariArgs::address_filter)),
     /// which selects the candidate and client addresses allowed to start a
@@ -424,6 +461,7 @@ where
             self.debounce_until = None;
             self.backoffs.clear();
             self.refusals.on_network_change();
+            self.target_waits.clear();
             return true;
         }
         false
@@ -536,6 +574,7 @@ where
 
         let mut sorted = candidates.effective_candidates();
         let candidate_addrs: BTreeSet<SocketAddr> = sorted.iter().map(|e| e.address).collect();
+        self.target_waits.retain_waiting(now, &candidate_addrs);
         self.backoffs.retain(|addr, backoff| {
             let expired = backoff
                 .retry_after
@@ -631,7 +670,6 @@ where
             quota_config,
             target_retry_after,
         } = selection;
-        let prepaid = quota_config.prepaid_per_probe();
         let mut virtual_tokens = available_bytes;
         let mut deferred_by_quota = false;
         let mut earliest_target_retry: Option<Duration> = None;
@@ -679,23 +717,21 @@ where
                 continue;
             };
 
-            if let Some(&wait) = target_retry_after.get(&entry.address) {
-                earliest_target_retry = Some(match earliest_target_retry {
-                    Some(cur) => cur.min(wait),
-                    None => wait,
-                });
+            let predicted = target_retry_after.get(&entry.address).copied();
+            if predicted.is_some() || self.target_waits.contains(&entry.address) {
+                let refused = self.target_waits.remaining(&entry.address, now);
+                if let Some(wait) = predicted.max(refused) {
+                    earliest_target_retry = min_opt(earliest_target_retry, wait);
+                }
                 continue;
             }
 
-            let reserve = quota_config.reserve().for_reachability(entry.reachability);
-            let Some(after_virtual) = virtual_tokens.checked_sub(prepaid) else {
+            let Some(after_virtual) =
+                bytes_after_probe(virtual_tokens, &quota_config, entry.reachability)
+            else {
                 deferred_by_quota = true;
                 continue;
             };
-            if after_virtual < reserve {
-                deferred_by_quota = true;
-                continue;
-            }
 
             // Only a batch needs to fit as a whole. A sequential driver
             // keeps one eligible request alive and refreshes after admission.
@@ -780,6 +816,18 @@ where
 
         earliest
     }
+}
+
+/// Bytes left in the connection bucket after one probe, or `None` if the probe
+/// would cut into the reserve for `reachability`.
+fn bytes_after_probe(
+    available_bytes: u64,
+    config: &ProbeQuotaConfig,
+    reachability: Reachability,
+) -> Option<u64> {
+    available_bytes
+        .checked_sub(config.prepaid_per_probe())
+        .filter(|&left| left >= config.reserve().for_reachability(reachability))
 }
 
 const fn orchestrator_priority(reachability: Reachability) -> u8 {

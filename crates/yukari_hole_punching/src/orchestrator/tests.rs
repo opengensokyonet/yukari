@@ -19,6 +19,7 @@ mod backoff_bounds;
 mod keepalive;
 mod refusals;
 mod target_cooldown;
+mod target_waits;
 
 /// The candidate address limit that the client mechanism advertises in these
 /// tests.

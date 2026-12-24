@@ -1,11 +1,15 @@
 //! What the connection's refusals to start a path leave the client to choose.
 
+use core::time::Duration;
+
 use super::super::AddressPair;
 use super::*;
 use nitori_clock::MonotonicClock as _;
+use yukari_connection::capabilities::ProbeQuotaSnapshot;
 
 const HANDSHAKE: &str = "8.8.8.8:443";
 const PREFERRED: &str = "9.9.9.9:443";
+const OTHER: &str = "1.1.1.1:443";
 
 fn address(text: &str) -> SocketAddr {
     text.parse().unwrap()
@@ -52,6 +56,25 @@ impl Client {
             .on_migration_required_with(local(from), address(entity), now, |at, by| {
                 clock.checked_add(at, by)
             });
+    }
+
+    /// The mechanism refused a probe of `entity` for the limit on its target.
+    fn target_limited(&mut self, entity: &str, wait: Duration, now: TestInstant) {
+        let clock = self.clock;
+        let config = ProbeQuotaConfig::standard();
+        let quota = ProbeQuotaSnapshot {
+            observed_at: now,
+            available_bytes: config.capacity(),
+            config,
+            next_refill_at: None,
+        };
+        self.orch.on_quota_refused_with(
+            address(entity),
+            Reachability::Punch,
+            wait,
+            &quota,
+            |at, by| clock.checked_add(at, by),
+        );
     }
 
     /// The pairs to start when the host lists the local ends `from`.
@@ -227,4 +250,71 @@ fn a_refused_pair_does_not_cancel_the_request_from_another_local_end() {
 
     client.orch.set_connecting(None);
     assert_eq!(client.choices(&[1, 2], at(3)), [(local(1), preferred)]);
+}
+
+#[test]
+fn a_refused_pair_and_a_limited_target_each_wake_and_cancel_no_request() {
+    let at = TestInstant::from_secs;
+    let mut client = Client::new(&[PREFERRED, OTHER]);
+    let under_way = (local(2), address(OTHER));
+    client.migration_required(1, OTHER, at(0));
+    client.orch.set_connecting(Some(AddressPair {
+        entity: under_way.1,
+        local: under_way.0,
+    }));
+
+    client.migration_required(1, PREFERRED, at(0));
+    client.target_limited(PREFERRED, Duration::from_secs(10), at(0));
+    assert_eq!(client.orch.refusals.pair_count(), 2);
+    // The limit holds from every local end, the refused pair from one.
+    assert_eq!(client.choices(&[1, 2], at(0)), [under_way]);
+    assert_eq!(client.deadline(), Some(at(2)), "the refused pairs wake");
+    assert_eq!(client.choices(&[1, 2], at(2)), [under_way]);
+    assert_eq!(client.deadline(), Some(at(10)), "the limited target wakes");
+    assert_eq!(
+        client.choices(&[1, 2], at(10)),
+        [under_way, (local(1), address(PREFERRED))]
+    );
+    assert_eq!(client.deadline(), None);
+
+    // The refused pair can also be the one to wait longer.
+    client.migration_required(1, PREFERRED, at(10));
+    client.target_limited(PREFERRED, Duration::from_secs(1), at(10));
+    assert_eq!(client.choices(&[1, 2], at(10)), [under_way]);
+    assert_eq!(client.deadline(), Some(at(11)));
+    assert_eq!(
+        client.choices(&[1, 2], at(11)),
+        [under_way, (local(2), address(PREFERRED))]
+    );
+    assert_eq!(client.deadline(), Some(at(14)));
+}
+
+#[test]
+fn a_refused_pair_and_a_limited_target_end_apart() {
+    let at = TestInstant::from_secs;
+    let wait = Duration::from_secs(10);
+    let mut client = Client::new(&[PREFERRED]);
+    client.migration_required(1, PREFERRED, at(0));
+    client.target_limited(PREFERRED, wait, at(0));
+
+    // A validated path ends the wait of the target only.
+    client
+        .orch
+        .started_from(PathId::new(1), local(2), address(OTHER));
+    client.orch.on_path_validated(PathId::new(1), at(1));
+    assert_eq!(client.orch.refusals.pair_count(), 1);
+    assert_eq!(
+        client.choices(&[1, 2], at(1)),
+        [(local(2), address(PREFERRED))]
+    );
+
+    // Starting the refused pair ends its refusal only.
+    client.target_limited(PREFERRED, wait, at(1));
+    client
+        .orch
+        .started_from(PathId::new(2), local(1), address(PREFERRED));
+    client.orch.on_path_retired(PathId::new(2));
+    assert_eq!(client.orch.refusals.pair_count(), 0);
+    assert!(client.choices(&[1, 2], at(1)).is_empty());
+    assert_eq!(client.deadline(), Some(at(11)));
 }
