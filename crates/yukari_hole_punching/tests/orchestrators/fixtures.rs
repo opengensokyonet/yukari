@@ -257,7 +257,7 @@ pub type BaseClient =
     ConnectingClient<BaseClientComposition, BaseEndpointParts, ClientTokens, ContinueOnRetry>;
 
 macro_rules! v1_config {
-    ($t:ty, $p:ty) => {{
+    ($t:ty, $p:ty $(, $extra:expr)?) => {{
         let mut parameters =
             sakuya_wire_v1::transport_parameters::TransportParameters::<Vec<u8>>::new();
         parameters.set(
@@ -287,6 +287,7 @@ macro_rules! v1_config {
                 sakuya_wire_v1::stream_count::StreamCount::new(8).unwrap(),
             ),
         );
+        $(parameters.set($extra);)?
         sakuya_endpoint_v1::v1::ConnectionConfig::<$t, $p> {
             transport_parameters: parameters.known,
             ..Default::default()

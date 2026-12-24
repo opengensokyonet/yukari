@@ -1,8 +1,10 @@
-//! A real connection link declines the first attempt to reach a candidate.
+//! What the client does with a candidate it cannot start a path to: the link
+//! declines the first attempt to reach it, or the connection refuses the link.
 
 use super::*;
 use crate::orchestrators::fixtures::{
-    BaseEndpointParts, BaseHost, CountingConnectionIds, InMemorySynchronization, max_candidates,
+    BaseEndpointParts, BaseHost, CountingConnectionIds, InMemory, InMemorySynchronization,
+    max_candidates,
 };
 use bytes::BytesMut;
 use core::{
@@ -12,12 +14,16 @@ use core::{
 use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::need::Cap;
 use nitori_hetero::sum::Sum;
-use sakuya_connection::v1::{self, application_handles::entry::ConnectionLoan};
+use sakuya_connection::{
+    connection_driver::ConnectionDriver,
+    v1::{self, application_handles::entry::ConnectionLoan},
+};
 use sakuya_connection_multipath as mp;
 use sakuya_datagram_routing_v1::route::recognizer::ConnectionIdLengths;
 use sakuya_endpoint_v1::{
     choices::EndpointChoices,
     config::EndpointConfig,
+    endpoint::{BindingHandle, Endpoint},
     issuer::generator::{ConnectionIdLimits, DeduplicatingConnectionIdGenerator},
     role::{ClientConnectionChoices, ConnectingClient},
 };
@@ -26,8 +32,12 @@ use sakuya_link::{
     ReceivedDatagram,
 };
 use sakuya_test_support::network::{ConnectError, MemoryBinding};
-use sakuya_wire_v1::connection_id::ConnectionIdLength;
+use sakuya_wire_v1::{
+    connection_id::ConnectionIdLength,
+    transport_parameters::disable_active_migration::DisableActiveMigration,
+};
 use std::sync::{Mutex, atomic::AtomicU64};
+use tokio::task::JoinHandle;
 use yukari_address::external_lookup::ExternalAddressLookup;
 use yukari_connection::{
     YukariArgs, capabilities::YukariEntityCap, policy::AddressFilterPolicy,
@@ -56,15 +66,16 @@ impl ExternalAddressLookup<NoAddressLink> for Observations {
 }
 
 #[derive(Clone, Debug)]
-struct RefuseOnce {
+struct Watched {
     peer: SocketAddr,
+    declines_first: bool,
     attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug)]
 struct RetryLink {
     inner: MemoryLink<TokioClock>,
-    refusal: RefuseOnce,
+    watched: Watched,
 }
 
 impl Link for RetryLink {
@@ -94,18 +105,18 @@ impl Link for RetryLink {
     }
 
     fn connect_beside(&self, peer: SocketAddr) -> Option<Self::ConnectBeside> {
-        if peer == self.refusal.peer {
-            let mut times = self.refusal.attempts.lock().unwrap();
+        if peer == self.watched.peer {
+            let mut times = self.watched.attempts.lock().unwrap();
             times.push(tokio::time::Instant::now());
-            if times.len() == 1 {
+            if self.watched.declines_first && times.len() == 1 {
                 return None;
             }
         }
         let connect = self.inner.connect_beside(peer)?;
-        let refusal = self.refusal.clone();
+        let watched = self.watched.clone();
         Some(async move {
             let inner = connect.await?;
-            Ok(RetryLink { inner, refusal })
+            Ok(RetryLink { inner, watched })
         })
     }
 
@@ -154,7 +165,7 @@ impl Link for RetryLink {
 
 struct RetryBinding {
     inner: MemoryBinding<TokioClock>,
-    refusal: RefuseOnce,
+    watched: Watched,
 }
 
 impl LinkBinding for RetryBinding {
@@ -185,7 +196,7 @@ impl ConnectingLinkBinding for RetryBinding {
             let inner = self.inner.connect(remote).await?;
             Ok(RetryLink {
                 inner,
-                refusal: self.refusal.clone(),
+                watched: self.watched.clone(),
             })
         }
     }
@@ -229,20 +240,39 @@ sakuya_connection::composition!(impl for RetryComposition: client RetryChoices, 
 type RetryClient =
     ConnectingClient<RetryComposition, BaseEndpointParts, ClientTokens, ContinueOnRetry>;
 
-#[test]
-fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
-    run(async {
-        let server_addr = addr("198.51.100.1:443");
-        let candidate = addr("198.51.100.2:443");
-        let client_addr = addr("10.0.0.1:50000");
-        let private = addr("10.0.0.2:50001");
-        let public = addr("192.0.2.1:50002");
+type Handle<C> = ConnectionHandle<Rc<RefCell<ConnectionDriver<C>>>>;
+
+/// A connection whose client runs its orchestrator and records when it asks
+/// for a link to one candidate.
+struct Watching {
+    net: MemoryNetwork<TokioClock>,
+    server_conn: Handle<BaseServerComposition>,
+    client_conn: Handle<RetryComposition>,
+    attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    incoming: crate::host::Incoming<InMemory>,
+    client_handle: BindingHandle<RetryBinding, RetryEndpoint>,
+    server_endpoint: Endpoint<InMemory>,
+    client_endpoint: Endpoint<RetryEndpoint>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Watching {
+    /// Starts the connection to `server_addr` from `client_addr`, whose links
+    /// watch `peer`, and waits until the server can publish.
+    async fn start(
+        [server_addr, client_addr]: [SocketAddr; 2],
+        peer: SocketAddr,
+        declines_first: bool,
+        server_v1: sakuya_endpoint_v1::v1::ConnectionConfig<BaseServerChoices, BaseParts>,
+        observations: Observations,
+    ) -> Self {
         let net = MemoryNetwork::new(TokioClock, 78, server_addr, Impairments::default());
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let client_binding = RetryBinding {
             inner: net.bind(client_addr),
-            refusal: RefuseOnce {
-                peer: candidate,
+            watched: Watched {
+                peer,
+                declines_first,
                 attempts: attempts.clone(),
             },
         };
@@ -250,11 +280,7 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
         let server_cfg = ServerConnectionConfig::new(
             server_crypto_capacities(),
             thresholds(),
-            list![
-                v1_config!(BaseServerChoices, BaseParts),
-                multipath_args(true),
-                standard_entity_yukari(),
-            ],
+            list![server_v1, multipath_args(true), standard_entity_yukari(),],
         )
         .unwrap();
         let crate::host::Listening {
@@ -328,17 +354,6 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
         let server_conn = ConnectionHandle::new(server_state.clone());
         tasks.push(crate::host::spawn(server_work));
 
-        let published = shared_address_table::<NoAddressLink>();
-        published
-            .writer
-            .set_local_punch_addresses([LocalPunchAddress {
-                address: candidate,
-                local: server_addr,
-            }]);
-        tasks.push(tokio::task::spawn_local(drive_entity_probes(
-            server_conn.clone(),
-            published.reader,
-        )));
         tasks.push(tokio::task::spawn_local(drive_client_beside::<
             _,
             NoAddressLink,
@@ -348,7 +363,7 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
             client_conn.clone(),
             OrchestratorConfig::standard(),
             (),
-            Observations([private, public]),
+            observations,
         )));
         within("client handshake", client_conn.handshake_completed())
             .await
@@ -364,34 +379,99 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
         })
         .await;
 
-        let punch = PublishedCandidate {
-            address: candidate,
-            reachability: Reachability::Punch,
-        };
-        server_conn.lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(
-            |l| {
+        Self {
+            net,
+            server_conn,
+            client_conn,
+            attempts,
+            incoming,
+            client_handle,
+            server_endpoint,
+            client_endpoint,
+            tasks,
+        }
+    }
+
+    /// Publishes `addresses`, each to be reached by punching.
+    fn publish(&self, addresses: &[SocketAddr]) {
+        let desired: Vec<_> = addresses
+            .iter()
+            .map(|&address| PublishedCandidate {
+                address,
+                reachability: Reachability::Punch,
+            })
+            .collect();
+        self.server_conn
+            .lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
-                g.sync_desired(&[punch]).unwrap();
-            },
-        );
+                g.sync_desired(&desired).unwrap();
+            });
+    }
 
-        // The first lookup returns None. Only a later retry can send the probe.
-        wait_until("client retries the unavailable link", || {
-            attempts.lock().unwrap().len() >= 2
+    /// Waits for the second attempt and checks that the first one's failure
+    /// put it off for the initial backoff.
+    async fn retried_after_backoff(&self) {
+        wait_until("client retries the watched candidate", || {
+            self.attempts.lock().unwrap().len() >= 2
         })
         .await;
-        {
-            let times = attempts.lock().unwrap();
-            assert_eq!(times.len(), 2);
-            let delay = times[1] - times[0];
-            assert!(delay >= Duration::from_secs(2), "retried after {delay:?}");
-            assert!(delay < Duration::from_secs(3), "retried after {delay:?}");
+        let times = self.attempts.lock().unwrap();
+        assert_eq!(times.len(), 2);
+        let delay = times[1] - times[0];
+        assert!(delay >= Duration::from_secs(2), "retried after {delay:?}");
+        assert!(delay < Duration::from_secs(3), "retried after {delay:?}");
+    }
+
+    async fn finish(self) {
+        self.client_conn.close(AppClose(0));
+        let _ = within("client closed on shutdown", self.client_conn.closed()).await;
+        drop((self.incoming, self.client_handle));
+        self.server_endpoint.close();
+        self.client_endpoint.close();
+        for task in self.tasks {
+            within("driver task ended", task).await.unwrap();
         }
+    }
+}
+
+#[test]
+fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
+    run(async {
+        let server_addr = addr("198.51.100.1:443");
+        let candidate = addr("198.51.100.2:443");
+        let private = addr("10.0.0.2:50001");
+        let public = addr("192.0.2.1:50002");
+        let mut watching = Watching::start(
+            [server_addr, addr("10.0.0.1:50000")],
+            candidate,
+            true,
+            v1_config!(BaseServerChoices, BaseParts),
+            Observations([private, public]),
+        )
+        .await;
+        let published = shared_address_table::<NoAddressLink>();
+        published
+            .writer
+            .set_local_punch_addresses([LocalPunchAddress {
+                address: candidate,
+                local: server_addr,
+            }]);
+        watching
+            .tasks
+            .push(tokio::task::spawn_local(drive_entity_probes(
+                watching.server_conn.clone(),
+                published.reader,
+            )));
+        watching.publish(&[candidate]);
+
+        // The first lookup returns None. Only a later retry can send the probe.
+        watching.retried_after_backoff().await;
 
         // The candidate has no listener. The entity must learn the second
         // observation from PAIR_PATH, not from a direct packet on that path.
+        let net = &watching.net;
         wait_until("client sends its direct probe", || {
             !net.sent_to(candidate).is_empty()
         })
@@ -402,13 +482,34 @@ fn client_backs_off_after_unavailable_link_and_pairs_with_public_observation() {
         .await;
         assert!(net.sent_to(private).is_empty());
 
-        client_conn.close(AppClose(0));
-        let _ = within("client closed on shutdown", client_conn.closed()).await;
-        drop((incoming, client_handle));
-        server_endpoint.close();
-        client_endpoint.close();
-        for task in tasks {
-            within("driver task ended", task).await.unwrap();
-        }
+        watching.finish().await;
+    });
+}
+
+/// RFC 10069 §2.2: with disable_active_migration the peer forbids new paths
+/// to the address of the handshake, but not to its other addresses.
+#[test]
+fn client_backs_off_from_a_forbidden_handshake_address_and_tries_another_candidate() {
+    run(async {
+        let handshake = addr("198.51.100.1:443");
+        let other = addr("198.51.100.2:443");
+        let watching = Watching::start(
+            [handshake, addr("10.0.0.1:50000")],
+            handshake,
+            false,
+            v1_config!(BaseServerChoices, BaseParts, DisableActiveMigration),
+            Observations([addr("10.0.0.2:50001"), addr("192.0.2.1:50002")]),
+        )
+        .await;
+        watching.publish(&[handshake, other]);
+
+        wait_until("client probes the other candidate", || {
+            !watching.net.sent_to(other).is_empty()
+        })
+        .await;
+        assert_eq!(watching.attempts.lock().unwrap().len(), 1);
+        watching.retried_after_backoff().await;
+
+        watching.finish().await;
     });
 }
