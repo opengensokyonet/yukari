@@ -1,6 +1,6 @@
 //! Connection-tree driver state for the Yukari extension.
 
-use core::{ops::Sub, task::Waker, time::Duration};
+use core::{net::IpAddr, ops::Sub, task::Waker, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nitori_driver::{
@@ -519,15 +519,23 @@ impl<I> YukariState<I> {
 
     #[cfg(test)]
     pub(crate) fn on_path_validated(&mut self, path_id: PathId, at: I) {
-        self.on_link_path_validated(path_id, None, at);
+        self.on_link_path_validated(path_id, None, None, at);
     }
 
     pub(crate) fn on_link_path_validated(
         &mut self,
         path_id: PathId,
         link: Option<&LinkId<(), ()>>,
+        peer_ip: Option<IpAddr>,
         at: I,
     ) {
+        if let MechanismPhase::Entity(entity) = &mut self.phase
+            && let Some(validated_link) = link
+        {
+            entity
+                .prepayments
+                .on_link_validated(validated_link, peer_ip);
+        }
         if path_id == PathId::ZERO {
             return;
         }
@@ -538,15 +546,24 @@ impl<I> YukariState<I> {
                 }
             }
             MechanismPhase::Entity(entity) => {
-                if let Some(validated_link) = link {
-                    entity.prepayments.on_link_validated(validated_link);
-                }
                 if let Some(path) = entity.probe_paths.get(&path_id) {
                     path.validate(at);
                 }
                 self.wake_observers();
             }
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+        }
+    }
+
+    pub(crate) fn on_link_path_ended(&mut self, path_id: PathId, link: &LinkId<(), ()>) {
+        if let Some(entity) = self.entity_mut() {
+            entity.prepayments.on_link_path_ended(path_id, link);
+        }
+    }
+
+    pub(crate) fn on_link_entry_ended(&mut self, link: &LinkId<(), ()>) {
+        if let Some(entity) = self.entity_mut() {
+            entity.prepayments.on_link_entry_ended(link);
         }
     }
 

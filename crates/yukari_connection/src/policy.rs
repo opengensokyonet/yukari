@@ -56,7 +56,17 @@ impl AddressFilterPolicy {
         is_rfc1918 || is_cgnat
     }
 
-    const fn nat64_well_known_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    pub(crate) const fn ipv4_mapped_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+        let s = v6.segments();
+        if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+            let o = v6.octets();
+            Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn nat64_well_known_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         let s = v6.segments();
         if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
             let o = v6.octets();
@@ -66,7 +76,7 @@ impl AddressFilterPolicy {
         }
     }
 
-    const fn six_to_four_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    pub(crate) const fn six_to_four_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         let s = v6.segments();
         if s[0] == 0x2002 {
             let o = v6.octets();
@@ -76,7 +86,7 @@ impl AddressFilterPolicy {
         }
     }
 
-    const fn teredo_embedded_v4(v6: Ipv6Addr) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    pub(crate) const fn teredo_embedded_v4(v6: Ipv6Addr) -> Option<(Ipv4Addr, Ipv4Addr)> {
         let s = v6.segments();
         if s[0] == 0x2001 && s[1] == 0 {
             let o = v6.octets();
@@ -87,6 +97,26 @@ impl AddressFilterPolicy {
         } else {
             None
         }
+    }
+
+    /// Extracts the embedded destination IPv4 host from standardized IPv4-in-IPv6
+    /// prefixes: IPv4-mapped (`::ffff:0:0/96`), RFC 6052 well-known NAT64
+    /// (`64:ff9b::/96`), RFC 3056 6to4 (`2002::/16`), and RFC 4380 Teredo
+    /// (`2001:0000::/32`, returning the bitwise-inverted client IPv4).
+    pub(crate) const fn embedded_ipv4_target(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+        if let Some(v4) = Self::ipv4_mapped_embedded_v4(v6) {
+            return Some(v4);
+        }
+        if let Some(v4) = Self::nat64_well_known_embedded_v4(v6) {
+            return Some(v4);
+        }
+        if let Some(v4) = Self::six_to_four_embedded_v4(v6) {
+            return Some(v4);
+        }
+        if let Some((_, client)) = Self::teredo_embedded_v4(v6) {
+            return Some(client);
+        }
+        None
     }
 
     const fn is_allowed_v4(&self, v4: Ipv4Addr) -> bool {
@@ -161,7 +191,7 @@ impl AddressFilterPolicy {
                     return false;
                 }
                 // ::ffff:0:0/96 IPv4-mapped IPv6
-                if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                if Self::ipv4_mapped_embedded_v4(v6).is_some() {
                     return false;
                 }
                 // ::ffff:0:0:0/96 SIIT IPv4-translated (RFC 2765)

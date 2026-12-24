@@ -19,6 +19,7 @@ mod driver_tree {
     pub mod security_regressions;
     pub mod support;
     pub mod target_prepayment_bounds;
+    pub mod target_prepayment_edge_cases;
     pub mod withdrawal_crossing;
 }
 

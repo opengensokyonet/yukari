@@ -224,9 +224,11 @@ where
                     return Err(StartEntityProbeError::QuotaExhausted { source });
                 }
             };
-            let link_prepayment = entity
-                .prepayments
-                .link_prepayment(probe.addresses(), quota_bytes);
+            let link_prepayment = entity.prepayments.link_prepayment(
+                probe.addresses(),
+                Some(&opaque_link),
+                quota_bytes,
+            );
             if let Err(source) = entity.prepayments.check_target_charge(
                 probe.addresses(),
                 link_prepayment,

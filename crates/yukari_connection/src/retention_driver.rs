@@ -42,6 +42,7 @@ use sakuya_connection_multipath::{
     driver_declarations::LocalAbandonRecord,
     paths::{PathIdStatus, PathTableOf, State as PathState},
 };
+use sakuya_link::Link;
 use sakuya_stream_v1::connection::CloseReason;
 use sakuya_wire::parts::{Alternative, PartsError};
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
@@ -51,6 +52,7 @@ use crate::{
     Part,
     driver_state::{PathAbandonment, YukariStateOf, entity_path_status},
     error::ConnectionError,
+    local_addr::LocalSocketAddr,
     pairing::EntityPathStatus,
     sending::YukariControlPending,
 };
@@ -126,7 +128,7 @@ pub struct ObserveValidationOutcome<T, P>(PhantomData<fn() -> (T, P)>);
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<ValidationOutcomeReached> for ObserveValidationOutcome<T, P>
 where
-    T: Choices<Clock: 'static>,
+    T: Choices<Clock: 'static, Link: Link<Peer: LocalSocketAddr>>,
     P: LogicalPathKeys<Key = PathId> + 'static,
 {
     type Needs = List![
@@ -142,7 +144,8 @@ where
     ) {
         if outcome == PathValidationOutcome::Validated {
             let opaque_link = link.clone().map(|_| (), |_| ());
-            state.on_link_path_validated(key.0, Some(&opaque_link), clock.now());
+            let peer_ip = link.peer.as_socket_addr().map(|addr| addr.ip());
+            state.on_link_path_validated(key.0, Some(&opaque_link), peer_ip, clock.now());
         }
     }
 }
@@ -228,6 +231,8 @@ where
         ]: View<'_, Self::Needs, I>,
         (): (),
     ) {
+        let opaque_link = own_link.clone().map(|_| (), |_| ());
+        state.on_link_path_ended(key.0, &opaque_link);
         if close_reason.is_written() {
             return;
         }
@@ -385,9 +390,11 @@ where
     T: Choices,
     P: LogicalPathKeys + PartStarts<T, P> + 'static,
 {
-    type Needs = Mut<YukariStateOf<T>>;
+    type Needs = List![OwnKey<LinkIdOf<T>>, Mut<YukariStateOf<T>>];
 
-    fn run<I: Pos>(state: View<'_, Self::Needs, I>, (): ()) {
+    fn run<I: Pos>(list_pat![link, state]: View<'_, Self::Needs, I>, (): ()) {
+        let opaque_link = link.clone().map(|_| (), |_| ());
+        state.on_link_entry_ended(&opaque_link);
         state.wake_observers();
     }
 }

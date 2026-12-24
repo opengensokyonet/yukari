@@ -1,18 +1,27 @@
 //! Entity-side prepayment guards for unvalidated active probes.
 //!
-//! Two layers cooperate to prevent reflection amplification:
-//! 1. **Active unvalidated 4-tuple deduplication**: concurrent unvalidated
-//!    probes sharing the same normalized `(entity, client)` 4-tuple pass
-//!    `amplification_prepayment = 0` to `sakuya` so the shared `LinkEntry`
-//!    never accumulates prepayment above one probe charge (`< 1200 B`).
+//! Two layers cooperate to bound reflection toward unvalidated third-party
+//! targets:
+//! 1. **Active unvalidated probe deduplication**: concurrent unvalidated probes
+//!    sharing either the same normalized `(entity, client)` 4-tuple or the same
+//!    underlying `LinkId` pass `amplification_prepayment = 0` to `sakuya` so a
+//!    single unvalidated `LinkEntry` never accumulates prepayment above one
+//!    `prepaid_per_probe` charge (`< 1200 B`).
 //! 2. **Per-unvalidated-target windowed budget**: tracks up to
 //!    [`MAX_TRACKED_UNVALIDATED_TARGETS`] (64) unvalidated destinations keyed
-//!    by IPv4 address (normalizing IPv4-mapped `::ffff:0:0/96` and RFC 6052
-//!    `64:ff9b::/96` to their embedded IPv4) or IPv6 `/64` prefix. Each target
-//!    starts with [`TARGET_PREPAYMENT_CAPACITY`] (1024 B, or `prepaid_per_probe`
-//!    if larger) and refills [`TARGET_PREPAYMENT_REFILL_BYTES`] (512 B) every
-//!    [`TARGET_PREPAYMENT_REFILL_INTERVAL`] (15s). Entries clear on confirmed
-//!    validation of a matching link or on a verified local network change.
+//!    by IPv4 address—normalizing IPv4-mapped (`::ffff:0:0/96`), RFC 6052
+//!    well-known NAT64 (`64:ff9b::/96`), RFC 3056 6to4 (`2002::/16`), and
+//!    RFC 4380 Teredo (`2001:0000::/32`, using the bitwise-inverted client
+//!    IPv4) via [`AddressFilterPolicy::embedded_ipv4_target`]—or IPv6 `/64`
+//!    prefix. Each target starts with a burst cap of
+//!    `TARGET_PREPAYMENT_BURST_PROBES * prepaid_per_probe` (`2 * prepaid_per_probe`,
+//!    1024 B under standard config) and refills `prepaid_per_probe` every
+//!    [`TARGET_PREPAYMENT_REFILL_INTERVAL`] (15 s). When the table is full and
+//!    no tracked target has refilled to capacity, new targets are refused with
+//!    [`QuotaExhaustedError`] rather than evicting existing targets. Entries
+//!    clear on confirmed validation of a link from that peer IP (including a
+//!    different port behind symmetric NAT) or on a verified local network
+//!    change.
 
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -25,26 +34,35 @@ use sakuya_link::LinkId;
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_wire::frame::pair_path::PairAddresses;
 
-use crate::{pairing::EntityPairAction, publish_table::wire_address, quota::QuotaExhaustedError};
+use crate::{
+    pairing::EntityPairAction, policy::AddressFilterPolicy, publish_table::wire_address,
+    quota::QuotaExhaustedError,
+};
 
-/// Per-unvalidated-target prepayment burst cap in bytes (`2 * 512 B`).
+/// Per-unvalidated-target burst cap expressed as a multiple of
+/// `prepaid_per_probe` (`2 * prepaid_per_probe`, 1024 B under default 512 B
+/// probes and up to 2398 B at the maximum valid `prepaid_per_probe` of 1199 B).
 ///
-/// Allows two concurrent 512 B probes to distinct ports on the same peer IP or
-/// IPv6 `/64` prefix while keeping unvalidated bursts below QUIC's 1200 B
-/// minimum datagram size and keeping multi-port reflection under 3x.
-pub(crate) const TARGET_PREPAYMENT_CAPACITY: u64 = 1024;
+/// Allows two concurrent probes to distinct ports on the same unvalidated peer
+/// IP or IPv6 `/64` prefix while capping total unvalidated bytes per target per
+/// connection to `2 * prepaid_per_probe` initially plus one `prepaid_per_probe`
+/// every 15 s (about 34 B/s at default 512 B). Note that this bounds total
+/// volume and sustained rate per target rather than keeping byte amplification
+/// below 3x (two `PAIR_PATH` frames in a ~71 B packet can trigger 1024 B,
+/// ~14.4x).
+pub(crate) const TARGET_PREPAYMENT_BURST_PROBES: u64 = 2;
 
-/// Bytes refilled per discrete interval for a tracked unvalidated target.
-pub(crate) const TARGET_PREPAYMENT_REFILL_BYTES: u64 = 512;
-
-/// Discrete refill interval for a tracked unvalidated target.
+/// Discrete refill interval for a tracked unvalidated target (refilling one
+/// `prepaid_per_probe` per interval).
 pub(crate) const TARGET_PREPAYMENT_REFILL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Maximum number of tracked unvalidated targets retained per connection.
 ///
-/// Strictly exceeds `8192 / 512 = 16`, preventing an attacker from evicting a
-/// victim target by rotating distinct destinations before draining the
-/// connection-level bucket, while bounding memory to a few kilobytes.
+/// When full and no entry has refilled back to full capacity, new unvalidated
+/// targets are refused (`QuotaExhaustedError`) instead of evicting tracked
+/// entries, so rotating unrelated targets cannot reset a victim's cap under any
+/// `ProbeQuotaConfig`, while memory remains bounded to a few kilobytes and
+/// slots recover automatically within at most two refill intervals (30 s).
 pub(crate) const MAX_TRACKED_UNVALIDATED_TARGETS: usize = 64;
 
 type NormalizedTuple = (SocketAddr, SocketAddr);
@@ -59,8 +77,9 @@ fn normalize_tuple(addresses: PairAddresses) -> NormalizedTuple {
 /// Destination aggregation key for unvalidated entity probe prepayments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum UnvalidatedTargetKey {
-    /// IPv4 address (including IPv4-mapped `::ffff:0:0/96` and RFC 6052
-    /// well-known NAT64 `64:ff9b::/96`, normalized to their embedded IPv4).
+    /// IPv4 address (including IPv4-mapped `::ffff:0:0/96`, RFC 6052
+    /// well-known NAT64 `64:ff9b::/96`, RFC 3056 6to4 `2002::/16`, and
+    /// RFC 4380 Teredo `2001:0000::/32` normalized to their embedded IPv4).
     V4(Ipv4Addr),
     /// IPv6 `/64` prefix (first 8 octets).
     V6Prefix([u8; 8]),
@@ -71,18 +90,8 @@ impl UnvalidatedTargetKey {
         match ip {
             IpAddr::V4(v4) => Self::V4(v4),
             IpAddr::V6(v6) => {
-                let s = v6.segments();
-                let is_v4_mapped =
-                    s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff;
-                let is_nat64_wkp = s[0] == 0x0064
-                    && s[1] == 0xff9b
-                    && s[2] == 0
-                    && s[3] == 0
-                    && s[4] == 0
-                    && s[5] == 0;
-                if is_v4_mapped || is_nat64_wkp {
-                    let o = v6.octets();
-                    return Self::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+                if let Some(v4) = AddressFilterPolicy::embedded_ipv4_target(v6) {
+                    return Self::V4(v4);
                 }
                 let o = v6.octets();
                 Self::V6Prefix([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
@@ -101,7 +110,6 @@ struct ActiveUnvalidatedProbe {
 struct TargetBucket<I> {
     tokens: u64,
     last_refill: I,
-    last_used: I,
 }
 
 /// Tracks active unvalidated entity probes and per-target prepayment budgets.
@@ -126,28 +134,38 @@ impl<I> EntityPrepaymentTracker<I> {
     }
 
     /// Returns the prepayment to pass to `sakuya` for a probe toward
-    /// `addresses`: `0` if another live unvalidated probe already targets the
-    /// same normalized `(entity, client)` 4-tuple, otherwise `quota_bytes`.
-    pub(crate) fn link_prepayment(&self, addresses: PairAddresses, quota_bytes: u64) -> u64 {
+    /// `addresses` (and, at submission time, over `link`): `0` if another live
+    /// unvalidated probe already targets the same normalized `(entity, client)`
+    /// 4-tuple or uses the same underlying `LinkId`, otherwise `quota_bytes`.
+    pub(crate) fn link_prepayment(
+        &self,
+        addresses: PairAddresses,
+        link: Option<&LinkId<(), ()>>,
+        quota_bytes: u64,
+    ) -> u64 {
         let tuple = normalize_tuple(addresses);
-        if self
-            .active_unvalidated_paths
-            .values()
-            .any(|active| active.tuple == tuple)
-        {
+        if self.active_unvalidated_paths.values().any(|active| {
+            active.tuple == tuple || link.is_some_and(|candidate| &active.link == candidate)
+        }) {
             0
         } else {
             quota_bytes
         }
     }
 
-    /// Clears active unvalidated entries and the per-target limit for a link
-    /// that genuinely completed path validation.
+    /// Clears active unvalidated entries for `validated_link` and lifts the
+    /// per-target cap for `validated_peer_ip` (the peer address of the link
+    /// that genuinely completed path validation).
     ///
-    /// Matching by the validated `LinkId` prevents a hostile client from
-    /// clearing a victim IP's limit by sending a forged `PAIR_PATH` for the
-    /// victim and validating the same `PathId` from the attacker's own IP.
-    pub(crate) fn on_link_validated(&mut self, validated_link: &LinkId<(), ()>) {
+    /// Using the validated link's actual peer IP lifts the cap even when
+    /// symmetric NAT translates the client's source port, while preventing a
+    /// hostile client from lifting a third-party victim's cap by validating the
+    /// same `PathId` from the attacker's own IP.
+    pub(crate) fn on_link_validated(
+        &mut self,
+        validated_link: &LinkId<(), ()>,
+        validated_peer_ip: Option<IpAddr>,
+    ) {
         let mut matched_tuples = Vec::new();
         self.active_unvalidated_paths.retain(|_, active| {
             if &active.link == validated_link {
@@ -163,6 +181,28 @@ impl<I> EntityPrepaymentTracker<I> {
             self.unvalidated_targets
                 .remove(&UnvalidatedTargetKey::from_ip(tuple.1.ip()));
         }
+        if let Some(peer_ip) = validated_peer_ip {
+            self.unvalidated_targets
+                .remove(&UnvalidatedTargetKey::from_ip(peer_ip));
+        }
+    }
+
+    /// Removes `path_id` when its tracked candidate link path ends.
+    pub(crate) fn on_link_path_ended(&mut self, path_id: PathId, link: &LinkId<(), ()>) {
+        if self
+            .active_unvalidated_paths
+            .get(&path_id)
+            .is_some_and(|active| &active.link == link)
+        {
+            self.active_unvalidated_paths.remove(&path_id);
+        }
+    }
+
+    /// Removes all active unvalidated entries referencing `link` once its
+    /// underlying `LinkEntry` ends in `sakuya`.
+    pub(crate) fn on_link_entry_ended(&mut self, link: &LinkId<(), ()>) {
+        self.active_unvalidated_paths
+            .retain(|_, active| &active.link != link);
     }
 
     /// Removes `path_id` once its logical path or path entry ends.
@@ -177,7 +217,7 @@ impl<I> EntityPrepaymentTracker<I> {
     }
 
     /// Clears per-target prepayment history on a verified local network change
-    /// while preserving still-live unvalidated 4-tuple deduplication.
+    /// while preserving still-live unvalidated 4-tuple / link deduplication.
     pub(crate) fn on_local_network_change(&mut self) {
         self.unvalidated_targets.clear();
     }
@@ -193,17 +233,14 @@ impl<I> EntityPrepaymentTracker<I>
 where
     I: Ord + Copy + Sub<Output = Duration>,
 {
-    const fn target_capacity(required: u64) -> u64 {
-        if TARGET_PREPAYMENT_CAPACITY >= required {
-            TARGET_PREPAYMENT_CAPACITY
-        } else {
-            required
-        }
+    const fn target_capacity(prepaid_per_probe: u64) -> u64 {
+        prepaid_per_probe.saturating_mul(TARGET_PREPAYMENT_BURST_PROBES)
     }
 
     fn refill_bucket(
         bucket: &mut TargetBucket<I>,
         capacity: u64,
+        refill_bytes: u64,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
@@ -223,7 +260,7 @@ where
         }
         let added = u64::try_from(steps_u128)
             .ok()
-            .and_then(|steps| steps.checked_mul(TARGET_PREPAYMENT_REFILL_BYTES))
+            .and_then(|steps| steps.checked_mul(refill_bytes))
             .unwrap_or(u64::MAX);
         let new_tokens = bucket.tokens.saturating_add(added);
         if new_tokens >= capacity {
@@ -249,14 +286,40 @@ where
         }
     }
 
+    fn earliest_slot_release_delay(
+        targets: &BTreeMap<UnvalidatedTargetKey, TargetBucket<I>>,
+        capacity: u64,
+        refill_bytes: u64,
+        now: I,
+    ) -> Duration {
+        targets
+            .values()
+            .map(|bucket| {
+                let first = Self::next_refill_delay(bucket, capacity, now);
+                let missing = capacity.saturating_sub(bucket.tokens);
+                let steps_needed = if refill_bytes == 0 {
+                    1
+                } else {
+                    missing.div_ceil(refill_bytes).max(1)
+                };
+                let extra_intervals = u32::try_from(steps_needed - 1).unwrap_or(u32::MAX);
+                first.saturating_add(
+                    TARGET_PREPAYMENT_REFILL_INTERVAL.saturating_mul(extra_intervals),
+                )
+            })
+            .min()
+            .unwrap_or(TARGET_PREPAYMENT_REFILL_INTERVAL)
+    }
+
     fn prune_full_targets(
         &mut self,
         capacity: u64,
+        refill_bytes: u64,
         now: I,
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) {
         self.unvalidated_targets.retain(|_, bucket| {
-            Self::refill_bucket(bucket, capacity, now, &mut checked_add);
+            Self::refill_bucket(bucket, capacity, refill_bytes, now, &mut checked_add);
             bucket.tokens < capacity
         });
     }
@@ -267,7 +330,7 @@ where
         &mut self,
         addresses: PairAddresses,
         link_prepayment: u64,
-        required: u64,
+        prepaid_per_probe: u64,
         now: I,
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Result<(), QuotaExhaustedError> {
@@ -275,9 +338,9 @@ where
             return Ok(());
         }
         let key = UnvalidatedTargetKey::from_ip(addresses.client().ip());
-        let capacity = Self::target_capacity(required);
+        let capacity = Self::target_capacity(prepaid_per_probe);
         if let Some(bucket) = self.unvalidated_targets.get_mut(&key) {
-            Self::refill_bucket(bucket, capacity, now, &mut checked_add);
+            Self::refill_bucket(bucket, capacity, prepaid_per_probe, now, &mut checked_add);
             if bucket.tokens >= capacity {
                 self.unvalidated_targets.remove(&key);
                 return Ok(());
@@ -292,7 +355,19 @@ where
             return Ok(());
         }
         if self.unvalidated_targets.len() >= MAX_TRACKED_UNVALIDATED_TARGETS {
-            self.prune_full_targets(capacity, now, &mut checked_add);
+            self.prune_full_targets(capacity, prepaid_per_probe, now, &mut checked_add);
+            if self.unvalidated_targets.len() >= MAX_TRACKED_UNVALIDATED_TARGETS {
+                return Err(QuotaExhaustedError::new(
+                    0,
+                    link_prepayment,
+                    Self::earliest_slot_release_delay(
+                        &self.unvalidated_targets,
+                        capacity,
+                        prepaid_per_probe,
+                        now,
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -302,27 +377,33 @@ where
     pub(crate) fn can_queue_probe(
         &mut self,
         addresses: PairAddresses,
-        required: u64,
+        prepaid_per_probe: u64,
         now: I,
         checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> bool {
-        let link_prepayment = self.link_prepayment(addresses, required);
-        self.check_target_charge(addresses, link_prepayment, required, now, checked_add)
-            .is_ok()
+        let link_prepayment = self.link_prepayment(addresses, None, prepaid_per_probe);
+        self.check_target_charge(
+            addresses,
+            link_prepayment,
+            prepaid_per_probe,
+            now,
+            checked_add,
+        )
+        .is_ok()
     }
 
     /// Downgrades `EntityPairAction::ActiveProbe` to passive acceptance when
-    /// the unvalidated target budget is exhausted.
+    /// the unvalidated target budget is exhausted or the target table is full.
     pub(crate) fn gate_action(
         &mut self,
         action: EntityPairAction,
-        required: u64,
+        prepaid_per_probe: u64,
         now: I,
         checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> EntityPairAction {
         match action {
             EntityPairAction::ActiveProbe { path_id, addresses }
-                if !self.can_queue_probe(addresses, required, now, checked_add) =>
+                if !self.can_queue_probe(addresses, prepaid_per_probe, now, checked_add) =>
             {
                 EntityPairAction::AcceptWithoutActiveProbe { path_id }
             }
@@ -338,7 +419,7 @@ where
         addresses: PairAddresses,
         link: LinkId<(), ()>,
         link_prepayment: u64,
-        required: u64,
+        prepaid_per_probe: u64,
         now: I,
     ) {
         self.active_unvalidated_paths.insert(
@@ -352,316 +433,27 @@ where
             return;
         }
         let key = UnvalidatedTargetKey::from_ip(addresses.client().ip());
-        let capacity = Self::target_capacity(required);
+        let capacity = Self::target_capacity(prepaid_per_probe);
         if let Some(bucket) = self.unvalidated_targets.get_mut(&key) {
             debug_assert!(bucket.tokens >= link_prepayment);
             bucket.tokens = bucket.tokens.saturating_sub(link_prepayment);
-            bucket.last_used = now;
             return;
         }
-        while self.unvalidated_targets.len() >= MAX_TRACKED_UNVALIDATED_TARGETS {
-            let Some((&oldest_key, _)) = self
-                .unvalidated_targets
-                .iter()
-                .min_by_key(|&(&k, b)| (b.last_used, k))
-            else {
-                break;
-            };
-            self.unvalidated_targets.remove(&oldest_key);
-        }
-        self.unvalidated_targets.insert(
-            key,
-            TargetBucket {
-                tokens: capacity.saturating_sub(link_prepayment),
-                last_refill: now,
-                last_used: now,
-            },
+        debug_assert!(
+            self.unvalidated_targets.len() < MAX_TRACKED_UNVALIDATED_TARGETS,
+            "check_target_charge must reject new targets when the table is full"
         );
+        if self.unvalidated_targets.len() < MAX_TRACKED_UNVALIDATED_TARGETS {
+            self.unvalidated_targets.insert(
+                key,
+                TargetBucket {
+                    tokens: capacity.saturating_sub(link_prepayment),
+                    last_refill: now,
+                },
+            );
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use core::{
-        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
-        time::Duration,
-    };
-
-    use nitori_clock::MonotonicClock;
-    use sakuya_link::{BindingId, LinkId};
-    use sakuya_wire_multipath::path_id::PathId;
-    use yukari_wire::frame::pair_path::PairAddresses;
-
-    use super::{EntityPrepaymentTracker, MAX_TRACKED_UNVALIDATED_TARGETS, UnvalidatedTargetKey};
-    use crate::test_support::{TestClock, TestInstant};
-
-    struct DummyLink;
-
-    fn dummy_link() -> LinkId<(), ()> {
-        LinkId::new::<DummyLink>((), (), &BindingId::new())
-    }
-
-    fn v4_pair(entity: &str, client: &str) -> PairAddresses {
-        PairAddresses::V4 {
-            entity: entity.parse::<SocketAddrV4>().unwrap(),
-            client: client.parse::<SocketAddrV4>().unwrap(),
-        }
-    }
-
-    fn v6_pair(entity: &str, client: &str) -> PairAddresses {
-        PairAddresses::V6 {
-            entity: entity.parse::<SocketAddrV6>().unwrap(),
-            client: client.parse::<SocketAddrV6>().unwrap(),
-        }
-    }
-
-    #[test]
-    fn active_four_tuple_dedup_tracks_overlapping_paths_and_requires_matching_link_validation() {
-        let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
-        let pair_a = v4_pair("198.51.100.1:443", "192.0.2.99:55555");
-        let pair_b = v4_pair("198.51.100.1:443", "192.0.2.99:55556");
-        let link_a = dummy_link();
-        let wrong_link = dummy_link();
-
-        assert_eq!(tracker.link_prepayment(pair_a, 512), 512);
-        tracker.commit_probe_prechecked(
-            PathId::new(1),
-            pair_a,
-            link_a.clone(),
-            512,
-            512,
-            TestInstant::ZERO,
-        );
-
-        assert_eq!(tracker.link_prepayment(pair_a, 512), 0);
-        assert_eq!(tracker.link_prepayment(pair_b, 512), 512);
-        tracker.commit_probe_prechecked(
-            PathId::new(2),
-            pair_a,
-            link_a.clone(),
-            0,
-            512,
-            TestInstant::ZERO,
-        );
-
-        // Ending path 1 alone leaves path 2 holding the unvalidated 4-tuple.
-        tracker.on_path_ended(PathId::new(1));
-        assert_eq!(tracker.link_prepayment(pair_a, 512), 0);
-
-        // Unrelated link validation must NOT clear pair_a or its target budget.
-        tracker.on_link_validated(&wrong_link);
-        assert_eq!(tracker.link_prepayment(pair_a, 512), 0);
-        assert_eq!(tracker.unvalidated_targets.len(), 1);
-
-        // Matching link validation clears both the 4-tuple and the target bucket.
-        tracker.on_link_validated(&link_a);
-        assert_eq!(tracker.link_prepayment(pair_a, 512), 512);
-        assert!(tracker.unvalidated_targets.is_empty());
-    }
-
-    #[test]
-    fn target_key_normalizes_ipv4_mapped_nat64_and_ipv6_slash64() {
-        let v4 = UnvalidatedTargetKey::from_ip("192.0.2.99".parse::<IpAddr>().unwrap());
-        let mapped = UnvalidatedTargetKey::from_ip("::ffff:192.0.2.99".parse::<IpAddr>().unwrap());
-        let nat64 = UnvalidatedTargetKey::from_ip("64:ff9b::192.0.2.99".parse::<IpAddr>().unwrap());
-        assert_eq!(v4, mapped);
-        assert_eq!(v4, nat64);
-
-        let v6_a = UnvalidatedTargetKey::from_ip("2001:db8:1:2::1".parse::<IpAddr>().unwrap());
-        let v6_b =
-            UnvalidatedTargetKey::from_ip("2001:db8:1:2:dead:beef::9".parse::<IpAddr>().unwrap());
-        let v6_other = UnvalidatedTargetKey::from_ip("2001:db8:1:3::1".parse::<IpAddr>().unwrap());
-        assert_eq!(v6_a, v6_b);
-        assert_ne!(v6_a, v6_other);
-    }
-
-    #[test]
-    fn target_budget_caps_at_1024_refills_512_per_15s_and_clears_on_network_change() {
-        let clock = TestClock::default();
-        let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
-        let p1 = v4_pair("198.51.100.1:443", "192.0.2.99:50001");
-        let p2 = v4_pair("198.51.100.1:443", "192.0.2.99:50002");
-        let p3 = v4_pair("198.51.100.1:443", "192.0.2.99:50003");
-        let p4 = v6_pair("[2001:db8::1]:443", "[64:ff9b::192.0.2.99]:50004");
-
-        // 2 * 512 = 1024 B accepted at t=0.
-        assert!(
-            tracker
-                .check_target_charge(p1, 512, 512, TestInstant::ZERO, |a, d| clock
-                    .checked_add(a, d))
-                .is_ok()
-        );
-        tracker.commit_probe_prechecked(
-            PathId::new(1),
-            p1,
-            dummy_link(),
-            512,
-            512,
-            TestInstant::ZERO,
-        );
-        assert!(
-            tracker
-                .check_target_charge(p2, 512, 512, TestInstant::ZERO, |a, d| clock
-                    .checked_add(a, d))
-                .is_ok()
-        );
-        tracker.commit_probe_prechecked(
-            PathId::new(2),
-            p2,
-            dummy_link(),
-            512,
-            512,
-            TestInstant::ZERO,
-        );
-
-        // 3rd port and NAT64 equivalent both hit the same exhausted target bucket.
-        let err = tracker
-            .check_target_charge(p3, 512, 512, TestInstant::from_secs(14), |a, d| {
-                clock.checked_add(a, d)
-            })
-            .unwrap_err();
-        assert_eq!(err.available(), 0);
-        assert_eq!(err.required(), 512);
-        assert_eq!(err.retry_after(), Duration::from_secs(1));
-        assert!(
-            tracker
-                .check_target_charge(p4, 512, 512, TestInstant::from_secs(14), |a, d| clock
-                    .checked_add(a, d),)
-                .is_err()
-        );
-
-        // At t=15s, 512 B refills (1 more probe allowed, then exhausted again).
-        assert!(
-            tracker
-                .check_target_charge(p3, 512, 512, TestInstant::from_secs(15), |a, d| clock
-                    .checked_add(a, d),)
-                .is_ok()
-        );
-        tracker.commit_probe_prechecked(
-            PathId::new(3),
-            p3,
-            dummy_link(),
-            512,
-            512,
-            TestInstant::from_secs(15),
-        );
-        assert!(
-            tracker
-                .check_target_charge(p4, 512, 512, TestInstant::from_secs(15), |a, d| clock
-                    .checked_add(a, d),)
-                .is_err()
-        );
-
-        // Local network change clears per-target buckets while keeping active 4-tuples.
-        tracker.on_local_network_change();
-        assert!(tracker.unvalidated_targets.is_empty());
-        assert_eq!(tracker.link_prepayment(p1, 512), 0);
-        assert!(
-            tracker
-                .check_target_charge(p4, 512, 512, TestInstant::from_secs(15), |a, d| clock
-                    .checked_add(a, d),)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn target_table_is_bounded_at_64_and_evicts_least_recently_used() {
-        let clock = TestClock::default();
-        let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
-
-        for idx in 0..MAX_TRACKED_UNVALIDATED_TARGETS {
-            let now = TestInstant(u64::try_from(idx).unwrap());
-            let pair = PairAddresses::V4 {
-                entity: "198.51.100.1:443".parse().unwrap(),
-                client: SocketAddrV4::new(
-                    Ipv4Addr::new(192, 0, 2, u8::try_from(idx + 1).unwrap()),
-                    5000,
-                ),
-            };
-            tracker.commit_probe_prechecked(
-                PathId::new(u32::try_from(idx + 1).unwrap()),
-                pair,
-                dummy_link(),
-                512,
-                512,
-                now,
-            );
-        }
-        assert_eq!(
-            tracker.unvalidated_targets.len(),
-            MAX_TRACKED_UNVALIDATED_TARGETS
-        );
-
-        // Insert 65th target at t=1s (none refilled yet): oldest (192.0.2.1) is evicted.
-        let extra = PairAddresses::V4 {
-            entity: "198.51.100.1:443".parse().unwrap(),
-            client: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 99), 5000),
-        };
-        assert!(
-            tracker
-                .check_target_charge(extra, 512, 512, TestInstant::from_secs(1), |a, d| clock
-                    .checked_add(a, d),)
-                .is_ok()
-        );
-        tracker.commit_probe_prechecked(
-            PathId::new(100),
-            extra,
-            dummy_link(),
-            512,
-            512,
-            TestInstant::from_secs(1),
-        );
-        assert_eq!(
-            tracker.unvalidated_targets.len(),
-            MAX_TRACKED_UNVALIDATED_TARGETS
-        );
-        assert!(
-            !tracker
-                .unvalidated_targets
-                .contains_key(&UnvalidatedTargetKey::V4(Ipv4Addr::new(192, 0, 2, 1)))
-        );
-        assert!(
-            tracker
-                .unvalidated_targets
-                .contains_key(&UnvalidatedTargetKey::V4(Ipv4Addr::new(198, 51, 100, 99)))
-        );
-
-        // After 15s all 512 B debits refill back to 1024 B and are pruned on check.
-        let extra2 = PairAddresses::V4 {
-            entity: "198.51.100.1:443".parse().unwrap(),
-            client: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 5000),
-        };
-        assert!(
-            tracker
-                .check_target_charge(extra2, 512, 512, TestInstant::from_secs(20), |a, d| clock
-                    .checked_add(a, d),)
-                .is_ok()
-        );
-        assert!(tracker.unvalidated_targets.is_empty());
-    }
-
-    #[test]
-    fn ipv6_flowinfo_and_scope_id_normalize_to_same_tuple() {
-        let mut tracker = EntityPrepaymentTracker::<TestInstant>::new();
-        let entity_ip: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        let client_ip: Ipv6Addr = "2001:db8::2".parse().unwrap();
-        let scoped = PairAddresses::V6 {
-            entity: SocketAddrV6::new(entity_ip, 443, 7, 3),
-            client: SocketAddrV6::new(client_ip, 55555, 9, 4),
-        };
-        let plain = PairAddresses::V6 {
-            entity: SocketAddrV6::new(entity_ip, 443, 0, 0),
-            client: SocketAddrV6::new(client_ip, 55555, 0, 0),
-        };
-
-        tracker.commit_probe_prechecked(
-            PathId::new(1),
-            scoped,
-            dummy_link(),
-            512,
-            512,
-            TestInstant::ZERO,
-        );
-        assert_eq!(tracker.link_prepayment(plain, 512), 0);
-    }
-}
+mod tests;

@@ -474,3 +474,85 @@ fn overlapping_unvalidated_paths_keep_dedup_until_last_path_ends() {
         rig.shut_down().await;
     });
 }
+
+/// Regression test for HP-1 (layer 1, same underlying `LinkId`):
+/// Two published entity addresses that both resolve to the same local socket
+/// share one underlying sakuya `LinkId`. Concurrent active probes through both
+/// published addresses toward the same client address must NOT stack prepayment
+/// above a single probe charge (512 B).
+#[test]
+fn two_entity_addresses_on_one_socket_do_not_stack_on_one_link() {
+    run(async {
+        let server = addr("198.51.100.1:443");
+        let alias = addr("203.0.113.7:4433");
+        let rig = PairRig::start(903, server, addr("192.0.2.1:50000"), 8).await;
+
+        rig.server_conn
+            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+                let ConnectionLoan::Live(mut g) = l else {
+                    panic!("server ended");
+                };
+                g.sync_desired(&[
+                    PublishedCandidate {
+                        address: server,
+                        reachability: Reachability::Punch,
+                    },
+                    PublishedCandidate {
+                        address: alias,
+                        reachability: Reachability::Punch,
+                    },
+                ])
+                .unwrap();
+            });
+
+        wait_until("paths 1..=2 prepared", || {
+            (1u32..=2).all(|id| {
+                server_target(&rig.server_state, PathId::new(id))
+                    == Some(PathIdStatus::Live(PathState::Prepared))
+            })
+        })
+        .await;
+
+        let victim = addr("192.0.2.99:1001");
+        let _ = seal_and_send_client_on_path_zero(
+            &rig.client_state,
+            &rig.server_state,
+            &rig.link_0,
+            |buf| {
+                PairPathFrame::new(
+                    VarIntField::shortest(PathId::new(1)),
+                    pair_addrs(server, victim),
+                )
+                .write_to(buf);
+                PairPathFrame::new(
+                    VarIntField::shortest(PathId::new(2)),
+                    pair_addrs(alias, victim),
+                )
+                .write_to(buf);
+            },
+        );
+
+        wait_until("2 probes queued", || {
+            rig.server_conn
+                .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| match l {
+                    ConnectionLoan::Live(g) => g.pending_probes().len() == 2,
+                    _ => false,
+                })
+        })
+        .await;
+
+        rig.submit_probe_expect_ok(PathId::new(1)).await;
+        rig.submit_probe_expect_ok(PathId::new(2)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let sizes = rig.datagrams_sent_to(victim);
+        let total: usize = sizes.iter().sum();
+        assert!(total > 0);
+        assert!(
+            total <= 512,
+            "two published addresses sharing one local socket must not stack prepayment on one link; got total={total} sizes={sizes:?}"
+        );
+
+        rig.shut_down().await;
+    });
+}
