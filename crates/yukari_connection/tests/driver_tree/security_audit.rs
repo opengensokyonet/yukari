@@ -40,7 +40,11 @@ use yukari_connection::{
     publish_table::PublishedCandidate, quota::ProbeQuotaConfig,
 };
 use yukari_wire::{
-    frame::pair_path::PairPathFrame, reachability::Reachability,
+    frame::{
+        candidate_address::CandidateAddressFrame, pair_path::PairPathFrame,
+        withdraw_candidate_address::WithdrawCandidateAddressFrame,
+    },
+    reachability::Reachability,
     transport_parameter::MaxCandidateAddresses,
 };
 
@@ -50,8 +54,10 @@ use super::{
         ServerChoices, ServerStarts, addr, aead_tokens, endpoint_config, run, spawn_binding_driver,
         target, thresholds, wait_until, within,
     },
-    raw_frames::{seal_and_send_client_on_path_zero, server_target},
-    support::pair_addrs,
+    raw_frames::{
+        seal_and_send_client_on_path_zero, seal_and_send_server_on_path_zero, server_target,
+    },
+    support::{Harness, pair_addrs},
 };
 
 /// Regression test for HP-2:
@@ -282,5 +288,113 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
         for task in tasks {
             within("task end", task).await.unwrap();
         }
+    });
+}
+
+/// Regression test for HP-3:
+/// Repeated `WITHDRAW_CANDIDATE_ADDRESS` frames targeting an already-empty slot
+/// still advance the slot's replay-protection generation, but must NOT wake
+/// client observers. Withdrawing an occupied slot must still wake observers.
+#[test]
+fn empty_slot_withdraw_does_not_wake_client_observers_while_occupied_withdraw_does() {
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let epoch_before = h.lend_client(|g| g.observer_epoch());
+        assert_eq!(
+            h.lend_client(|g| g.candidates().unwrap().effective_candidates().len()),
+            0
+        );
+
+        let spam_count = 20u64;
+        for generation in 1..=spam_count {
+            let _ = seal_and_send_server_on_path_zero(
+                &h.net,
+                h.server_addr,
+                h.client_addr,
+                &h.server_state,
+                &h.client_state,
+                |buf| {
+                    WithdrawCandidateAddressFrame::new(
+                        VarIntField::shortest(VarInt::from(0u8)),
+                        VarIntField::shortest(VarInt::new(generation).unwrap()),
+                    )
+                    .write_to(buf);
+                },
+            );
+        }
+
+        wait_until("client applies generation 20 on empty slot 0", || {
+            h.lend_client(|g| {
+                g.candidates()
+                    .and_then(|c| c.slot(VarInt::from(0u8)).map(|s| s.last_generation))
+                    == Some(VarInt::new(spam_count).unwrap())
+            })
+        })
+        .await;
+
+        assert_eq!(
+            h.lend_client(|g| g.observer_epoch()),
+            epoch_before,
+            "empty-slot withdraw spam must not wake client observers"
+        );
+        assert_eq!(
+            h.lend_client(|g| g.candidates().unwrap().effective_candidates().len()),
+            0
+        );
+
+        // Now populate slot 0 with generation 21, then withdraw it with generation 22.
+        let _ = seal_and_send_server_on_path_zero(
+            &h.net,
+            h.server_addr,
+            h.client_addr,
+            &h.server_state,
+            &h.client_state,
+            |buf| {
+                CandidateAddressFrame::new(
+                    Reachability::Open,
+                    VarIntField::shortest(VarInt::from(0u8)),
+                    VarIntField::shortest(VarInt::from(21u8)),
+                    h.server_addr,
+                )
+                .write_to(buf);
+            },
+        );
+        wait_until("client sees populated candidate in slot 0", || {
+            h.lend_client(|g| {
+                g.candidates()
+                    .is_some_and(|c| c.effective_candidates().len() == 1)
+            })
+        })
+        .await;
+        let epoch_when_occupied = h.lend_client(|g| g.observer_epoch());
+        assert!(epoch_when_occupied > epoch_before);
+
+        let _ = seal_and_send_server_on_path_zero(
+            &h.net,
+            h.server_addr,
+            h.client_addr,
+            &h.server_state,
+            &h.client_state,
+            |buf| {
+                WithdrawCandidateAddressFrame::new(
+                    VarIntField::shortest(VarInt::from(0u8)),
+                    VarIntField::shortest(VarInt::from(22u8)),
+                )
+                .write_to(buf);
+            },
+        );
+        wait_until(
+            "withdrawing occupied slot clears candidate and wakes observers",
+            || {
+                h.lend_client(|g| {
+                    g.candidates()
+                        .is_some_and(|c| c.effective_candidates().is_empty())
+                        && g.observer_epoch() > epoch_when_occupied
+                })
+            },
+        )
+        .await;
+
+        h.shut_down().await;
     });
 }

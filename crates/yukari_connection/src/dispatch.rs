@@ -144,9 +144,12 @@ where
                 let client = state
                     .client_mut()
                     .expect("client frame role already checked");
+                let had_entry = client.candidates.slot_entry(f.index().get()).is_some();
                 match client.candidates.apply_withdraw(&f) {
                     Ok(TableUpdate::Applied) => {
-                        state.wake_observers();
+                        if had_entry {
+                            state.wake_observers();
+                        }
                     }
                     Ok(TableUpdate::IgnoredStale) => {}
                     Err(source) => {
