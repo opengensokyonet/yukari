@@ -736,7 +736,10 @@ impl<I> YukariState<I> {
                 self.wake_observers();
             }
             MechanismPhase::Entity(entity) => {
-                entity.pairing.on_path_retired(path_id);
+                // Keep `entity.pairing` seen_pairs until the PathEntry itself
+                // ends (`on_path_entry_ended` / `prune_ended_entity_paths`) so
+                // conflicting PAIR_PATH frames arriving during PathIdStatus::Held
+                // are still rejected with PROTOCOL_VIOLATION.
                 entity.clear_path(path_id);
                 if let Some(path) = entity.probe_paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at });

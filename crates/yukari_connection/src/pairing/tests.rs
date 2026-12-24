@@ -244,7 +244,7 @@ fn entity_pairing_all_eight_branches() {
         }
     );
 
-    // 6. Abandoned path -> Ignore
+    // 6. Abandoned path with no prior seen pair -> Ignore without recording into seen_pairs
     assert_eq!(
         core.on_pair_path(
             &pair_frame(2, "1.1.1.1:443", "5.5.5.5:1000"),
@@ -256,6 +256,48 @@ fn entity_pairing_all_eight_branches() {
             TestInstant::ZERO,
         ),
         Ok(EntityPairAction::Ignore)
+    );
+    assert_eq!(core.seen_addresses(PathId::new(2)), None);
+    // A subsequent PAIR_PATH for that same abandoned path with different addresses is still ignored.
+    assert_eq!(
+        core.on_pair_path(
+            &pair_frame(2, "1.1.1.1:443", "5.5.5.5:2000"),
+            EntityPathStatus::Abandoned,
+            &published,
+            &mut quota,
+            &filter,
+            &clock,
+            TestInstant::ZERO,
+        ),
+        Ok(EntityPairAction::Ignore)
+    );
+    // Meanwhile a path that WAS seen before becoming Abandoned still rejects conflicting pairs
+    // and ignores legitimate retransmits until on_path_retired is called.
+    assert_eq!(
+        core.on_pair_path(
+            &pair_frame(1, "6.6.6.6:443", "5.5.5.5:1000"),
+            EntityPathStatus::Abandoned,
+            &published,
+            &mut quota,
+            &filter,
+            &clock,
+            TestInstant::ZERO,
+        ),
+        Ok(EntityPairAction::Ignore)
+    );
+    assert_eq!(
+        core.on_pair_path(
+            &pair_frame(1, "6.6.6.6:443", "5.5.5.5:9999"),
+            EntityPathStatus::Abandoned,
+            &published,
+            &mut quota,
+            &filter,
+            &clock,
+            TestInstant::ZERO,
+        ),
+        Err(PairPathProtocolError::ConflictingPairPath {
+            path_id: PathId::new(1)
+        })
     );
 
     // 7. OpenedByClientPacket -> AcceptWithoutActiveProbe without charging bucket

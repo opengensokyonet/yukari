@@ -352,11 +352,11 @@ impl EntityPairingCore {
             return Ok(Err(EntityPairAction::Ignore));
         }
 
-        self.seen_pairs.insert(path_id, addresses);
-
         if path_status == EntityPathStatus::Abandoned {
             return Ok(Err(EntityPairAction::Ignore));
         }
+
+        self.seen_pairs.insert(path_id, addresses);
 
         let Some(candidate) = published.lookup_current(addresses.entity()) else {
             return Ok(Err(EntityPairAction::AbandonPath {
