@@ -100,8 +100,12 @@ where
                 continue;
             };
 
+            // The target's allowance can also be spent by another driver or by
+            // the host. The request under way goes on: the allowance may be
+            // back when its link is, and the connection checks it then.
+            let under_way = self.refusals.is_connecting(local, entry.address);
             let predicted = target_retry_after.get(&entry.address).copied();
-            if predicted.is_some() || self.target_waits.contains(&entry.address) {
+            if !under_way && (predicted.is_some() || self.target_waits.contains(&entry.address)) {
                 let refused = self.target_waits.remaining(&entry.address, now);
                 if let Some(wait) = predicted.max(refused) {
                     earliest_target_retry = min_opt(earliest_target_retry, wait);

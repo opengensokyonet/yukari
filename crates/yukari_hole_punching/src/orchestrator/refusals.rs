@@ -63,6 +63,11 @@ impl<I: Ord + Copy> Refusals<I> {
         self.connecting = connecting;
     }
 
+    /// Whether the link request under way is for this pair.
+    pub(super) fn is_connecting(&self, local: SocketAddr, entity: SocketAddr) -> bool {
+        self.connecting == Some(AddressPair { entity, local })
+    }
+
     /// The first usable choice of `locals` whose pair with `entity` does not
     /// have to wait.
     pub(super) fn choose_local<T>(

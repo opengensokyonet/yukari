@@ -13,7 +13,7 @@ use yukari_connection::{
 use yukari_wire::reachability::Reachability;
 
 use super::{
-    super::{ClientOrchestrator, ClientOrchestratorAction, PairBudget},
+    super::{ClientOrchestrator, ClientOrchestratorAction, PairBudget, refusals::AddressPair},
     cand_frame, locals, max_candidates,
 };
 use crate::{
@@ -205,4 +205,44 @@ fn refused_target_without_a_representable_deadline_is_not_retried_at_once() {
     let withdrawn = CandidateTable::new(max_candidates());
     assert_eq!(select(&mut orch, &withdrawn, full(now)), None);
     assert_eq!(select(&mut orch, &candidates, full(now)), Some(address));
+}
+
+/// Another driver, or the host, can spend the target's allowance while the link
+/// for a pair is requested.
+#[test]
+fn a_target_that_has_to_wait_does_not_cancel_the_request_under_way() {
+    let (candidates, entity) = one_candidate();
+    let clock = TestClock::default();
+    let now = TestInstant::from_secs(10);
+    let wait = Duration::from_secs(15);
+    let predicted = BTreeMap::from([(entity, wait)]);
+    let under_way = Some(AddressPair {
+        entity,
+        local: locals()[0].local,
+    });
+    let select = |orch: &mut ClientOrchestrator<TestInstant>, predicted: &BTreeMap<_, _>| {
+        orch.poll_actions_with(
+            &candidates,
+            &ClientPairingCore::new(),
+            PairBudget::Sequential(full(now)),
+            &AddressFilterPolicy::default(),
+            &locals(),
+            predicted,
+            |at, by| clock.checked_add(at, by),
+        )
+        .iter()
+        .filter(|action| matches!(action, ClientOrchestratorAction::StartPair { .. }))
+        .count()
+    };
+
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    assert_eq!(select(&mut orch, &predicted), 0);
+    orch.set_connecting(under_way);
+    assert_eq!(select(&mut orch, &predicted), 1);
+
+    // Refused all the same once the link was there: the candidate waits.
+    refuse(&mut orch, entity, wait, full(now));
+    assert_eq!(select(&mut orch, &BTreeMap::new()), 1);
+    orch.set_connecting(None);
+    assert_eq!(select(&mut orch, &BTreeMap::new()), 0);
 }
