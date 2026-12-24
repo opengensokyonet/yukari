@@ -6,6 +6,7 @@ use core::{
     ops::ControlFlow,
     pin::{Pin, pin},
     task::Poll,
+    time::Duration,
 };
 
 use nitori_driver::{
@@ -447,12 +448,20 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             if orchestrator.finish_network_change(guard.clock_now()) {
                 guard.refill_quota_on_network_change();
             }
+            let candidates = guard.candidates()?;
+            let mut target_retry_after = BTreeMap::new();
+            for entry in candidates.effective_candidates() {
+                if let Some(wait) = guard.target_probe_retry_after(entry.address) {
+                    target_retry_after.insert(entry.address, wait);
+                }
+            }
             Some(ClientFacts {
-                candidates: guard.candidates()?,
+                candidates,
                 pairing: guard.pairing()?,
                 filter: guard.address_filter()?,
                 quota: guard.probe_quota()?,
                 acknowledgments: guard.active_ack_times(),
+                target_retry_after,
             })
         }) else {
             return;
@@ -469,6 +478,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 PairBudget::Sequential(facts.quota),
                 &facts.filter,
                 &collected.locals,
+                &facts.target_retry_after,
                 |at, by| clock.checked_add(at, by),
             );
         }) {
@@ -644,6 +654,8 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }) {
                         return;
                     }
+                    yield_after_failure().await;
+                    continue 'refresh;
                 }
                 PairOutcome::Blocked => actions.clear(),
                 PairOutcome::HandshakeAddressForbidden => {
@@ -704,6 +716,7 @@ struct ClientFacts<I> {
     filter: yukari_connection::policy::AddressFilterPolicy,
     quota: yukari_connection::capabilities::ProbeQuotaSnapshot<I>,
     acknowledgments: BTreeMap<PathId, I>,
+    target_retry_after: BTreeMap<SocketAddr, Duration>,
 }
 /// Snapshot of per-local external address observations and their versions.
 struct CollectedExternalAddresses {

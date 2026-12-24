@@ -18,6 +18,7 @@ use yukari_wire::transport_parameter::MaxCandidateAddresses;
 mod backoff_bounds;
 mod keepalive;
 mod refusals;
+mod target_cooldown;
 
 /// The candidate address limit that the client mechanism advertises in these
 /// tests.
@@ -767,6 +768,7 @@ fn sequential_choices_share_one_charge_and_skip_unrepresentable_retries() {
         config,
         next_refill_at: None,
     };
+    let no_target_cooldowns = std::collections::BTreeMap::new();
     let select = |orch: &mut ClientOrchestrator<_>, budget| {
         orch.poll_actions_with(
             &candidates,
@@ -774,6 +776,7 @@ fn sequential_choices_share_one_charge_and_skip_unrepresentable_retries() {
             budget,
             &AddressFilterPolicy::default(),
             &locals(),
+            &no_target_cooldowns,
             |_, _| None,
         )
     };

@@ -6,6 +6,8 @@
 mod orchestrators {
     #[macro_use]
     pub mod fixtures;
+    pub mod client_prepayment;
+    pub mod client_prepayment_orchestrator;
     pub mod scenarios;
 }
 

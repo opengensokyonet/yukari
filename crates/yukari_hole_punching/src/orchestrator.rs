@@ -113,6 +113,12 @@ struct PairSelection<'a> {
     locals: &'a [LocalSocketInfo],
     available_bytes: u64,
     quota_config: ProbeQuotaConfig,
+    target_retry_after: &'a BTreeMap<SocketAddr, Duration>,
+}
+
+struct QuotaDeferral {
+    remaining_bytes: Option<u64>,
+    earliest_target_retry: Option<Duration>,
 }
 
 /// Client-side orchestrator for pairing attempts, exponential retry backoff,
@@ -400,12 +406,14 @@ where
             config: *quota.config(),
             next_refill_at: quota.next_refill_at(clock),
         };
+        let no_target_cooldowns = BTreeMap::new();
         self.poll_actions_with(
             candidates,
             pairing,
             PairBudget::Batch(budget),
             address_filter,
             locals,
+            &no_target_cooldowns,
             |at, by| clock.checked_add(at, by),
         )
     }
@@ -462,6 +470,10 @@ where
         true
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the mechanism's state and per-target cooldowns are passed in pieces"
+    )]
     pub(crate) fn poll_actions_with(
         &mut self,
         candidates: &CandidateTable,
@@ -469,6 +481,7 @@ where
         budget: PairBudget<I>,
         address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
+        target_retry_after: &BTreeMap<SocketAddr, Duration>,
         mut checked_add: impl FnMut(I, Duration) -> Option<I>,
     ) -> Vec<ClientOrchestratorAction> {
         let reserve_batch = matches!(budget, PairBudget::Batch(_));
@@ -577,27 +590,38 @@ where
             locals,
             available_bytes: quota.available_bytes,
             quota_config: quota.config,
+            target_retry_after,
         };
-        if let Some(remaining) = self.select_pairs(now, &sorted, selection, &mut actions) {
-            self.quota_wait_until = quota.next_refill_at.or_else(|| {
+        let deferral = self.select_pairs(now, &sorted, selection, &mut actions);
+        let bucket_wait = deferral.remaining_bytes.and_then(|remaining| {
+            quota.next_refill_at.or_else(|| {
                 (remaining < quota.config.capacity())
                     .then(|| checked_add(now, quota.config.refill_interval()))
                     .flatten()
-            });
-        }
+            })
+        });
+        let target_wait = deferral
+            .earliest_target_retry
+            .and_then(|wait| checked_add(now, wait));
+        self.quota_wait_until = match (bucket_wait, target_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
 
         actions
     }
 
-    // Return the projected balance only when quota deferred an eligible pair.
-    // The mechanism checks and charges each attempt when it actually starts.
+    // Return quota deferral signals only when connection quota or per-target
+    // prepayment limits deferred an eligible pair. The mechanism checks and
+    // charges each attempt when it actually starts.
     fn select_pairs(
         &self,
         now: I,
         sorted: &[CandidateEntry],
         selection: PairSelection<'_>,
         actions: &mut Vec<ClientOrchestratorAction>,
-    ) -> Option<u64> {
+    ) -> QuotaDeferral {
         let PairSelection {
             reserve_batch,
             pairing,
@@ -605,10 +629,12 @@ where
             locals,
             available_bytes,
             quota_config,
+            target_retry_after,
         } = selection;
         let prepaid = quota_config.prepaid_per_probe();
         let mut virtual_tokens = available_bytes;
         let mut deferred_by_quota = false;
+        let mut earliest_target_retry: Option<Duration> = None;
 
         for entry in sorted {
             if !filter.is_allowed(entry.address) {
@@ -653,6 +679,14 @@ where
                 continue;
             };
 
+            if let Some(&wait) = target_retry_after.get(&entry.address) {
+                earliest_target_retry = Some(match earliest_target_retry {
+                    Some(cur) => cur.min(wait),
+                    None => wait,
+                });
+                continue;
+            }
+
             let reserve = quota_config.reserve().for_reachability(entry.reachability);
             let Some(after_virtual) = virtual_tokens.checked_sub(prepaid) else {
                 deferred_by_quota = true;
@@ -676,7 +710,10 @@ where
             });
         }
 
-        deferred_by_quota.then_some(virtual_tokens)
+        QuotaDeferral {
+            remaining_bytes: deferred_by_quota.then_some(virtual_tokens),
+            earliest_target_retry,
+        }
     }
 
     /// Returns the earliest upcoming timer deadline across debounce, pending

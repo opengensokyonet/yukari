@@ -36,12 +36,14 @@ fn sequential_poll(
         config,
         next_refill_at: None,
     };
+    let no_target_cooldowns = std::collections::BTreeMap::new();
     orch.poll_actions_with(
         candidates,
         &ClientPairingCore::new(),
         PairBudget::Sequential(snapshot),
         &AddressFilterPolicy::default(),
         &locals(),
+        &no_target_cooldowns,
         |at, by| clock.checked_add(at, by),
     )
 }
