@@ -26,16 +26,17 @@ use crate::orchestrators::fixtures::{
 };
 
 mod close;
+mod handshake_address;
 mod probing;
 mod quota_recovery;
 mod refused;
 mod takeover;
 
 use probing::{
-    CLIENT_ADDR_2, CLIENT_ADDR_3, ClientConnection, EntityConnection, FirstProbe, Probing,
-    SERVER_ADDR, await_pending_take, pending_probe,
+    CLIENT_ADDR, CLIENT_ADDR_2, CLIENT_ADDR_3, ClientConnection, EntityConnection, FirstProbe,
+    Probing, SERVER_ADDR, Terms, await_pending_take, pending_probe,
 };
-use quota_recovery::Recovery;
+use quota_recovery::{Recovery, probe_quota};
 
 /// One instantiation of the runtime entry for every scenario.
 fn run_scenario(scenario: Pin<Box<dyn Future<Output = ()>>>) {
@@ -74,4 +75,14 @@ fn timed_refill_restores_current_punch_candidates_after_withdrawal() {
     run_scenario(Box::pin(
         quota_recovery::candidates_return_after_withdrawal(Recovery::Refill),
     ));
+}
+
+#[test]
+fn probe_of_a_forbidden_handshake_address_is_skipped_and_leaves_its_path_to_the_client() {
+    run_scenario(Box::pin(handshake_address::request_ends_without_a_charge()));
+}
+
+#[test]
+fn skipped_probes_of_the_handshake_address_leave_room_for_another_request() {
+    run_scenario(Box::pin(handshake_address::requests_leave_the_queue()));
 }

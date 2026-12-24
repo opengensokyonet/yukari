@@ -42,7 +42,7 @@ fn candidates(client_conn: &ClientConnection) -> Candidates {
     })
 }
 
-fn probe_quota(
+pub(super) fn probe_quota(
     server_conn: &EntityConnection,
 ) -> yukari_connection::capabilities::ProbeQuotaSnapshot<std::time::Instant> {
     server_conn.lend_connection::<Cap<YukariEntityCap<PendingServerChoices, Parts>>, (), _>(

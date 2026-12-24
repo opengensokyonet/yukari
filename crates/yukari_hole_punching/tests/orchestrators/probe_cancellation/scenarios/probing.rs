@@ -1,13 +1,19 @@
 //! The connection every scenario starts from, and its teardown.
 
 use super::*;
+use core::num::NonZeroU64;
+use sakuya_connection_multipath::{
+    MultipathConnectionArgs,
+    paths::budget::{OnePathAtATime, PathBudget},
+};
+use sakuya_wire_v1::transport_parameters::disable_active_migration::DisableActiveMigration;
 
 const fn v4(ip: Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(ip), port)
 }
 
 pub(super) const SERVER_ADDR: SocketAddr = v4(Ipv4Addr::new(198, 51, 100, 1), 443);
-const CLIENT_ADDR: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 1), 50000);
+pub(super) const CLIENT_ADDR: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 1), 50000);
 pub(super) const CLIENT_ADDR_2: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 2), 50001);
 pub(super) const CLIENT_ADDR_3: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 3), 50002);
 
@@ -53,11 +59,31 @@ struct ServerSide {
     tasks: [JoinHandle<()>; 2],
 }
 
+/// What both ends or the client bring to the connection besides the standard
+/// configuration.
+pub(super) struct Terms {
+    /// The most paths open at once.
+    pub(super) paths: u64,
+    /// Whether the client sends `disable_active_migration`.
+    pub(super) client_stays: bool,
+    pub(super) client: YukariArgs,
+}
+
+impl Terms {
+    fn multipath(&self) -> MultipathConnectionArgs {
+        MultipathConnectionArgs {
+            budget: Some(PathBudget::new(NonZeroU64::new(self.paths).unwrap(), None).unwrap()),
+            policy: OnePathAtATime,
+        }
+    }
+}
+
 fn listen(
     net: &MemoryNetwork<TokioClock>,
     blocked: BlockedConnectBeside,
     gate: Arc<PeerRecvGate>,
     entity: YukariArgs,
+    terms: &Terms,
 ) -> ServerSide {
     let server_binding = GatedBinding {
         inner: net.bind(SERVER_ADDR),
@@ -72,7 +98,7 @@ fn listen(
         thresholds(),
         list![
             v1_config!(PendingServerChoices, Parts),
-            multipath_args(true),
+            terms.multipath(),
             entity,
         ],
     )
@@ -107,7 +133,12 @@ struct ClientSide {
     task: JoinHandle<()>,
 }
 
-fn dialer(net: &MemoryNetwork<TokioClock>) -> ClientSide {
+fn dialer(net: &MemoryNetwork<TokioClock>, terms: Terms) -> ClientSide {
+    let v1 = if terms.client_stays {
+        v1_config!(ClientChoices, Parts, DisableActiveMigration)
+    } else {
+        v1_config!(ClientChoices, Parts)
+    };
     let config = ClientConfig::new(
         ClientCryptoReceiveCapacities {
             initial: 16 * 1024 + 4,
@@ -115,11 +146,7 @@ fn dialer(net: &MemoryNetwork<TokioClock>) -> ClientSide {
             one_rtt: 16 * 1024 + 4,
         },
         thresholds(),
-        list![
-            v1_config!(ClientChoices, Parts),
-            multipath_args(true),
-            standard_client_yukari(8),
-        ],
+        list![v1, terms.multipath(), terms.client],
         ClientTokens::new(),
         ContinueOnRetry,
     )
@@ -281,13 +308,27 @@ impl Probing {
         blocked: BlockedConnectBeside,
         entity: YukariArgs,
     ) -> (Self, LinkOf<InMemory>, LinkOf<InMemory>) {
+        let terms = Terms {
+            paths: 4,
+            client_stays: false,
+            client: standard_client_yukari(8),
+        };
+        Self::start_on(terms, blocked, entity).await
+    }
+
+    /// [`Self::start`] on the given terms.
+    pub(super) async fn start_on(
+        terms: Terms,
+        blocked: BlockedConnectBeside,
+        entity: YukariArgs,
+    ) -> (Self, LinkOf<InMemory>, LinkOf<InMemory>) {
         let net = MemoryNetwork::new(TokioClock, 77, SERVER_ADDR, Impairments::default());
         let gate = Arc::new(PeerRecvGate::default());
         gate.block(CLIENT_ADDR_2);
         gate.block(CLIENT_ADDR_3);
 
-        let mut server = listen(&net, blocked, Arc::clone(&gate), entity);
-        let client = dialer(&net);
+        let mut server = listen(&net, blocked, Arc::clone(&gate), entity, &terms);
+        let client = dialer(&net, terms);
         let mut tasks = Vec::from(server.tasks);
         tasks.push(client.task);
 
@@ -353,7 +394,7 @@ impl Probing {
             }]);
     }
 
-    fn begin_pairing(&self, link: LinkOf<InMemory>, client_addr: SocketAddr) -> PathId {
+    pub(super) fn begin_pairing(&self, link: LinkOf<InMemory>, client_addr: SocketAddr) -> PathId {
         self.client_conn
             .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
@@ -374,7 +415,16 @@ impl Probing {
     // PAIR_PATH(1) and PAIR_PATH(2) reach the server while PathId(1) stays
     // Prepared.
     pub(super) async fn first_pairing(&self, link: LinkOf<InMemory>) -> FirstProbe {
-        let path = self.begin_pairing(link, CLIENT_ADDR_2);
+        self.first_pairing_toward(link, CLIENT_ADDR_2).await
+    }
+
+    /// [`Self::first_pairing`] that names `client_addr` to the server.
+    pub(super) async fn first_pairing_toward(
+        &self,
+        link: LinkOf<InMemory>,
+        client_addr: SocketAddr,
+    ) -> FirstProbe {
+        let path = self.begin_pairing(link, client_addr);
         assert_eq!(path, PathId::new(1));
         let read = || pending_probe(&self.server_conn, path);
         wait_until("entity has the pending request", || read().is_some()).await;
@@ -405,6 +455,10 @@ impl Probing {
                 self.server_conn.clone(),
                 self.table.reader.clone(),
             )));
+    }
+
+    pub(super) fn client_path_state(&self, path: PathId) -> Option<PathState> {
+        path_state(&self.client_state, path)
     }
 
     pub(super) fn server_path_state(&self, path: PathId) -> Option<PathState> {

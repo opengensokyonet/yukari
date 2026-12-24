@@ -12,14 +12,15 @@ use super::{
 };
 use crate::quota::QuotaExhaustedError;
 
-/// Why the host stopped trying to start an active probe. No link is added.
+/// Why an active probe was given up. No link is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// No matching link was available or the link declined the attempt.
     Unavailable,
     /// The attempt to get a link failed.
     ConnectFailed,
-    /// The returned link could not be submitted.
+    /// The returned link could not be submitted, or the connection refuses
+    /// every link to the requested address.
     SubmissionFailed,
 }
 
@@ -33,11 +34,13 @@ pub enum EntityProbeOutcome<I> {
         /// The accepted logical path.
         path: PairedPath<I>,
     },
-    /// The host gave up the active probe, leaving the path available passively.
+    /// The host gave up the active probe, or its submission found that the
+    /// client forbids additional paths to the address. The path stays
+    /// available passively.
     Skipped {
         /// Time of the decision.
         at: I,
-        /// Failure reported by the host.
+        /// Why no link was added.
         reason: ProbeFailure,
     },
     /// Another probe consumed the available quota before submission.

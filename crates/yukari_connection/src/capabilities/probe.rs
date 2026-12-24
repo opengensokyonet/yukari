@@ -52,7 +52,9 @@ pub enum StartEntityProbeError<C> {
         /// Budget at submission.
         source: QuotaExhaustedError,
     },
-    /// Multipath could not claim the path or add the candidate.
+    /// Multipath could not claim the path or add the candidate. The request
+    /// is closed if the client forbids additional paths to this address, which
+    /// it cannot permit later. After any other error it stays pending.
     #[snafu(display("failed to claim the entity probe path and add the link"))]
     ClaimAndAdd {
         /// The multipath operation's original error.
@@ -190,6 +192,10 @@ where
     ///
     /// Returns [`StartEntityProbeError`] if the request is stale, the link
     /// does not match, quota is exhausted, or multipath rejects the operation.
+    /// Exhausted quota closes the request. So does a client that sent
+    /// `disable_active_migration` and asks for a probe of the address of its
+    /// handshake (RFC 10069 §2.2): the outcome is [`EntityProbeOutcome::Skipped`]
+    /// with [`ProbeFailure::SubmissionFailed`], and nothing is charged.
     pub fn submit(
         mut self,
         probe: &Request<T>,
@@ -226,7 +232,15 @@ where
         };
         let (claimed, next) =
             next.next(|claim| claim.claim_and_add::<Part>(YUKARI_AUTH, id, link, options));
-        claimed.map_err(|source| StartEntityProbeError::ClaimAndAdd { source })?;
+        if let Err(source) = claimed {
+            if matches!(source, ClaimAndAddError::HandshakeAddressForbidden { .. }) {
+                let reason = ProbeFailure::SubmissionFailed;
+                next.next(|state| {
+                    state.finish_probe(probe, EntityProbeOutcome::Skipped { at, reason })
+                });
+            }
+            return Err(StartEntityProbeError::ClaimAndAdd { source });
+        }
         let path = PairedPath::new(id, probe.addresses().entity());
         next.next(|state| {
             // No other charge can intervene during this connection loan.
