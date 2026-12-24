@@ -217,11 +217,12 @@ impl<I> YukariState<I> {
         self.client()?.paths.get(&path_id).cloned()
     }
 
-    pub(crate) fn close_client_paths(&self, at: I)
+    pub(crate) fn close_client_paths(&mut self, at: I)
     where
         I: Copy,
     {
-        if let Some(client) = self.client() {
+        if let Some(client) = self.client_mut() {
+            client.prepayments.clear_all();
             for path in client.paths.values() {
                 path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
             }
@@ -233,8 +234,11 @@ impl<I> YukariState<I> {
 mod tests {
     use super::*;
     use crate::{
-        YukariArgs, capabilities::operations::commit_client_pair_started_prechecked,
-        negotiation::NegotiationState, policy::AddressFilterPolicy, quota::ProbeQuotaConfig,
+        YukariArgs,
+        capabilities::operations::{PrecheckedClientPair, commit_client_pair_started_prechecked},
+        negotiation::NegotiationState,
+        policy::AddressFilterPolicy,
+        quota::ProbeQuotaConfig,
         test_support::TestInstant,
     };
     use core::{
@@ -242,6 +246,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Waker},
     };
+    use sakuya_link::{BindingId, LinkId};
     use sakuya_var_int::VarInt;
     use sakuya_wire_v1::role::Role;
     use std::task::Wake;
@@ -278,6 +283,7 @@ mod tests {
             },
             TestInstant::ZERO,
         );
+        struct DummyLink;
         commit_client_pair_started_prechecked(
             &mut state,
             PathId::new(1),
@@ -285,9 +291,14 @@ mod tests {
                 entity: "198.51.100.10:443".parse().unwrap(),
                 client: "203.0.113.5:5000".parse().unwrap(),
             },
+            LinkId::new::<DummyLink>((), (), &BindingId::new()),
             Reachability::Open,
             VarInt::from(1u8),
-            TestInstant::ZERO,
+            PrecheckedClientPair {
+                quota_bytes: 512,
+                link_prepayment: 512,
+                now: TestInstant::ZERO,
+            },
             |at, by| Some(at + by),
         );
         state

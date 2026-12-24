@@ -1,7 +1,7 @@
 //! Client-side symmetric capabilities for Yukari state, orchestration, and
 //! atomic path-pair probing.
 
-use core::{marker::PhantomData, net::SocketAddr, task::Waker};
+use core::{marker::PhantomData, net::SocketAddr, task::Waker, time::Duration};
 use std::collections::BTreeMap;
 
 use nitori_driver::{
@@ -203,6 +203,26 @@ where
         })
     }
 
+    /// Returns how long an unvalidated client probe toward `entity` must wait
+    /// before the per-target prepayment budget (or tracked-target table) admits
+    /// another prepaid probe, or `None` if it is currently admitted or Yukari
+    /// client state is not enabled.
+    ///
+    /// Applies elapsed refill intervals to a copy of the tracked state, so
+    /// observation never mutates any bucket or refill schedule.
+    pub fn target_probe_retry_after(&mut self, entity: SocketAddr) -> Option<Duration> {
+        self.with_state(|state, clock, _| {
+            let client = state.client()?;
+            let now = clock.now();
+            let prepaid = client.quota.config().prepaid_per_probe();
+            client
+                .prepayments
+                .target_retry_after(entity.ip(), prepaid, prepaid, now, |at, by| {
+                    clock.checked_add(at, by)
+                })
+        })
+    }
+
     /// Returns the client's configured [`AddressFilterPolicy`] if Yukari is
     /// enabled as a client.
     pub fn address_filter(&mut self) -> Option<AddressFilterPolicy> {
@@ -331,13 +351,14 @@ where
         })
     }
 
-    /// Refills the client probe token bucket immediately for a verified local
-    /// network change.
+    /// Refills the client probe token bucket and clears per-target prepayment
+    /// caps immediately for a verified local network change.
     pub fn refill_quota_on_network_change(&mut self) {
         self.with_state(|state, clock, _| {
             let now = clock.now();
             if let Some(client) = state.client_mut() {
                 client.quota.refill_on_local_network_change(now);
+                client.prepayments.on_local_network_change();
                 state.wake_observers();
             }
         });
@@ -529,10 +550,12 @@ where
         result: impl FnOnce(&YukariStateOf<T>, PathId) -> R,
     ) -> Result<R, BeginPairAndProbeError<CloseCauseOf<T, P>>> {
         let link_peer_addr = link.id().peer.as_socket_addr();
+        let opaque_link = link.id().clone().map(|_| (), |_| ());
         let (prechecked, next) = self.steps.next(|list_pat![state, clock]| {
             validate_and_precheck_client_pair(
                 state,
                 link_peer_addr,
+                Some(&opaque_link),
                 addresses,
                 reachability,
                 generation,
@@ -540,10 +563,14 @@ where
                 |at, by| clock.checked_add(at, by),
             )
         });
-        let (prepaid, now) = prechecked?;
+        let prechecked = prechecked?;
         let (claimed, next) = next.next(|claim| {
             claim
-                .claim_next_and_add::<Part>(YUKARI_AUTH, link, candidate_link_options(prepaid))
+                .claim_next_and_add::<Part>(
+                    YUKARI_AUTH,
+                    link,
+                    candidate_link_options(prechecked.link_prepayment),
+                )
                 .context(begin_pair_and_probe_error::ClaimAndAddSnafu)
         });
         let path_id = claimed?;
@@ -553,9 +580,10 @@ where
                 state,
                 path_id,
                 addresses,
+                opaque_link,
                 reachability,
                 generation,
-                now,
+                prechecked,
                 |at, by| clock.checked_add(at, by),
             );
             if let Some(waker) = state.mark_control_pending() {

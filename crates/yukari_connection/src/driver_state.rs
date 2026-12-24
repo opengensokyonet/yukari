@@ -74,6 +74,7 @@ pub(crate) struct ClientMechanismState<I> {
     // have not yet been abandoned remain eligible for pings and ACKs.
     paths: BTreeMap<PathId, PairedPath<I>>,
     pub(crate) tracked_paths: BTreeSet<PathId>,
+    pub(crate) prepayments: UnvalidatedPrepaymentTracker<I>,
 }
 
 /// Entity-side protocol state active once Yukari is negotiated on a server.
@@ -254,6 +255,7 @@ impl<I> YukariState<I> {
                             address_filter: args.address_filter(),
                             paths: BTreeMap::new(),
                             tracked_paths: BTreeSet::new(),
+                            prepayments: UnvalidatedPrepaymentTracker::for_client(),
                         });
                     }
                     Role::Server => {
@@ -529,19 +531,33 @@ impl<I> YukariState<I> {
         peer_ip: Option<IpAddr>,
         at: I,
     ) {
-        if let MechanismPhase::Entity(entity) = &mut self.phase
-            && let Some(validated_link) = link
-        {
-            entity
-                .prepayments
-                .on_link_validated(validated_link, peer_ip);
+        let mut client_target_lifted = false;
+        if let Some(validated_link) = link {
+            match &mut self.phase {
+                MechanismPhase::Entity(entity) => {
+                    entity
+                        .prepayments
+                        .on_link_validated(validated_link, peer_ip);
+                }
+                MechanismPhase::Client(client) => {
+                    client_target_lifted = client
+                        .prepayments
+                        .on_link_validated(validated_link, peer_ip);
+                }
+                MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+            }
         }
         if path_id == PathId::ZERO {
+            if client_target_lifted {
+                self.wake_observers();
+            }
             return;
         }
         match &mut self.phase {
             MechanismPhase::Client(client) => {
-                if client.tracked_paths.contains(&path_id) && client.paths[&path_id].validate(at) {
+                let validated =
+                    client.tracked_paths.contains(&path_id) && client.paths[&path_id].validate(at);
+                if validated || client_target_lifted {
                     self.wake_observers();
                 }
             }
@@ -556,14 +572,26 @@ impl<I> YukariState<I> {
     }
 
     pub(crate) fn on_link_path_ended(&mut self, path_id: PathId, link: &LinkId<(), ()>) {
-        if let Some(entity) = self.entity_mut() {
-            entity.prepayments.on_link_path_ended(path_id, link);
+        match &mut self.phase {
+            MechanismPhase::Entity(entity) => {
+                entity.prepayments.on_link_path_ended(path_id, link);
+            }
+            MechanismPhase::Client(client) => {
+                client.prepayments.on_link_path_ended(path_id, link);
+            }
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }
     }
 
     pub(crate) fn on_link_entry_ended(&mut self, link: &LinkId<(), ()>) {
-        if let Some(entity) = self.entity_mut() {
-            entity.prepayments.on_link_entry_ended(link);
+        match &mut self.phase {
+            MechanismPhase::Entity(entity) => {
+                entity.prepayments.on_link_entry_ended(link);
+            }
+            MechanismPhase::Client(client) => {
+                client.prepayments.on_link_entry_ended(link);
+            }
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }
     }
 
@@ -694,6 +722,7 @@ impl<I> YukariState<I> {
             MechanismPhase::Client(client) => {
                 client.pairing.on_path_retired(path_id);
                 client.tracked_paths.remove(&path_id);
+                client.prepayments.on_path_ended(path_id);
                 if let Some(path) = client.paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at });
                 }
@@ -723,6 +752,8 @@ impl<I> YukariState<I> {
             MechanismPhase::Client(client) => {
                 if client.paths.contains_key(&path_id) {
                     self.on_path_retired(path_id, at);
+                } else {
+                    client.prepayments.on_path_ended(path_id);
                 }
             }
             MechanismPhase::Entity(entity) => {

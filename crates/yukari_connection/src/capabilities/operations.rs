@@ -5,6 +5,7 @@ use nitori_hetero::sum::Sum;
 use sakuya_connection::v1::{
     amplification::AddressValidation, application_handles::atomic_caps::CandidateLinkOptions,
 };
+use sakuya_link::LinkId;
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use snafu::ResultExt as _;
@@ -68,18 +69,29 @@ fn wire_pair(addresses: PairAddresses) -> PairAddresses {
     }
 }
 
+/// Pre-checked client pairing amounts computed atomically before claiming a
+/// multipath path and adding the candidate link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrecheckedClientPair<I> {
+    pub(crate) quota_bytes: u64,
+    pub(crate) link_prepayment: u64,
+    pub(crate) now: I,
+}
+
 /// Validates candidate, address-filter, withdrawn-block, and link-peer
-/// invariants and pre-checks client probe quota without debiting the bucket.
+/// invariants and pre-checks connection and per-target client probe quotas
+/// without debiting any bucket.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_and_precheck_client_pair<I, C>(
     state: &mut YukariState<I>,
     link_peer_addr: Option<SocketAddr>,
+    opaque_link: Option<&LinkId<(), ()>>,
     addresses: PairAddresses,
     reachability: Reachability,
     generation: VarInt,
     now: I,
-    checked_add: impl FnMut(I, Duration) -> Option<I>,
-) -> Result<(u64, I), BeginPairAndProbeError<C>>
+    mut checked_add: impl FnMut(I, Duration) -> Option<I>,
+) -> Result<PrecheckedClientPair<I>, BeginPairAndProbeError<C>>
 where
     I: Ord + Copy + Sub<Output = Duration>,
 {
@@ -127,11 +139,22 @@ where
             generation,
         });
     }
-    let prepaid = client
+    let quota_bytes = client
         .quota
-        .check_charge_client_with(now, reachability, checked_add)
+        .check_charge_client_with(now, reachability, &mut checked_add)
         .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)?;
-    Ok((prepaid, now))
+    let link_prepayment = client
+        .prepayments
+        .link_prepayment(addresses, opaque_link, quota_bytes);
+    client
+        .prepayments
+        .check_target_charge(addresses, link_prepayment, quota_bytes, now, checked_add)
+        .context(begin_pair_and_probe_error::QuotaExhaustedSnafu)?;
+    Ok(PrecheckedClientPair {
+        quota_bytes,
+        link_prepayment,
+        now,
+    })
 }
 
 /// Link-path start options used for client candidate pairing probes.
@@ -145,15 +168,17 @@ pub(crate) const fn candidate_link_options(amplification_prepayment: u64) -> Can
     }
 }
 
-/// Commits prechecked client pairing state, quota debit, and path tracking
-/// after a candidate link path was claimed and added.
+/// Commits prechecked client pairing state, connection and per-target quota
+/// debits, and path tracking after a candidate link path was claimed and added.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_client_pair_started_prechecked<I>(
     state: &mut YukariState<I>,
     path_id: PathId,
     addresses: PairAddresses,
+    opaque_link: LinkId<(), ()>,
     reachability: Reachability,
     generation: VarInt,
-    now: I,
+    prechecked: PrecheckedClientPair<I>,
     checked_add: impl FnMut(I, Duration) -> Option<I>,
 ) where
     I: Ord + Copy + Sub<Output = Duration>,
@@ -169,7 +194,7 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
         reachability,
         generation,
         &mut client.quota,
-        now,
+        prechecked.now,
         checked_add,
     );
     debug_assert!(
@@ -177,6 +202,14 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
         "prechecked client pair invariants must hold"
     );
     if result.is_ok() {
+        client.prepayments.commit_probe_prechecked(
+            path_id,
+            addresses,
+            opaque_link,
+            prechecked.link_prepayment,
+            prechecked.quota_bytes,
+            prechecked.now,
+        );
         state.record_client_pair_started(path_id, addresses.entity());
     }
 }

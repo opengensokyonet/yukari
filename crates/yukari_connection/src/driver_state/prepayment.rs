@@ -154,7 +154,6 @@ impl<I> UnvalidatedPrepaymentTracker<I> {
     }
 
     /// Creates a tracker for client-side probes (keyed by entity target IP).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn for_client() -> Self {
         Self {
             target_side: ProbeTargetSide::Entity,
@@ -362,7 +361,6 @@ where
     ///
     /// Applies elapsed refill intervals to temporary copies so observation
     /// never mutates live tracker state.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn target_retry_after(
         &self,
         target_ip: IpAddr,
