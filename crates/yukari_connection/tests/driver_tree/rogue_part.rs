@@ -244,10 +244,6 @@ impl FrameSetPart for RoguePart {
 impl SendIntentPart for RoguePart {
     type SendIntents = Sum0;
     type FrameSources = nitori_hetero::list::List0;
-
-    fn intent_item(intent: &Self::SendIntents) -> FrameSourceItemsOf<'_, Self> {
-        match *intent {}
-    }
 }
 
 impl<K: PacketKind> FrameSourcePart<K> for RoguePart {

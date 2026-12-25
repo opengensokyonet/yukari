@@ -31,7 +31,6 @@ use sakuya_connection::{
     write::{ClassOfSource, OpenPacket, PacketPosition, PacketWriting, SummaryOf, Supplied},
 };
 use sakuya_recovery_v1::packet_number_space::PacketNumberSpaceKind;
-use sakuya_stream_v1::send_options::destination::Unfulfilled;
 use sakuya_var_int::VarInt;
 use sakuya_wire::parts::{Alternative, In, List, Sum1};
 use sakuya_wire_multipath::path_id::PathId;
@@ -159,18 +158,14 @@ impl FrameSourceKind for YukariControlFrames {
 impl SendIntentPart for Part {
     type SendIntents = Sum1<YukariControlIntent>;
     type FrameSources = List![YukariControlFrames];
-
-    fn intent_item(intent: &Self::SendIntents) -> FrameSourceItemsOf<'_, Self> {
-        match intent {
-            Sum1::V0(control) => Sum1::V0(control),
-            Sum1::Next(never) => match *never {},
-        }
-    }
 }
 
 impl<K: PacketKind> FrameSourcePart<K> for Part {
     fn item(intent: &Self::SendIntents) -> Option<FrameSourceItemsOf<'_, Self>> {
-        (K::KIND == PlannedPacketKind::OneRtt).then(|| Self::intent_item(intent))
+        (K::KIND == PlannedPacketKind::OneRtt).then_some(match intent {
+            Sum1::V0(control) => Sum1::V0(control),
+            Sum1::Next(never) => match *never {},
+        })
     }
 }
 
@@ -356,8 +351,6 @@ impl<I> FrameSource for YukariControlSource<'_, I> {
     fn lost(&mut self, _: PacketNumberSpaceKind, summary: &Self::Summary) {
         self.state.on_control_lost(*summary);
     }
-
-    fn unfulfilled(&mut self, _: Self::Item<'_>, _: Unfulfilled) {}
 }
 
 // Keep the original control slot, packet position and summary recording.
