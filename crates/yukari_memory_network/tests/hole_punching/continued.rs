@@ -9,12 +9,13 @@ use std::{
     task::Poll,
 };
 
+use nitori_io::PollWriteExt as _;
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
     prelude::*,
     shared::SharedConnectionDriver,
     v1::{
-        application_handles::connection::ConnectionHandle,
+        application_handles::{connection::ConnectionHandle, stream::StreamWriter},
         continuation::{ApplicationHandle, ApplicationSlot, Running, Selection, UseStreams},
         handshake::Started,
         streams::{
@@ -26,7 +27,6 @@ use sakuya_connection::{
     },
 };
 use sakuya_connection_handshake::connection_io::{HandshakeIo, SharedHandshakeIo};
-use sakuya_stream_v1::send_options::destination::AnyActiveLinkPath;
 use sakuya_wire_v1::stream_id::Directionality;
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -120,15 +120,9 @@ macro_rules! endpoint {
                     let before = bytes.len();
                     poll_fn(|cx| {
                         app.with_stream_access(|access| {
-                            access
-                                .writer(&writer)
-                                .expect("this layer owns the writer")
-                                .poll_write_with(
-                                    cx,
-                                    &mut bytes,
-                                    &Default::default(),
-                                    &AnyActiveLinkPath,
-                                )
+                            let writer =
+                                access.writer(&writer).expect("this layer owns the writer");
+                            Pin::new(&mut StreamWriter::new(writer)).poll_write(cx, &mut bytes, &())
                         })
                         .expect("the stream set is live")
                     })

@@ -3,7 +3,7 @@
 use super::*;
 use crate::orchestrators::fixtures::{BaseClientComposition, BaseServerComposition};
 use sakuya_connection::connection_driver::ConnectionDriver;
-use sakuya_connection_multipath::application::AwaitPathValidation;
+use sakuya_connection_multipath::application::PathValidated;
 use std::cell::Cell;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use yukari_address::{

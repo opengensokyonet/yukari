@@ -5,7 +5,7 @@
 use super::*;
 use core::cell::Cell;
 use sakuya_connection::v1::preferred_address::ClientMigration as _;
-use sakuya_connection_multipath::application::AwaitPathValidation as _;
+use sakuya_connection_multipath::application::PathValidated as _;
 use tokio::time::Instant;
 
 const HANDSHAKE: &str = "198.51.100.1:443";

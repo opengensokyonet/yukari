@@ -27,7 +27,7 @@ use sakuya_connection::{
 };
 use sakuya_connection_multipath::{
     MultipathChoices,
-    application::{AbandonPaths, AwaitPathValidation},
+    application::{AbandonPaths, PathValidated},
     paths::State as PathState,
     preparation::PathTableOf,
 };
@@ -417,8 +417,8 @@ where
         kind::Connection<CC::Choices, CC::Protocol>,
         Under<DatagramAcceptance, Ref<ActiveLinkPath<LinkIdOf<CC::Choices>>>>,
     >>::Position: Pos<Shape = Keyed<PathId>>,
-    Handle<SC>: AwaitPathValidation + AbandonPaths,
-    Handle<CC>: AwaitPathValidation + AbandonPaths,
+    Handle<SC>: PathValidated + AbandonPaths,
+    Handle<CC>: PathValidated + AbandonPaths,
 {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_parts(

@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
-    prelude::{AwaitHandshake as _, CloseConnection as _},
+    prelude::{CloseConnection as _, HandshakeCompleted as _},
 };
 use sakuya_endpoint_v1::{
     choices::LinkOf,

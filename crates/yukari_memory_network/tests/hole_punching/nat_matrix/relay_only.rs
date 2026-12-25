@@ -5,7 +5,7 @@
 use core::net::SocketAddr;
 
 use sakuya_connection_multipath::{
-    application::{AwaitPathValidation as _, PathValidationError},
+    application::{PathValidated as _, PathValidationError},
     paths::State as PathState,
 };
 use sakuya_wire_multipath::path_id::PathId;
