@@ -16,9 +16,9 @@ use nitori_clock_tokio::TokioClock;
 use tokio::time::Instant;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    AddressRemovedError, AddressVersionMismatchError, BindingEndedError, ExternalAddressWatchError,
-    FilteringBehavior, GatewayBehavior, IpVersion, MappingBehavior, PortAssignment, RealmAddress,
-    SocketExternalAddressSource,
+    AddressRemovedError, AddressVersionMismatchError, BindingEndedError, DatagramOutcome,
+    DropCause, ExternalAddressError, ExternalAddressWatchError, FilteringBehavior, GatewayBehavior,
+    IpVersion, MappingBehavior, PortAssignment, RealmAddress, SocketExternalAddressSource,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -592,4 +592,60 @@ async fn a_second_run_with_the_same_seed_has_the_same_reports() {
     assert_eq!(first.len(), 6);
     assert_eq!(first, reports(5).await);
     assert_ne!(first, reports(6).await);
+}
+
+fn nested_client(lab: &Lab, realms: usize) -> TestSocket {
+    let mut realm = lab.internet;
+    for depth in 1..realms {
+        let external = format!("203.0.113.{depth}");
+        realm = lab.nat_behind(realm, &external, home_router()).1;
+    }
+    lab.socket(realm, "192.168.1.10:40000")
+}
+
+#[tokio::test(start_paused = true)]
+async fn query_observation_and_delivery_reach_the_32nd_realm() {
+    let lab = Lab::new(1);
+    let observer = lab.socket(lab.internet, "198.51.100.1:1000");
+    let client = nested_client(&lab, 32);
+    let peer = observer.local_addr();
+    let external = addr("203.0.113.1:40000");
+    assert_eq!(client.external_address(peer), Ok(external));
+
+    let client = client.into_bound();
+    let mut source = client.external_address_source(peer).expect("a source");
+    assert_eq!(
+        now_or_never(source.next_change()),
+        Some(Ok(ExternalAddressChange::Observed {
+            local: client.local,
+            external
+        }))
+    );
+    let link = client.connect(peer).await.expect("a link");
+    send_on(&link, b"x").await;
+    assert_eq!(received(&observer).source, external);
+}
+
+#[tokio::test(start_paused = true)]
+async fn query_observation_and_delivery_stop_before_the_33rd_realm() {
+    let lab = Lab::new(1);
+    let observer = lab.socket(lab.internet, "198.51.100.1:1000");
+    let client = nested_client(&lab, 33);
+    let peer = observer.local_addr();
+    assert_eq!(
+        client.external_address(peer),
+        Err(ExternalAddressError::ObserverUnreachable { observer: peer })
+    );
+
+    let client = client.into_bound();
+    let mut source = client.external_address_source(peer).expect("a source");
+    let link = client.connect(peer).await.expect("a link");
+    send_on(&link, b"x").await;
+    assert_silent(&observer);
+    assert_eq!(
+        last_outcome(&lab.net),
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
+    // Even after the datagram made every mapping, the observer is too far away.
+    assert!(now_or_never(source.next_change()).is_none());
 }

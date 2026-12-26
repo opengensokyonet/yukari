@@ -10,6 +10,7 @@ use snafu::ResultExt;
 
 use super::State;
 use crate::{
+    gateway::GatewayState,
     host::HostId,
     realm::{RealmAddress, RealmId},
     socket::{ExternalAddressError, external_address_error},
@@ -79,6 +80,32 @@ impl State {
         self.gateways.iter().position(|g| g.inner == realm)
     }
 
+    /// Count the starting realm and the observer's realm. Only cross a
+    /// gateway if the next realm is still within the limit.
+    fn walk_to_observer<E>(
+        &mut self,
+        mut realm: RealmId,
+        observer: IpAddr,
+        unreachable: E,
+        mut cross: impl FnMut(&mut GatewayState) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for visited in 1..=MAX_HOPS {
+            if self.resolve(realm, observer).is_some() {
+                return Ok(());
+            }
+            if visited == MAX_HOPS {
+                break;
+            }
+            let Some(index) = self.uplink_of(realm) else {
+                break;
+            };
+            let gateway = &mut self.gateways[index];
+            cross(gateway)?;
+            realm = gateway.outer;
+        }
+        Err(unreachable)
+    }
+
     /// The source address that a datagram from `source` to `destination`
     /// would have in the realm where `destination` is found, making or
     /// refreshing what the gateways on the way hold as sending it would, all
@@ -92,23 +119,21 @@ impl State {
         source: SocketAddr,
         destination: SocketAddr,
     ) -> Result<SocketAddr, ExternalAddressError> {
-        let mut realm = origin.realm;
         let mut source = source;
-        loop {
-            if self.resolve(realm, destination.ip()).is_some() {
-                return Ok(source);
-            }
-            let index = self
-                .uplink_of(realm)
-                .ok_or(ExternalAddressError::ObserverUnreachable {
-                    observer: destination,
-                })?;
-            let gateway = &mut self.gateways[index];
-            source = gateway
-                .outbound(source, destination, now)
-                .context(external_address_error::OutboundSnafu)?;
-            realm = gateway.outer;
-        }
+        self.walk_to_observer(
+            origin.realm,
+            destination.ip(),
+            ExternalAddressError::ObserverUnreachable {
+                observer: destination,
+            },
+            |gateway| {
+                source = gateway
+                    .outbound(source, destination, now)
+                    .context(external_address_error::OutboundSnafu)?;
+                Ok(())
+            },
+        )?;
+        Ok(source)
     }
 
     /// What `probe` would give, without making or refreshing anything: the
@@ -123,25 +148,20 @@ impl State {
         source: SocketAddr,
         destination: SocketAddr,
     ) -> Option<Mapped> {
-        let mut realm = origin.realm;
         let mut source = source;
         let mut valid_until: Option<Duration> = None;
-        for _ in 0..MAX_HOPS {
-            if self.resolve(realm, destination.ip()).is_some() {
-                return Some(Mapped {
-                    address: source,
-                    valid_until,
-                });
-            }
-            let index = self.uplink_of(realm)?;
-            let gateway = &mut self.gateways[index];
-            let held = gateway.held_outbound(source, destination, now)?;
+        self.walk_to_observer(origin.realm, destination.ip(), (), |gateway| {
+            let held = gateway.held_outbound(source, destination, now).ok_or(())?;
             source = held.source;
             valid_until =
                 Some(valid_until.map_or(held.valid_until, |until| until.min(held.valid_until)));
-            realm = gateway.outer;
-        }
-        None
+            Ok(())
+        })
+        .ok()?;
+        Some(Mapped {
+            address: source,
+            valid_until,
+        })
     }
 }
 
