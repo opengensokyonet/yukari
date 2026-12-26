@@ -59,7 +59,23 @@ impl<I: Ord + Copy> BackoffState<I> {
 }
 
 fn compute_backoff(initial: Duration, max: Duration, failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(31);
-    let factor = 1u32 << shift;
-    initial.checked_mul(factor).unwrap_or(max).min(max)
+    let mut delay = initial;
+    for _ in 1..failures {
+        if delay >= max {
+            return max;
+        }
+        delay = delay.saturating_mul(2);
+    }
+    delay.min(max)
+}
+
+#[test]
+fn backoff_doubles_past_31_shifts_until_capped() {
+    let delay =
+        |failures| compute_backoff(Duration::from_nanos(1), Duration::from_secs(10), failures);
+    assert_eq!(delay(32), Duration::from_nanos(2_147_483_648));
+    assert_eq!(delay(33), Duration::from_nanos(4_294_967_296));
+    assert_eq!(delay(34), Duration::from_nanos(8_589_934_592));
+    assert_eq!(delay(35), Duration::from_secs(10));
+    assert_eq!(delay(u32::MAX), Duration::from_secs(10));
 }
