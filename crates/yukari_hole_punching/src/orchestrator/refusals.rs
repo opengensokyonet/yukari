@@ -69,25 +69,34 @@ impl<I: Ord + Copy> Refusals<I> {
     }
 
     /// The first usable choice of `locals` whose pair with `entity` does not
-    /// have to wait.
+    /// have to wait. The search starts after `failed_local`, from where the last
+    /// attempt failed, and comes back to it last.
     pub(super) fn choose_local<T>(
         &self,
         entity: SocketAddr,
         now: I,
         locals: &[LocalSocketInfo],
+        failed_local: Option<SocketAddr>,
         mut usable: impl FnMut(&LocalSocketInfo) -> Option<T>,
     ) -> Option<T> {
         let refusal = |local| self.pairs.get(&AddressPair { entity, local });
-        let mut choices = locals
+        let start = locals
             .iter()
+            .position(|info| Some(info.local) == failed_local)
+            .map_or(0, |index| index + 1);
+        let (tried, next) = locals.split_at(start);
+        let mut choices = next
+            .iter()
+            .chain(tried)
             .filter(|info| refusal(info.local).is_none_or(|state| !state.is_waiting(now)))
             .filter_map(|info| Some((info.local, usable(info)?)));
         let (local, first) = choices.next()?;
-        // A pair refused before does not cancel, once its wait is over, the
-        // request under way from another local end.
-        let connecting = self
-            .connecting
-            .filter(|pair| pair.entity == entity && refusal(local).is_some());
+        // The first choice after a failure depends on the list, and a pair
+        // refused before is a choice again once its wait is over. Neither
+        // cancels the request under way from another local end.
+        let connecting = self.connecting.filter(|pair| {
+            pair.entity == entity && (failed_local.is_some() || refusal(local).is_some())
+        });
         let under_way = connecting
             .and_then(|pair| choices.find(|(local, _)| *local == pair.local))
             .map(|(_, choice)| choice);

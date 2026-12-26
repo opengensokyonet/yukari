@@ -12,6 +12,17 @@ const HANDSHAKE: &str = "198.51.100.1:443";
 const PREFERRED: &str = "198.51.100.2:443";
 const INITIAL: &str = "192.0.2.1:50000";
 const SECOND: &str = "192.0.2.2:50001";
+/// A local end from which no link can be had.
+const UNREACHABLE: &str = "192.0.2.3:50002";
+
+/// How the links that the host gets differ from those requested.
+#[derive(Clone, Copy, Default)]
+struct Links {
+    /// How long a link from [`SECOND`] takes.
+    second_delay: Duration,
+    /// Links from [`INITIAL`] lead to [`HANDSHAKE`] whatever the peer.
+    initial_misdirected: bool,
+}
 
 struct Attempt {
     at: Instant,
@@ -29,11 +40,10 @@ struct Preferring {
 impl Preferring {
     /// The client's orchestrator chooses among `locals`, in that order.
     async fn start(locals: &'static [&'static str]) -> Self {
-        Self::start_with_slow_second(locals, Duration::ZERO).await
+        Self::start_with(locals, Links::default()).await
     }
 
-    /// [`Self::start`] with links from [`SECOND`] that take `delay` to get.
-    async fn start_with_slow_second(locals: &'static [&'static str], delay: Duration) -> Self {
+    async fn start_with(locals: &'static [&'static str], links: Links) -> Self {
         let preferred = addr(PREFERRED);
         let SocketAddr::V4(offered) = preferred else {
             panic!("fixture uses IPv4 addresses");
@@ -104,17 +114,27 @@ impl Preferring {
                         local,
                         peer,
                     });
+                    let reachable = local != addr(UNREACHABLE);
                     let (handle, delay) = if local == addr(SECOND) {
-                        (Rc::clone(&second), delay)
+                        (Rc::clone(&second), links.second_delay)
                     } else {
                         (Rc::clone(&initial), Duration::ZERO)
                     };
+                    let peer = if links.initial_misdirected && local == addr(INITIAL) {
+                        addr(HANDSHAKE)
+                    } else {
+                        peer
+                    };
                     async move {
                         tokio::time::sleep(delay).await;
+                        if !reachable {
+                            return Err(());
+                        }
                         handle
                             .connect_link(peer)
                             .await
                             .map(|outgoing| outgoing.link().clone())
+                            .map_err(drop)
                     }
                 },
             )));
@@ -185,12 +205,41 @@ fn client_pairs_with_the_preferred_address_from_its_second_local_end_at_once() {
     });
 }
 
+/// No link can be had from the first, or the connection refuses its link.
+#[test]
+fn client_tries_its_second_local_end_after_the_first_failed() {
+    run(async {
+        const LOCALS: [&[&str]; 2] = [&[UNREACHABLE, SECOND], &[INITIAL, SECOND]];
+        for locals in LOCALS {
+            let links = Links {
+                initial_misdirected: true,
+                ..Links::default()
+            };
+            let client = Preferring::start_with(locals, links).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(client.locals(), [addr(locals[0]), addr(SECOND)]);
+            assert_eq!(client.gaps(), [2]);
+            within(
+                "a path to the preferred address",
+                client.watching.client_conn.path_validated(PathId::new(1)),
+            )
+            .await
+            .unwrap();
+
+            client.watching.finish().await;
+        }
+    });
+}
+
 /// The wait of the refused pair ends before the link arrives.
 #[test]
 fn client_keeps_a_slow_request_from_its_second_local_end() {
     run(async {
-        let delay = OrchestratorConfig::standard().retry_backoff_initial() * 2;
-        let client = Preferring::start_with_slow_second(&[INITIAL, SECOND], delay).await;
+        let links = Links {
+            second_delay: OrchestratorConfig::standard().retry_backoff_initial() * 2,
+            ..Links::default()
+        };
+        let client = Preferring::start_with(&[INITIAL, SECOND], links).await;
         within(
             "a path to the preferred address",
             client.watching.client_conn.path_validated(PathId::new(1)),

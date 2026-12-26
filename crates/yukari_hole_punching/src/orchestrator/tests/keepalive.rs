@@ -7,7 +7,12 @@ fn keepalive_precedes_pair_selection_when_quota_refills_at_the_same_instant() {
     let clock = TestClock::default();
     let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
     let path = PathId::new(1);
-    orch.on_pair_started(path, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
+    orch.on_pair_started(
+        path,
+        LOCAL,
+        "8.8.8.8:443".parse().unwrap(),
+        TestInstant::ZERO,
+    );
     orch.on_path_validated(path, TestInstant::ZERO);
 
     let mut candidates = CandidateTable::new(max_candidates());
@@ -49,7 +54,12 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
     let pairing = ClientPairingCore::new();
     let pid = PathId::new(1);
 
-    orch.on_pair_started(pid, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
+    orch.on_pair_started(
+        pid,
+        LOCAL,
+        "8.8.8.8:443".parse().unwrap(),
+        TestInstant::ZERO,
+    );
     orch.on_path_validated(pid, TestInstant::ZERO);
     assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(10)));
 
@@ -187,7 +197,12 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
     let pairing = ClientPairingCore::new();
     let pid = PathId::new(1);
 
-    orch.on_pair_started(pid, "8.8.8.8:443".parse().unwrap(), TestInstant::ZERO);
+    orch.on_pair_started(
+        pid,
+        LOCAL,
+        "8.8.8.8:443".parse().unwrap(),
+        TestInstant::ZERO,
+    );
     orch.on_path_validated(pid, TestInstant::ZERO);
 
     assert_eq!(
@@ -275,13 +290,16 @@ fn duplicate_on_path_validated_preserves_entity_addr() {
     let pairing = ClientPairingCore::new();
     let pid = PathId::new(1);
 
-    orch.on_pair_started(pid, entity, TestInstant::ZERO);
+    orch.on_pair_started(pid, LOCAL, entity, TestInstant::ZERO);
     orch.on_path_validated(pid, TestInstant::from_secs(1));
     // Redundant validation event for an already active path must preserve entity_addr.
     orch.on_path_validated(pid, TestInstant::from_secs(2));
 
     assert_eq!(
-        orch.active_paths.get(&pid).and_then(|a| a.entity_addr),
+        orch.active_paths
+            .get(&pid)
+            .and_then(|a| a.pair)
+            .map(|pair| pair.entity),
         Some(entity)
     );
     assert!(

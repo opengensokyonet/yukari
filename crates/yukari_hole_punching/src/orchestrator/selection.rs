@@ -61,14 +61,7 @@ where
             if !filter.is_allowed(entry.address) {
                 continue;
             }
-            if self.probing_paths.values().any(|&a| a == entry.address) {
-                continue;
-            }
-            if self
-                .active_paths
-                .values()
-                .any(|p| p.entity_addr == Some(entry.address))
-            {
+            if self.has_path_to(entry.address) {
                 continue;
             }
             if self.refusals.is_forbidden(entry.address) {
@@ -77,25 +70,23 @@ where
             if pairing.is_withdrawn_blocked(entry.address, entry.generation) {
                 continue;
             }
-            if self
-                .backoffs
-                .get(&entry.address)
-                .is_some_and(|backoff| backoff.is_waiting(now))
-            {
+            let backoff = self.backoffs.get(&entry.address);
+            if backoff.is_some_and(|backoff| backoff.wait.is_waiting(now)) {
                 continue;
             }
+            let failed_local = backoff.map(|backoff| backoff.failed_local);
 
-            let chosen = self
-                .refusals
-                .choose_local(entry.address, now, locals, |info| {
-                    select_pair_addresses(
-                        entry.address,
-                        info.local,
-                        &info.external_observations,
-                        &filter,
-                    )
-                    .map(|addresses| (addresses, info.local))
-                });
+            let chosen =
+                self.refusals
+                    .choose_local(entry.address, now, locals, failed_local, |info| {
+                        select_pair_addresses(
+                            entry.address,
+                            info.local,
+                            &info.external_observations,
+                            &filter,
+                        )
+                        .map(|addresses| (addresses, info.local))
+                    });
             let Some((addresses, local)) = chosen else {
                 continue;
             };

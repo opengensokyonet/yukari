@@ -214,17 +214,24 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
 
 /// Drive pairing with host-selected local addresses, including new bindings.
 ///
-/// `local_addresses` fills an empty list in preference order and returns a
-/// wait for the next list change. Subscribe with the read so changes before
-/// the first poll are retained. For a fixed list return [`core::future::pending`].
-/// Updating this list only triggers reselection. Report real network changes
-/// separately through `network_changes` as these can replenish quota.
+/// `local_addresses` fills an empty list in preference order, each address
+/// once, and returns a wait for the next list change. Subscribe with the read
+/// so changes before the first poll are retained. For a fixed list return
+/// [`core::future::pending`]. Updating this list only triggers reselection.
+/// Report real network changes separately through `network_changes` as these
+/// can replenish quota.
 /// `external_lookup` supplies observations for each local address independently.
 ///
 /// Both callbacks run outside connection loans. The host must arrange for
 /// replies on returned links to reach this connection and keep the selected
 /// local end consistent with its external observations. A changed selection
 /// cancels the outstanding request. A mismatched link follows failure backoff.
+///
+/// After a failed attempt at a candidate and its backoff, the next attempt is
+/// from the next usable local address in the list, and from the first again
+/// after the last. A path that is lost after its validation counts as a failed
+/// attempt. Otherwise validation starts over from the first, as does a network
+/// change.
 ///
 /// The connection can refuse a selected address (RFC 10069 §2.2). The next
 /// local address is tried at once when the peer address is a preferred
@@ -454,9 +461,12 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             } = pair;
             let Some(link) = link else {
                 if !with_client_clock(&handle, |clock, now| {
-                    orchestrator.on_pair_start_failed_with(addresses.entity(), now, |at, by| {
-                        clock.checked_add(at, by)
-                    });
+                    orchestrator.on_pair_start_failed_with(
+                        local,
+                        addresses.entity(),
+                        now,
+                        |at, by| clock.checked_add(at, by),
+                    );
                 }) {
                     return;
                 }
@@ -482,7 +492,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             match outcome {
                 PairOutcome::Closed => return,
                 PairOutcome::Started(path) => {
-                    orchestrator.started_from(path.path_id(), local, path.entity());
+                    orchestrator.started(path.path_id(), local, path.entity());
                     paths.insert(path.path_id(), path);
                     continue 'refresh;
                 }
@@ -528,6 +538,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 PairOutcome::Failed => {
                     if !with_client_clock(&handle, |clock, now| {
                         orchestrator.on_pair_start_failed_with(
+                            local,
                             addresses.entity(),
                             now,
                             |at, by| clock.checked_add(at, by),

@@ -40,8 +40,8 @@ use target_waits::TargetWaits;
 /// the client's `max_candidate_addresses` limit and are always retained so
 /// backing off cannot be defeated into a tight retry loop. Matches
 /// [`yukari_connection::pairing::DEFAULT_MAX_WITHDRAWN_BLOCKS`] (1024), capping
-/// memory for stale rotated addresses (~64–96 KiB for the
-/// `BTreeMap<SocketAddr, BackoffState<I>>`, ~64–96 B per entry including map
+/// memory for stale rotated addresses (~96–128 KiB for the
+/// `BTreeMap<SocketAddr, CandidateBackoff<I>>`, ~96–128 B per entry including map
 /// node overhead) if a hostile server cycles addresses within the backoff
 /// window while local path starts fail quickly without consuming probe quota.
 const MAX_RETAINED_REMOVED_BACKOFFS: usize = 1024;
@@ -73,7 +73,8 @@ pub enum ClientOrchestratorAction {
     ///
     /// The caller is responsible for allocating a `PathId`, calling
     /// [`ClientPairingCore::begin_pair`], and feeding back
-    /// [`ClientOrchestrator::on_pair_started`].
+    /// [`ClientOrchestrator::on_pair_started`] or
+    /// [`ClientOrchestrator::on_pair_start_failed`].
     StartPair {
         /// Selected entity and client socket addresses.
         addresses: PairAddresses,
@@ -98,9 +99,18 @@ pub enum ClientOrchestratorAction {
     },
 }
 
+/// The backoff of a candidate after a pairing with it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CandidateBackoff<I> {
+    wait: BackoffState<I>,
+    /// The local end of the last failure. The next attempt starts after it in
+    /// the host's order.
+    failed_local: SocketAddr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ActiveDirectPath<I> {
-    entity_addr: Option<SocketAddr>,
+    pair: Option<AddressPair>,
     last_new_ack_at: I,
     last_ping_sent_at: Option<I>,
 }
@@ -117,10 +127,10 @@ pub struct ClientOrchestrator<I> {
     config: OrchestratorConfig,
     debounce_until: Option<I>,
     quota_wait_until: Option<I>,
-    backoffs: BTreeMap<SocketAddr, BackoffState<I>>,
+    backoffs: BTreeMap<SocketAddr, CandidateBackoff<I>>,
     refusals: Refusals<I>,
     target_waits: TargetWaits<I>,
-    probing_paths: BTreeMap<PathId, SocketAddr>,
+    probing_paths: BTreeMap<PathId, AddressPair>,
     active_paths: BTreeMap<PathId, ActiveDirectPath<I>>,
 }
 
@@ -167,28 +177,33 @@ where
         self.debounce_until = checked_add(now, self.config.network_change_debounce());
     }
 
-    /// Records that pairing on `path_id` toward `entity_addr` was started.
-    pub fn on_pair_started(&mut self, path_id: PathId, entity_addr: SocketAddr, _now: I) {
-        self.started(path_id, entity_addr);
-    }
-
-    pub(crate) fn started(&mut self, path_id: PathId, entity_addr: SocketAddr) {
-        self.probing_paths.insert(path_id, entity_addr);
-        if let Some(backoff) = self.backoffs.get_mut(&entity_addr) {
-            backoff.deadline_armed = false;
-        }
-    }
-
-    /// Records that pairing on `path_id` was started from `local`, from where
-    /// the connection no longer refuses it.
-    pub(crate) fn started_from(
+    /// Records that pairing on `path_id` was started.
+    ///
+    /// `local` is this client's own address and `entity_addr` the candidate of
+    /// the peer: `local` and `addresses.entity()` of the
+    /// [`StartPair`](ClientOrchestratorAction::StartPair). If the path fails,
+    /// the next attempt at this candidate is from the local end after `local`.
+    pub fn on_pair_started(
         &mut self,
         path_id: PathId,
         local: SocketAddr,
         entity_addr: SocketAddr,
+        _now: I,
     ) {
+        self.started(path_id, local, entity_addr);
+    }
+
+    pub(crate) fn started(&mut self, path_id: PathId, local: SocketAddr, entity_addr: SocketAddr) {
+        // The connection no longer refuses this pair.
         self.refusals.pair_started(local, entity_addr);
-        self.started(path_id, entity_addr);
+        let pair = AddressPair {
+            entity: entity_addr,
+            local,
+        };
+        self.probing_paths.insert(path_id, pair);
+        if let Some(backoff) = self.backoffs.get_mut(&entity_addr) {
+            backoff.wait.deadline_armed = false;
+        }
     }
 
     /// Names the pair of the link request under way, if any, for the next
@@ -227,18 +242,18 @@ where
     pub fn on_path_validated(&mut self, path_id: PathId, now: I) {
         // Validation can lift the limit on other addresses of the same target.
         self.target_waits.clear();
-        let entity_addr = self.probing_paths.remove(&path_id).or_else(|| {
+        let pair = self.probing_paths.remove(&path_id).or_else(|| {
             self.active_paths
                 .get(&path_id)
-                .and_then(|active| active.entity_addr)
+                .and_then(|active| active.pair)
         });
-        if let Some(addr) = entity_addr {
-            self.backoffs.remove(&addr);
+        if let Some(pair) = pair {
+            self.backoffs.remove(&pair.entity);
         }
         self.active_paths.insert(
             path_id,
             ActiveDirectPath {
-                entity_addr,
+                pair,
                 last_new_ack_at: now,
                 last_ping_sent_at: None,
             },
@@ -263,23 +278,39 @@ where
         self.active_paths.remove(&path_id);
     }
 
-    /// Records that starting a pair attempt toward `entity_addr` failed before
-    /// a path could be created, escalating exponential retry backoff so failed
+    /// Records that starting a pair attempt failed before a path could be
+    /// created, escalating exponential retry backoff of the candidate so failed
     /// starts do not tight-loop.
-    pub fn on_pair_start_failed<C>(&mut self, clock: &C, entity_addr: SocketAddr, now: I)
-    where
+    ///
+    /// `local` is this client's own address and `entity_addr` the candidate of
+    /// the peer: `local` and `addresses.entity()` of the
+    /// [`StartPair`](ClientOrchestratorAction::StartPair). The attempt after the
+    /// wait is from the next usable local end after `local` in the list given to
+    /// [`Self::poll_actions`], and from the first again after the last.
+    pub fn on_pair_start_failed<C>(
+        &mut self,
+        clock: &C,
+        local: SocketAddr,
+        entity_addr: SocketAddr,
+        now: I,
+    ) where
         C: MonotonicClock<Instant = I>,
     {
-        self.on_pair_start_failed_with(entity_addr, now, |at, by| clock.checked_add(at, by));
+        self.on_pair_start_failed_with(local, entity_addr, now, |at, by| clock.checked_add(at, by));
     }
 
     pub(crate) fn on_pair_start_failed_with(
         &mut self,
+        local: SocketAddr,
         entity_addr: SocketAddr,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        self.record_backoff_with(entity_addr, now, checked_add);
+        let pair = AddressPair {
+            entity: entity_addr,
+            local,
+        };
+        self.record_backoff_with(pair, now, checked_add);
     }
 
     /// Records that executing a pair attempt was blocked by probe quota,
@@ -332,19 +363,35 @@ where
         }
     }
 
+    /// Whether a path to `entity_addr` is being probed or in use.
+    fn has_path_to(&self, entity_addr: SocketAddr) -> bool {
+        let active = self.active_paths.values().filter_map(|path| path.pair);
+        self.probing_paths
+            .values()
+            .copied()
+            .chain(active)
+            .any(|pair| pair.entity == entity_addr)
+    }
+
     fn record_backoff_with(
         &mut self,
-        entity_addr: SocketAddr,
+        pair: AddressPair,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let backoff = BackoffState::after_failure(
-            self.backoffs.get(&entity_addr),
+        let wait = BackoffState::after_failure(
+            self.backoffs.get(&pair.entity).map(|backoff| &backoff.wait),
             &self.config,
             now,
             checked_add,
         );
-        self.backoffs.insert(entity_addr, backoff);
+        self.backoffs.insert(
+            pair.entity,
+            CandidateBackoff {
+                wait,
+                failed_local: pair.local,
+            },
+        );
     }
 
     /// Records failure or abandonment of `path_id`.
@@ -373,16 +420,16 @@ where
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let probing_addr = self.probing_paths.remove(&path_id);
-        let active_addr = self
+        let probing = self.probing_paths.remove(&path_id);
+        let active = self
             .active_paths
             .remove(&path_id)
-            .and_then(|active| active.entity_addr);
+            .and_then(|active| active.pair);
 
-        if let Some(entity_addr) = probing_addr.or(active_addr)
+        if let Some(pair) = probing.or(active)
             && error != Some(CANDIDATE_ADDRESS_WITHDRAWN)
         {
-            self.record_backoff_with(entity_addr, now, checked_add);
+            self.record_backoff_with(pair, now, checked_add);
         }
     }
 
@@ -404,6 +451,8 @@ where
     /// ([`YukariArgs::address_filter`](yukari_connection::YukariArgs::address_filter)),
     /// which selects the candidate and client addresses allowed to start a
     /// pair; the orchestrator keeps no copy of it.
+    ///
+    /// `locals` is in order of preference and has each local address once.
     #[allow(
         clippy::too_many_arguments,
         reason = "the mechanism's state is passed in pieces, as it is held"
@@ -541,15 +590,15 @@ where
         }
         for path_id in abandoned {
             if let Some(active) = self.active_paths.remove(&path_id)
-                && let Some(entity_addr) = active.entity_addr
+                && let Some(pair) = active.pair
             {
-                self.record_backoff_with(entity_addr, now, &mut checked_add);
+                self.record_backoff_with(pair, now, &mut checked_add);
             }
         }
 
         // 3. Disarm any backoff deadlines that have arrived.
         for backoff in self.backoffs.values_mut() {
-            backoff.disarm_if_due(now);
+            backoff.wait.disarm_if_due(now);
         }
         self.refusals.disarm_due(now);
 
@@ -564,6 +613,7 @@ where
         self.target_waits.retain_waiting(now, &candidate_addrs);
         self.backoffs.retain(|addr, backoff| {
             let expired = backoff
+                .wait
                 .retry_after
                 .is_none_or(|retry_after| now >= retry_after);
             !expired || candidate_addrs.contains(addr)
@@ -581,7 +631,7 @@ where
                 .backoffs
                 .iter()
                 .filter(|(addr, _)| !candidate_addrs.contains(addr))
-                .map(|(&addr, backoff)| (backoff.retry_after, addr))
+                .map(|(&addr, backoff)| (backoff.wait.retry_after, addr))
                 .collect();
             removed.select_nth_unstable(excess);
             for &(_, addr) in &removed[..excess] {
@@ -600,7 +650,7 @@ where
             } else {
                 self.backoffs
                     .get(&entry.address)
-                    .and_then(|b| b.retry_after)
+                    .and_then(|b| b.wait.retry_after)
             };
             (
                 retry,
@@ -662,14 +712,9 @@ where
         let backoffs = self
             .backoffs
             .iter()
-            .filter_map(|(&addr, backoff)| Some((addr, backoff.armed_deadline()?)));
+            .filter_map(|(&addr, backoff)| Some((addr, backoff.wait.armed_deadline()?)));
         for (addr, retry_after) in backoffs.chain(self.refusals.armed_deadlines()) {
-            if self.probing_paths.values().any(|&a| a == addr)
-                || self
-                    .active_paths
-                    .values()
-                    .any(|p| p.entity_addr == Some(addr))
-            {
+            if self.has_path_to(addr) {
                 continue;
             }
             earliest = min_opt(earliest, retry_after);

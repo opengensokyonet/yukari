@@ -75,7 +75,7 @@ fn all_1025_active_candidates_stay_backed_off_without_busy_loop() {
         let Some(ClientOrchestratorAction::StartPair { addresses, .. }) = actions.first() else {
             panic!("expected StartPair on attempt {attempt}, got {actions:?}");
         };
-        orch.on_pair_start_failed(&clock, addresses.entity(), now);
+        orch.on_pair_start_failed(&clock, LOCAL, addresses.entity(), now);
     }
 
     // All 1025 candidates are still in the candidate table and backed off:
@@ -106,14 +106,14 @@ fn removed_backoffs_are_bounded_without_evicting_active_candidates() {
 
     let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
     // Active candidate fails first at t=0 (expires at 2000ms).
-    orch.on_pair_start_failed(&clock, active_addr, TestInstant::ZERO);
+    orch.on_pair_start_failed(&clock, LOCAL, active_addr, TestInstant::ZERO);
 
     // 1500 distinct non-candidate addresses fail within the backoff window
     // (t=1ms..=1500ms -> retry_after 2001ms..=3500ms).
     let removed_total = MAX_RETAINED_REMOVED_BACKOFFS + 476;
     for idx in 1..=removed_total {
         let now = TestInstant::from_millis(u64::try_from(idx).unwrap());
-        orch.on_pair_start_failed(&clock, test_addr(idx), now);
+        orch.on_pair_start_failed(&clock, LOCAL, test_addr(idx), now);
     }
 
     let now = TestInstant::from_millis(u64::try_from(removed_total).unwrap());
@@ -157,9 +157,9 @@ fn overflowed_backoffs_stay_for_active_candidates_and_prune_for_removed_ones() {
         .unwrap();
 
     let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
-    orch.on_pair_start_failed(&clock, active_addr, now);
+    orch.on_pair_start_failed(&clock, LOCAL, active_addr, now);
     for idx in 1..=(MAX_RETAINED_REMOVED_BACKOFFS + 76) {
-        orch.on_pair_start_failed(&clock, test_addr(idx), now);
+        orch.on_pair_start_failed(&clock, LOCAL, test_addr(idx), now);
     }
 
     let actions = sequential_poll(&mut orch, &clock, now, &candidates);

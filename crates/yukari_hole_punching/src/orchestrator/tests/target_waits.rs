@@ -21,6 +21,8 @@ use crate::{
     test_support::{TestClock, TestInstant},
 };
 
+use super::LOCAL;
+
 const COOLED_HOST: &str = "198.51.100.99";
 
 fn snapshot(now: TestInstant, available_bytes: u64) -> ProbeQuotaSnapshot<TestInstant> {
@@ -117,7 +119,7 @@ fn refused_target_waits_alone_without_a_predicted_cooldown() {
         );
         requested.push(entity);
         if entity == healthy {
-            orch.on_pair_started(PathId::new(1), healthy, now);
+            orch.on_pair_started(PathId::new(1), LOCAL, healthy, now);
         } else {
             refuse(&mut orch, entity, Duration::from_secs(15), full(now));
         }
@@ -176,7 +178,7 @@ fn validation_and_local_network_change_end_the_wait_of_a_refused_target() {
     assert_eq!(select(&mut orch, &candidates, full(now)), None);
     // A validated path may have lifted the limit of any target.
     let sibling = format!("{COOLED_HOST}:40002").parse().unwrap();
-    orch.on_pair_started(PathId::new(1), sibling, now);
+    orch.on_pair_started(PathId::new(1), LOCAL, sibling, now);
     orch.on_path_validated(PathId::new(1), now);
     assert_eq!(select(&mut orch, &candidates, full(now)), Some(address));
 

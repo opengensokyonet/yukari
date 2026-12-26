@@ -109,6 +109,93 @@ impl Client {
 }
 
 #[test]
+fn a_failed_start_yields_to_the_next_local_end_after_its_wait() {
+    let mut client = Client::new(&[OTHER]);
+    let other = address(OTHER);
+    let at = TestInstant::from_secs;
+    for (from, now, wait) in [(1, 0, 2), (2, 2, 4), (3, 6, 8), (1, 14, 16)] {
+        assert_eq!(client.choices(&[1, 2, 3], at(now)), [(local(from), other)]);
+        client
+            .orch
+            .on_pair_start_failed(&client.clock, local(from), other, at(now));
+        assert!(client.choices(&[1, 2, 3], at(now)).is_empty());
+        assert_eq!(client.deadline(), Some(at(now + wait)));
+    }
+}
+
+#[test]
+fn a_failed_path_yields_to_the_next_local_end_after_its_wait() {
+    let mut client = Client::new(&[OTHER]);
+    let other = address(OTHER);
+    let at = TestInstant::from_secs;
+    for (path, from, now) in [(1, 1, 0), (2, 2, 2), (3, 1, 6)] {
+        assert_eq!(client.choices(&[1, 2], at(now)), [(local(from), other)]);
+        let path = PathId::new(path);
+        client
+            .orch
+            .on_pair_started(path, local(from), other, at(now));
+        client
+            .orch
+            .on_path_failed_or_abandoned(&client.clock, path, None, at(now));
+    }
+}
+
+#[test]
+fn the_search_starts_over_without_the_failed_local_end_or_its_failure() {
+    let mut client = Client::new(&[OTHER]);
+    let other = address(OTHER);
+    let at = TestInstant::from_secs;
+    client
+        .orch
+        .on_pair_start_failed(&client.clock, local(2), other, at(0));
+    assert_eq!(client.choices(&[1, 2, 3], at(2)), [(local(3), other)]);
+    assert_eq!(client.choices(&[1, 3], at(2)), [(local(1), other)]);
+
+    let path = PathId::new(1);
+    client.orch.on_pair_started(path, local(3), other, at(2));
+    client.orch.on_path_validated(path, at(2));
+    client.orch.on_path_retired(path);
+    assert_eq!(client.choices(&[1, 2, 3], at(2)), [(local(1), other)]);
+}
+
+#[test]
+fn a_changed_list_keeps_the_request_after_a_failure() {
+    let other = address(OTHER);
+    let at = TestInstant::from_secs;
+    // The failed local end leaves the list, or a new one follows it.
+    for (listed, under_way, changed) in [(&[1, 2, 3][..], 3, &[1, 3][..]), (&[1, 2], 1, &[1, 2, 3])]
+    {
+        let mut client = Client::new(&[OTHER]);
+        client
+            .orch
+            .on_pair_start_failed(&client.clock, local(2), other, at(0));
+        assert_eq!(client.choices(listed, at(2)), [(local(under_way), other)]);
+        client.orch.set_connecting(Some(AddressPair {
+            entity: other,
+            local: local(under_way),
+        }));
+        assert_eq!(client.choices(changed, at(2)), [(local(under_way), other)]);
+
+        // Without a request the choice is made anew.
+        client.orch.set_connecting(None);
+        assert_ne!(client.choices(changed, at(2)), [(local(under_way), other)]);
+    }
+}
+
+#[test]
+fn a_refused_local_end_is_passed_over_after_a_failure() {
+    let mut client = Client::new(&[PREFERRED]);
+    let preferred = address(PREFERRED);
+    let at = TestInstant::from_secs;
+    client.migration_required(1, PREFERRED, at(1));
+    client
+        .orch
+        .on_pair_start_failed(&client.clock, local(2), preferred, at(0));
+    assert_eq!(client.choices(&[1, 2], at(2)), [(local(2), preferred)]);
+    assert_eq!(client.choices(&[1, 2], at(3)), [(local(1), preferred)]);
+}
+
+#[test]
 fn a_refused_pair_yields_to_the_next_local_end_until_its_wait_is_over() {
     let mut client = Client::new(&[PREFERRED]);
     let preferred = address(PREFERRED);
@@ -150,7 +237,7 @@ fn a_refused_pair_does_not_wake_while_its_candidate_has_a_path() {
     let mut client = Client::new(&[PREFERRED]);
     let path = PathId::new(1);
     client.migration_required(1, PREFERRED, at(0));
-    client.orch.started_from(path, local(2), address(PREFERRED));
+    client.orch.started(path, local(2), address(PREFERRED));
     assert!(client.choices(&[1, 2], at(0)).is_empty());
     assert_eq!(client.deadline(), None);
 
@@ -167,7 +254,7 @@ fn starting_a_refused_pair_forgets_the_refusal() {
     let path = PathId::new(1);
     client.migration_required(1, PREFERRED, at(0));
     client.migration_required(2, PREFERRED, at(0));
-    client.orch.started_from(path, local(1), address(PREFERRED));
+    client.orch.started(path, local(1), address(PREFERRED));
     assert_eq!(client.orch.refusals.pair_count(), 1);
 
     client.orch.on_path_retired(path);
@@ -186,7 +273,7 @@ fn a_network_change_forgets_refused_pairs_but_not_the_handshake_address() {
     let mut client = Client::new(&[HANDSHAKE, PREFERRED]);
     client
         .orch
-        .on_pair_start_failed(&client.clock, address(HANDSHAKE), at(0));
+        .on_pair_start_failed(&client.clock, local(1), address(HANDSHAKE), at(0));
     client
         .orch
         .on_handshake_address_forbidden(address(HANDSHAKE));
@@ -300,7 +387,7 @@ fn a_refused_pair_and_a_limited_target_end_apart() {
     // A validated path ends the wait of the target only.
     client
         .orch
-        .started_from(PathId::new(1), local(2), address(OTHER));
+        .started(PathId::new(1), local(2), address(OTHER));
     client.orch.on_path_validated(PathId::new(1), at(1));
     assert_eq!(client.orch.refusals.pair_count(), 1);
     assert_eq!(
@@ -312,7 +399,7 @@ fn a_refused_pair_and_a_limited_target_end_apart() {
     client.target_limited(PREFERRED, wait, at(1));
     client
         .orch
-        .started_from(PathId::new(2), local(1), address(PREFERRED));
+        .started(PathId::new(2), local(1), address(PREFERRED));
     client.orch.on_path_retired(PathId::new(2));
     assert_eq!(client.orch.refusals.pair_count(), 0);
     assert!(client.choices(&[1, 2], at(1)).is_empty());
