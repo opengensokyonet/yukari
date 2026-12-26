@@ -134,3 +134,11 @@ pub async fn received_on(link: &TestLink) -> Vec<u8> {
         .expect("the link receives");
     datagram.payload()[..].to_vec()
 }
+
+pub(super) fn with_flowinfo(address: SocketAddr, flowinfo: u32) -> SocketAddr {
+    let SocketAddr::V6(mut v6) = address else {
+        panic!("expected an IPv6 address");
+    };
+    v6.set_flowinfo(flowinfo);
+    SocketAddr::V6(v6)
+}

@@ -23,6 +23,7 @@ pub use self::{
     link::{SocketLink, SocketLinkRecv, SocketLinkSendError},
 };
 use crate::{
+    endpoint_key,
     network::State,
     socket::{AddressRemovedError, Socket},
     wait::Step,
@@ -148,7 +149,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         self.socket.network().with(|network| {
             let mut state = lock(&self.state);
             self.pump(network, &mut state)?;
-            let link = match state.links.get(&peer).and_then(Weak::upgrade) {
+            let link = match state.links.get(&endpoint_key(peer)).and_then(Weak::upgrade) {
                 Some(link) => link,
                 None => self.new_link(&mut state, peer),
             };
@@ -166,7 +167,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         state: &mut BindingState,
         peer: SocketAddr,
     ) -> Option<Arc<LinkShared>> {
-        if let Some(link) = state.links.get(&peer).and_then(Weak::upgrade) {
+        if let Some(link) = state.links.get(&endpoint_key(peer)).and_then(Weak::upgrade) {
             return Some(link);
         }
         if state.unaccepted.len() >= SOCKET_LINK_ACCEPT_BACKLOG {
@@ -185,7 +186,9 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
             conclusion: core::sync::atomic::AtomicUsize::new(sakuya_link::MIN_DATAGRAM_SIZE),
         });
         state.links.retain(|_, link| link.strong_count() > 0);
-        state.links.insert(peer, Arc::downgrade(&link));
+        state
+            .links
+            .insert(endpoint_key(peer), Arc::downgrade(&link));
         link
     }
 }

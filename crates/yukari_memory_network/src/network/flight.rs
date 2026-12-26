@@ -32,6 +32,7 @@ use super::{
     route::{MAX_HOPS, Target},
 };
 use crate::{
+    endpoint_key,
     fate::{DatagramFate, DatagramOutcome, DropCause},
     gateway::{InboundRefusal, OutboundError},
     host::HostId,
@@ -282,7 +283,10 @@ impl State {
     /// The datagram comes to what listens at its destination in `realm`: a
     /// socket gets it, a forwarder sends it on.
     fn reach_host(&mut self, at: Duration, flight: &Flight, realm: RealmId) {
-        let Some(entry) = self.ports.get_mut(&(realm, flight.destination)) else {
+        let Some(entry) = self
+            .ports
+            .get_mut(&(realm, endpoint_key(flight.destination)))
+        else {
             // The listener may have gone away while the datagram was in flight.
             self.drop_flight(flight, DropCause::NoRoute);
             return;
@@ -313,7 +317,7 @@ impl State {
     /// The forwarder at the destination of `flight` sends its datagram on to
     /// `destination`, a datagram of its own with a fate of its own.
     fn forward(&mut self, at: Duration, flight: &Flight, from: Origin, destination: SocketAddr) {
-        let source = flight.destination;
+        let source = endpoint_key(flight.destination);
         if flight.forwards >= MAX_FORWARDS {
             let sent = Flight {
                 sent_at: at,

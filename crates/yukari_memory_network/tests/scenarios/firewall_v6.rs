@@ -148,3 +148,16 @@ async fn an_ipv4_destination_is_refused_by_an_ipv6_socket() {
         yukari_memory_network::SendError::DestinationVersionMismatch { .. }
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_flowinfo_does_not_select_a_firewall_pinhole_or_permit() {
+    let Dual { client, server, .. } = dual();
+    client
+        .send_to(b"out", with_flowinfo(server.local_addr(), 42))
+        .expect("sent");
+    assert_eq!(received(&server).source, client.local_addr());
+    server
+        .send_to(b"in", with_flowinfo(client.local_addr(), 7))
+        .expect("sent");
+    assert_eq!(received(&client).payload, &b"in"[..]);
+}

@@ -25,6 +25,7 @@ pub use self::{
     mapping::{MappingBehavior, PortAssignment},
 };
 use crate::{
+    endpoint_key,
     impairment::AttachmentState,
     random::{Place, SplitMix64},
     realm::{IpVersion, RealmId},
@@ -249,6 +250,7 @@ impl GatewayState {
         self.purge(now);
         match self.behavior.translation {
             Translation::None => {
+                let destination = endpoint_key(destination);
                 match self.table.find_by_internal(source) {
                     Some(binding) => binding.touch(destination, now),
                     None => {
@@ -342,7 +344,7 @@ impl GatewayState {
         self.purge(now);
         let (binding, missing) = match self.behavior.translation {
             Translation::None => (
-                self.table.find_by_internal(destination),
+                self.table.find_by_internal(endpoint_key(destination)),
                 InboundRefusal::Filtered,
             ),
             Translation::Nat44 { .. } => (
@@ -357,6 +359,9 @@ impl GatewayState {
         if self.behavior.refresh == MappingRefresh::OutboundAndInbound {
             binding.refresh(self.behavior.filtering, source, now);
         }
-        Ok(binding.internal)
+        Ok(match self.behavior.translation {
+            Translation::None => destination,
+            Translation::Nat44 { .. } => binding.internal,
+        })
     }
 }

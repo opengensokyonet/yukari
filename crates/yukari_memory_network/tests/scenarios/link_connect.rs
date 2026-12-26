@@ -114,3 +114,21 @@ async fn a_peer_of_another_ip_version_is_refused() {
         }
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_flowinfo_does_not_split_a_link_or_its_replies() {
+    let lab = Lab::new(1);
+    let realm = lab.net.add_realm(IpVersion::V6);
+    let client = link_binding(&lab, realm, "[2001:db8::1]:1000");
+    let server = lab.socket(realm, "[2001:db8::2]:1000");
+    let peer = with_flowinfo(server.local_addr(), 42);
+    let link = client.connect(peer).await.expect("a link");
+    let again = client.connect(server.local_addr()).await.expect("a link");
+    assert_eq!(link.id(), again.id());
+    send_on(&link, b"hi").await;
+    assert_eq!(received(&server).source, client.local);
+    assert_eq!(lab.net.fates()[0].destination, peer);
+    server.send_to(b"reply", client.local).expect("sent");
+    assert_eq!(received_on(&link).await, b"reply");
+    assert!(now_or_never(client.accept()).is_none());
+}

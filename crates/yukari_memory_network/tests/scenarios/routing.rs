@@ -1,6 +1,6 @@
 //! Where datagrams go in the public network.
 
-use yukari_memory_network::{DatagramOutcome, DropCause};
+use yukari_memory_network::{DatagramOutcome, DropCause, IpVersion};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -63,4 +63,43 @@ async fn datagrams_are_received_in_the_order_they_are_due() {
     }
     let order: Vec<u8> = (0..3).map(|_| received(&b).payload[0]).collect();
     assert_eq!(order, [0, 1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_flowinfo_is_recorded_but_does_not_select_the_listener() {
+    let lab = Lab::new(1);
+    let realm = lab.net.add_realm(IpVersion::V6);
+    let sender = lab.socket(realm, "[2001:db8::1]:1000");
+    let listener = lab.socket(realm, "[2001:db8::2]:1000");
+    for flowinfo in [0, 42] {
+        let destination = with_flowinfo(listener.local_addr(), flowinfo);
+        sender.send_to(b"x", destination).expect("sent");
+        assert_eq!(received(&listener).payload, &b"x"[..]);
+        let fate = *lab.net.fates().last().expect("a fate");
+        assert_eq!(fate.destination, destination);
+        assert_eq!(
+            fate.outcome,
+            DatagramOutcome::Delivered {
+                source_seen: sender.local_addr(),
+                destination_seen: destination,
+            }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_scope_id_still_distinguishes_listeners() {
+    let lab = Lab::new(1);
+    let realm = lab.net.add_realm(IpVersion::V6);
+    let sender = lab.socket(realm, "[fe80::1]:1000");
+    let listener = lab.socket(realm, "[fe80::2]:1000");
+    let scoped = addr("[fe80::2%3]:1000");
+    sender
+        .send_to(b"x", with_flowinfo(scoped, 42))
+        .expect("sent");
+    assert_silent(&listener);
+    assert_eq!(
+        last_outcome(&lab.net),
+        DatagramOutcome::Dropped(DropCause::NoRoute)
+    );
 }

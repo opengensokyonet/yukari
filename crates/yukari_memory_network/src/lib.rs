@@ -46,6 +46,8 @@
 //! outside realm have an [`Impairment`] and can go down; see
 //! [`Network::set_impairment`] and [`Network::set_connected`].
 
+use core::net::SocketAddr;
+
 mod external_address;
 mod fate;
 mod forwarder;
@@ -86,3 +88,12 @@ pub use self::{
         SocketLinkRecv, SocketLinkSendError,
     },
 };
+
+/// Ignore per-datagram IPv6 flow information when identifying an endpoint.
+/// Keep the scope ID when matching addresses.
+fn endpoint_key(mut address: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = &mut address {
+        v6.set_flowinfo(0);
+    }
+    address
+}
