@@ -39,7 +39,7 @@ fn single_target_cooldown_skips_candidate_and_arms_exact_wake_deadline() {
     target_retry_after.insert(victim, Duration::from_secs(15));
 
     let actions = orch.poll_actions_with(
-        &candidates,
+        || candidates.effective_candidates(),
         &ClientPairingCore::new(),
         PairBudget::Sequential(snapshot),
         &AddressFilterPolicy::default(),
@@ -81,7 +81,7 @@ fn cooled_down_target_does_not_block_other_targets() {
     target_retry_after.insert(victim, Duration::from_secs(12));
 
     let actions = orch.poll_actions_with(
-        &candidates,
+        || candidates.effective_candidates(),
         &ClientPairingCore::new(),
         PairBudget::Sequential(snapshot),
         &AddressFilterPolicy::default(),
@@ -126,7 +126,7 @@ fn target_cooldown_and_connection_bucket_deferral_pick_earliest_deadline() {
     target_retry_after.insert(victim, Duration::from_secs(15));
 
     let actions = orch.poll_actions_with(
-        &candidates,
+        || candidates.effective_candidates(),
         &ClientPairingCore::new(),
         PairBudget::Sequential(snapshot),
         &AddressFilterPolicy::default(),
@@ -140,7 +140,7 @@ fn target_cooldown_and_connection_bucket_deferral_pick_earliest_deadline() {
 
     // Clock overflow omits the deadline cleanly while still skipping the cooled-down target.
     let overflow_actions = orch.poll_actions_with(
-        &candidates,
+        || candidates.effective_candidates(),
         &ClientPairingCore::new(),
         PairBudget::Sequential(ProbeQuotaSnapshot {
             observed_at: now,

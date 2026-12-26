@@ -294,9 +294,10 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             if orchestrator.finish_network_change(guard.clock_now()) {
                 guard.refill_quota_on_network_change();
             }
-            let candidates = guard.candidates()?;
+            let candidates =
+                guard.with_candidates(|table| table.map(|t| t.effective_candidates()))?;
             let mut target_retry_after = BTreeMap::new();
-            for entry in candidates.effective_candidates() {
+            for entry in &candidates {
                 if let Some(wait) = guard.target_probe_retry_after(entry.address) {
                     target_retry_after.insert(entry.address, wait);
                 }
@@ -319,7 +320,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 orchestrator.on_new_ack(id, at);
             }
             actions = orchestrator.poll_actions_with(
-                &facts.candidates,
+                || facts.candidates,
                 &facts.pairing,
                 PairBudget::Sequential(facts.quota),
                 &facts.filter,
@@ -571,7 +572,7 @@ async fn yield_after_failure() {
 }
 
 struct ClientFacts<I> {
-    candidates: yukari_connection::candidate_table::CandidateTable,
+    candidates: Vec<yukari_connection::candidate_table::CandidateEntry>,
     pairing: yukari_connection::pairing::ClientPairingCore,
     filter: yukari_connection::policy::AddressFilterPolicy,
     quota: yukari_connection::capabilities::ProbeQuotaSnapshot<I>,

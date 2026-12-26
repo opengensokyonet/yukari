@@ -221,25 +221,29 @@ impl CandidateTable {
     /// maximum generation across all active slots for that address.
     pub fn effective_candidates(&self) -> Vec<CandidateEntry> {
         let mut by_addr: BTreeMap<SocketAddr, CandidateEntry> = BTreeMap::new();
-        for record in self.slots.values() {
-            let Some(entry) = record.entry else {
-                continue;
-            };
+        for entry in self.slots.values().filter_map(|slot| slot.entry) {
             by_addr
                 .entry(entry.address)
-                .and_modify(|best| {
-                    let max_generation = best.generation.max(entry.generation);
-                    if entry.reachability < best.reachability
-                        || (entry.reachability == best.reachability
-                            && entry.generation > best.generation)
-                    {
-                        *best = entry;
-                    }
-                    best.generation = max_generation;
-                })
+                .and_modify(|best| *best = merge_same_address(*best, entry))
                 .or_insert(entry);
         }
         by_addr.into_values().collect()
+    }
+
+    pub(crate) fn effective_candidate(&self, address: SocketAddr) -> Option<CandidateEntry> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.entry)
+            .filter(|entry| entry.address == address)
+            .reduce(merge_same_address)
+    }
+}
+
+fn merge_same_address(a: CandidateEntry, b: CandidateEntry) -> CandidateEntry {
+    CandidateEntry {
+        address: a.address,
+        reachability: a.reachability.min(b.reachability),
+        generation: a.generation.max(b.generation),
     }
 }
 
@@ -392,5 +396,36 @@ mod tests {
         assert_eq!(eff.len(), 1);
         assert_eq!(eff[0].reachability, Reachability::Open);
         assert_eq!(eff[0].generation, VarInt::from(7u8));
+    }
+
+    #[test]
+    fn single_address_matches_full_table_after_each_withdrawal() {
+        let addr = "93.184.216.34:443";
+        let other = "93.184.216.35:443";
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut table = CandidateTable::new(limit(4));
+            for frame in [
+                cand(Reachability::Punch, 0, 5, addr),
+                cand(Reachability::Open, 1, 2, addr),
+                cand(Reachability::Relay, 2, 1, addr),
+                cand(Reachability::Relay, 3, 9, other),
+            ] {
+                table.apply_candidate(&frame).unwrap();
+            }
+            let check = |table: &CandidateTable| {
+                let all = table.effective_candidates();
+                for address in [addr, other].map(|s| s.parse().unwrap()) {
+                    assert_eq!(
+                        table.effective_candidate(address),
+                        all.iter().find(|entry| entry.address == address).copied()
+                    );
+                }
+            };
+            check(&table);
+            for index in order {
+                table.apply_withdraw(&withdraw(index, 6)).unwrap();
+                check(&table);
+            }
+        }
     }
 }

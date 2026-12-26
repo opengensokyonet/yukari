@@ -48,7 +48,7 @@ fn select(
 ) -> Option<SocketAddr> {
     let clock = TestClock::default();
     orch.poll_actions_with(
-        candidates,
+        || candidates.effective_candidates(),
         &ClientPairingCore::new(),
         PairBudget::Sequential(quota),
         &AddressFilterPolicy::default(),
@@ -224,7 +224,7 @@ fn a_target_that_has_to_wait_does_not_cancel_the_request_under_way() {
     });
     let select = |orch: &mut ClientOrchestrator<TestInstant>, predicted: &BTreeMap<_, _>| {
         orch.poll_actions_with(
-            &candidates,
+            || candidates.effective_candidates(),
             &ClientPairingCore::new(),
             PairBudget::Sequential(full(now)),
             &AddressFilterPolicy::default(),

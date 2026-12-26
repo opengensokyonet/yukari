@@ -16,7 +16,7 @@ use yukari_wire::frame::pair_path::PairAddresses;
 use yukari_wire::reachability::Reachability;
 
 use crate::policy::OrchestratorConfig;
-use yukari_connection::candidate_table::CandidateTable;
+use yukari_connection::candidate_table::{CandidateEntry, CandidateTable};
 use yukari_connection::capabilities::{PairedPath, PathAbandonment, ProbeQuotaSnapshot};
 use yukari_connection::pairing::ClientPairingCore;
 use yukari_connection::policy::AddressFilterPolicy;
@@ -481,7 +481,7 @@ where
         };
         let no_target_cooldowns = BTreeMap::new();
         self.poll_actions_with(
-            candidates,
+            || candidates.effective_candidates(),
             pairing,
             PairBudget::Batch(budget),
             address_filter,
@@ -550,7 +550,7 @@ where
     )]
     pub(crate) fn poll_actions_with(
         &mut self,
-        candidates: &CandidateTable,
+        effective_candidates: impl FnOnce() -> Vec<CandidateEntry>,
         pairing: &ClientPairingCore,
         budget: PairBudget<I>,
         address_filter: &AddressFilterPolicy,
@@ -608,7 +608,7 @@ where
             return actions;
         }
 
-        let mut sorted = candidates.effective_candidates();
+        let mut sorted = effective_candidates();
         let candidate_addrs: BTreeSet<SocketAddr> = sorted.iter().map(|e| e.address).collect();
         self.target_waits.retain_waiting(now, &candidate_addrs);
         self.backoffs.retain(|addr, backoff| {

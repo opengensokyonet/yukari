@@ -115,12 +115,7 @@ where
             address: addresses.client(),
         });
     }
-    let Some(entry) = client
-        .candidates
-        .effective_candidates()
-        .into_iter()
-        .find(|entry| entry.address == addresses.entity())
-    else {
+    let Some(entry) = client.candidates.effective_candidate(addresses.entity()) else {
         return Err(BeginPairAndProbeError::CandidateNotFound {
             address: addresses.entity(),
         });

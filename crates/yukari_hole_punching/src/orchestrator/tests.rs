@@ -778,7 +778,7 @@ fn sequential_choices_share_one_charge_and_skip_unrepresentable_retries() {
     let no_target_cooldowns = std::collections::BTreeMap::new();
     let select = |orch: &mut ClientOrchestrator<_>, budget| {
         orch.poll_actions_with(
-            &candidates,
+            || candidates.effective_candidates(),
             &ClientPairingCore::new(),
             budget,
             &AddressFilterPolicy::default(),
