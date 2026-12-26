@@ -33,6 +33,8 @@ use crate::orchestrator::{
 };
 use crate::policy::OrchestratorConfig;
 
+type PairNeeds<S> = Cap<YukariClientPairCap<ChoicesOf<S>, ProtocolOf<S>>>;
+
 enum Negotiation {
     Enabled,
     Disabled,
@@ -434,7 +436,14 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 connecting = Some(pair);
                 continue 'refresh;
             }
-            let link = match pair.request {
+            let PairLink {
+                addresses,
+                local,
+                reachability,
+                generation,
+                ..
+            } = pair;
+            let outcome = match pair.request {
                 LinkRequest::Connecting(mut request) => {
                     pair.request = match wait_for_client_work(request.as_mut(), changes).await {
                         ControlFlow::Break(()) => LinkRequest::Connecting(request),
@@ -446,38 +455,8 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     connecting = Some(pair);
                     continue 'refresh;
                 }
-                LinkRequest::Connected(link)
-                    if link.id().local.as_socket_addr() == Some(pair.local) =>
-                {
-                    Some(link)
-                }
-                LinkRequest::Connected(_) | LinkRequest::Failed => None,
-            };
-            let PairLink {
-                addresses,
-                local,
-                reachability,
-                generation,
-                ..
-            } = pair;
-            let Some(link) = link else {
-                if !with_client_clock(&handle, |clock, now| {
-                    orchestrator.on_pair_start_failed_with(
-                        local,
-                        addresses.entity(),
-                        now,
-                        |at, by| clock.checked_add(at, by),
-                    );
-                }) {
-                    return;
-                }
-                yield_after_failure().await;
-                continue 'refresh;
-            };
-
-            let outcome = handle
-                .lend_connection::<Cap<YukariClientPairCap<ChoicesOf<S>, ProtocolOf<S>>>, (), _>(
-                    |loan| match loan {
+                LinkRequest::Connected(link) if link.id().local.as_socket_addr() == Some(local) => {
+                    handle.lend_connection::<PairNeeds<S>, (), _>(|loan| match loan {
                         ConnectionLoan::Ended(_) => PairOutcome::Closed,
                         ConnectionLoan::Live(guard) => DriverOf::<S>::begin_pair_and_track(
                             guard,
@@ -487,8 +466,10 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                             generation,
                         )
                         .into(),
-                    },
-                );
+                    })
+                }
+                LinkRequest::Connected(_) | LinkRequest::Failed => PairOutcome::Failed,
+            };
 
             match outcome {
                 PairOutcome::Closed => return,
@@ -514,10 +495,11 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }) {
                         return;
                     }
-                    yield_after_failure().await;
-                    continue 'refresh;
                 }
-                PairOutcome::Blocked => actions.clear(),
+                PairOutcome::Blocked => {
+                    actions.clear();
+                    continue;
+                }
                 PairOutcome::HandshakeAddressForbidden => {
                     orchestrator.on_handshake_address_forbidden(addresses.entity());
                     continue 'refresh;
@@ -533,8 +515,6 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }) {
                         return;
                     }
-                    yield_after_failure().await;
-                    continue 'refresh;
                 }
                 PairOutcome::Failed => {
                     if !with_client_clock(&handle, |clock, now| {
@@ -547,11 +527,11 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     }) {
                         return;
                     }
-                    yield_after_failure().await;
-                    continue 'refresh;
                 }
-                PairOutcome::Skipped => {}
+                PairOutcome::Skipped => continue,
             }
+            yield_after_failure().await;
+            continue 'refresh;
         }
     }
 }
