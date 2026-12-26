@@ -203,65 +203,65 @@ impl State {
 
     fn make(&mut self, at: Duration, event: Event) {
         let Event { mut flight, hop } = event;
-        let len = flight.payload.len();
-        match hop {
-            Hop::Sent { host, realm } => match self.cross_host(host, realm, len) {
-                Ok(delay) => {
-                    let hop = Hop::EnteredRealm { realm };
-                    self.schedule(at.saturating_add(delay), flight, hop);
-                }
-                Err(reason) => self.drop_flight(&flight, reason),
-            },
-            Hop::EnteredRealm { realm } => self.enter_realm(at, flight, realm),
+        let step = match hop {
+            Hop::Sent { host, realm } => self
+                .cross_host(host, realm, flight.payload.len())
+                .map(|delay| (delay, Hop::EnteredRealm { realm })),
+            Hop::EnteredRealm { realm } => self.enter_realm(&mut flight, realm),
             Hop::ReachedGatewayFromInside { gateway } => {
-                let state = &mut self.gateways[gateway];
-                match state.outbound(flight.source, flight.destination, at) {
-                    Ok(source) => {
-                        flight.source = source;
-                        if state.translates() && flight.destination.ip() == state.external_ip {
-                            // a loop through the gateway: it stays inside
-                            // and does not cross the connection outside
-                            let hop = Hop::ReachedGatewayFromOutside { gateway };
-                            self.schedule(at, flight, hop);
-                        } else {
-                            let outer = state.outer;
-                            match state.uplink.cross(len) {
-                                Ok(delay) => {
-                                    let hop = Hop::EnteredRealm { realm: outer };
-                                    self.schedule(at.saturating_add(delay), flight, hop);
-                                }
-                                Err(reason) => self.drop_flight(&flight, reason),
-                            }
-                        }
-                    }
-                    Err(error) => self.drop_flight(&flight, error.into()),
-                }
+                self.gateway_outbound(at, &mut flight, gateway)
             }
             Hop::ReachedGatewayFromOutside { gateway } => {
-                let state = &mut self.gateways[gateway];
-                match state.inbound(flight.source, flight.destination, at) {
-                    Ok(destination) => {
-                        flight.destination = destination;
-                        let hop = Hop::EnteredRealm { realm: state.inner };
-                        self.schedule(at, flight, hop);
-                    }
-                    Err(refusal) => self.drop_flight(&flight, refusal.into()),
-                }
+                self.gateway_inbound(at, &mut flight, gateway)
             }
-            Hop::ReachedHost { realm } => self.reach_host(at, &flight, realm),
+            Hop::ReachedHost { realm } => return self.reach_host(at, &flight, realm),
+        };
+        match step {
+            Ok((delay, hop)) => self.schedule(at.saturating_add(delay), flight, hop),
+            Err(reason) => self.drop_flight(&flight, reason),
         }
+    }
+
+    fn gateway_outbound(
+        &mut self,
+        at: Duration,
+        flight: &mut Flight,
+        gateway: usize,
+    ) -> Result<(Duration, Hop), DropCause> {
+        let state = &mut self.gateways[gateway];
+        flight.source = state.outbound(flight.source, flight.destination, at)?;
+        if state.translates() && flight.destination.ip() == state.external_ip {
+            // Queue the return at the same time, without crossing the uplink.
+            return Ok((Duration::ZERO, Hop::ReachedGatewayFromOutside { gateway }));
+        }
+        let delay = state.uplink.cross(flight.payload.len())?;
+        Ok((delay, Hop::EnteredRealm { realm: state.outer }))
+    }
+
+    fn gateway_inbound(
+        &mut self,
+        at: Duration,
+        flight: &mut Flight,
+        gateway: usize,
+    ) -> Result<(Duration, Hop), DropCause> {
+        let state = &mut self.gateways[gateway];
+        flight.destination = state.inbound(flight.source, flight.destination, at)?;
+        Ok((Duration::ZERO, Hop::EnteredRealm { realm: state.inner }))
     }
 
     /// The datagram in `realm` goes on toward its destination, across the
     /// connection of the host or the gateway that is the next step.
-    fn enter_realm(&mut self, at: Duration, mut flight: Flight, realm: RealmId) {
+    fn enter_realm(
+        &mut self,
+        flight: &mut Flight,
+        realm: RealmId,
+    ) -> Result<(Duration, Hop), DropCause> {
         let len = flight.payload.len();
         flight.realms += 1;
         if flight.realms > MAX_HOPS {
-            self.drop_flight(&flight, DropCause::NoRoute);
-            return;
+            return Err(DropCause::NoRoute);
         }
-        let step = match self.resolve(realm, flight.destination.ip()) {
+        match self.resolve(realm, flight.destination.ip()) {
             Some(Target::Host(host)) => self
                 .cross_host(host, realm, len)
                 .map(|delay| (delay, Hop::ReachedHost { realm })),
@@ -276,10 +276,6 @@ impl State {
                 Some(gateway) => Ok((Duration::ZERO, Hop::ReachedGatewayFromInside { gateway })),
                 None => Err(DropCause::NoRoute),
             },
-        };
-        match step {
-            Ok((delay, hop)) => self.schedule(at.saturating_add(delay), flight, hop),
-            Err(reason) => self.drop_flight(&flight, reason),
         }
     }
 

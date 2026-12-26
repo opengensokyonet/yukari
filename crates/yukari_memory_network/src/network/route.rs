@@ -6,11 +6,13 @@ use core::{
     time::Duration,
 };
 
+use snafu::ResultExt;
+
 use super::State;
 use crate::{
     host::HostId,
     realm::{RealmAddress, RealmId},
-    socket::ExternalAddressError,
+    socket::{ExternalAddressError, external_address_error},
 };
 
 /// How many realms a datagram, or a look at its way, may pass before it
@@ -104,7 +106,7 @@ impl State {
             let gateway = &mut self.gateways[index];
             source = gateway
                 .outbound(source, destination, now)
-                .map_err(|error| ExternalAddressError::Outbound { source: error })?;
+                .context(external_address_error::OutboundSnafu)?;
             realm = gateway.outer;
         }
     }
