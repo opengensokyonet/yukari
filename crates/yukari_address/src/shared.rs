@@ -134,9 +134,13 @@ impl<L: Link> SharedAddressTable<L> {
     /// Creates a new shared address table, returning its paired writer and
     /// reader handles.
     ///
-    /// The table stays open as long as at least one [`SharedAddressWriter`] or
-    /// [`SourceRegistration`] remains alive. Once all writers and source
-    /// registrations are dropped, pending and future waiters resolve to `None`.
+    /// Dropping the last [`SharedAddressWriter`] ends local network updates.
+    /// Remaining [`SourceRegistration`] handles can still update external
+    /// observations and published candidates until the last one is dropped.
+    ///
+    /// At each layer, a wait returns the latest version if it is newer than
+    /// `seen`, even after that layer closes. It returns `None` only once the
+    /// layer has closed and the reader has caught up.
     pub fn new() -> Self {
         let shared = Arc::new(SharedAddressInner {
             state: Mutex::new(SharedAddressState {
@@ -175,9 +179,13 @@ impl<L: Link> Default for SharedAddressTable<L> {
 /// Creates a new shared address table, returning its [`SharedAddressTable`]
 /// writer and reader handle pair.
 ///
-/// The table stays open as long as at least one [`SharedAddressWriter`] or
-/// [`SourceRegistration`] remains alive. Once all writers and source
-/// registrations are dropped, pending and future waiters resolve to `None`.
+/// Dropping the last [`SharedAddressWriter`] ends local network updates.
+/// Remaining [`SourceRegistration`] handles can still update external
+/// observations and published candidates until the last one is dropped.
+///
+/// At each layer, a wait returns the latest version if it is newer than
+/// `seen`, even after that layer closes. It returns `None` only once the
+/// layer has closed and the reader has caught up.
 pub fn shared_address_table<L: Link>() -> SharedAddressTable<L> {
     SharedAddressTable::new()
 }
