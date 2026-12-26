@@ -132,10 +132,19 @@ impl PublishedSnapshot {
     }
 }
 
-enum PublisherStep {
+enum NegotiationStep {
     Stop,
     Wait(ObserverChanged),
     Publish(u64),
+}
+
+enum PublicationStep<Sleep> {
+    Stop,
+    Reread,
+    Wait {
+        observer: ObserverChanged,
+        sleep: Option<Sleep>,
+    },
 }
 
 // Another task can report a network change and spend the new balance
@@ -247,18 +256,18 @@ pub async fn drive_entity_publisher<S, AL, P>(
     loop {
         let step = with_open_entity(&handle, |guard, _| match guard.negotiation() {
             Some(NegotiationState::Enabled { .. }) => {
-                PublisherStep::Publish(guard.observer_epoch())
+                NegotiationStep::Publish(guard.observer_epoch())
             }
-            Some(NegotiationState::Disabled) => PublisherStep::Stop,
-            None => PublisherStep::Wait(guard.observer_changed()),
+            Some(NegotiationState::Disabled) => NegotiationStep::Stop,
+            None => NegotiationStep::Wait(guard.observer_changed()),
         });
         let epoch = match step {
-            None | Some(PublisherStep::Stop) => return,
-            Some(PublisherStep::Wait(wait)) => {
+            None | Some(NegotiationStep::Stop) => return,
+            Some(NegotiationStep::Wait(wait)) => {
                 wait.await;
                 continue;
             }
-            Some(PublisherStep::Publish(epoch)) => epoch,
+            Some(NegotiationStep::Publish(epoch)) => epoch,
         };
         let network = network_changes.network_epoch();
         let PublishedSnapshot {
@@ -267,9 +276,9 @@ pub async fn drive_entity_publisher<S, AL, P>(
         } = PublishedSnapshot::collect::<AL>(&published_addresses);
         // Reading an external source may allow the connection to advance.
         // Recheck, synchronize and subscribe in the same loan.
-        let Some(Some(wait)) = with_open_entity(&handle, |guard, clock| {
+        let step = with_open_entity(&handle, |guard, clock| {
             if guard.observer_epoch() != epoch {
-                return Some(None);
+                return PublicationStep::Reread;
             }
             if previous_network
                 .replace(network)
@@ -278,31 +287,41 @@ pub async fn drive_entity_publisher<S, AL, P>(
                 guard.refill_quota_on_network_change();
                 shortfall = None;
             }
+            let Some(quota) = guard.probe_quota() else {
+                return PublicationStep::Stop;
+            };
+            let Some(quota_epoch) = guard.probe_quota_epoch() else {
+                return PublicationStep::Stop;
+            };
             let deadline = publication_deadline(
                 &mut shortfall,
-                guard.probe_quota()?,
-                guard.probe_quota_epoch()?,
+                quota,
+                quota_epoch,
                 withdrawal_delay,
                 &mut desired,
                 |at, by| clock.checked_add(at, by),
             );
-            guard.sync_desired(&desired).ok()?;
-            Some(Some((
-                guard.observer_changed(),
-                deadline.map(|at| clock.sleep_until(at)),
-            )))
-        }) else {
-            return;
-        };
+            if guard.sync_desired(&desired).is_err() {
+                return PublicationStep::Stop;
+            }
+            PublicationStep::Wait {
+                observer: guard.observer_changed(),
+                sleep: deadline.map(|at| clock.sleep_until(at)),
+            }
+        });
         drop(desired);
-        if let Some((observer, sleep)) = wait {
-            wait_for_change(
-                observer,
-                published_addresses.wait_published_change(version),
-                network_changes.wait_network_change(network),
-                sleep,
-            )
-            .await;
+        match step {
+            None | Some(PublicationStep::Stop) => return,
+            Some(PublicationStep::Reread) => continue,
+            Some(PublicationStep::Wait { observer, sleep }) => {
+                wait_for_change(
+                    observer,
+                    published_addresses.wait_published_change(version),
+                    network_changes.wait_network_change(network),
+                    sleep,
+                )
+                .await;
+            }
         }
     }
 }
