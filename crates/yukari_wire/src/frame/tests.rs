@@ -539,3 +539,19 @@ fn frame_properties_unclaimed_slot_07_and_mixed_packet_stream() {
     ));
     assert!(frames.next().is_none());
 }
+
+#[test]
+fn frame_type_checks_the_full_value_before_narrowing() {
+    for offset in 0..=u8::MAX {
+        let value = codepoint(offset);
+        assert_eq!(
+            FrameTypeValue::of(value).is_some(),
+            Part::FRAME_TYPE_VALUES.contains(value)
+        );
+        for raw in [value.get() - 256, value.get() + 256] {
+            let other = VarInt::new(raw).unwrap();
+            assert_eq!(FrameTypeValue::of(other), None);
+            assert!(!Part::FRAME_TYPE_VALUES.contains(other));
+        }
+    }
+}

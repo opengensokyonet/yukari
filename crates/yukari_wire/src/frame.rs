@@ -173,13 +173,12 @@ impl FrameTypeValue {
         let Some(offset) = value.get().checked_sub(codepoint(0x00).get()) else {
             return None;
         };
-        if offset <= type_value::WITHDRAW_CANDIDATE_ADDRESS as u64
-            || (offset >= type_value::PAIR_PATH_V4 as u64
-                && offset <= type_value::REQUEST_PAIRING_REQUIRED as u64)
-        {
-            Some(Self(value))
-        } else {
-            None
+        if offset > type_value::REQUEST_PAIRING_REQUIRED as u64 {
+            return None;
+        }
+        match kind_from_offset(offset as u8) {
+            Some(_) => Some(Self(value)),
+            None => None,
         }
     }
 
@@ -196,18 +195,26 @@ impl FrameTypeValue {
 
     /// The [`FrameType`] announced by this Frame Type value.
     pub const fn kind(self) -> FrameType {
-        match self.offset() {
-            type_value::CANDIDATE_ADDRESS_BASE..=type_value::CANDIDATE_ADDRESS_MAX => {
-                FrameType::CandidateAddress
-            }
-            type_value::WITHDRAW_CANDIDATE_ADDRESS => FrameType::WithdrawCandidateAddress,
-            type_value::PAIR_PATH_V4 | type_value::PAIR_PATH_V6 => FrameType::PairPath,
-            type_value::REQUEST_PAIRING_OPTIONAL | type_value::REQUEST_PAIRING_REQUIRED => {
-                FrameType::RequestPairing
-            }
-            _ => unreachable!(),
+        // Only offsets recognized by kind_from_offset can construct Self.
+        match kind_from_offset(self.offset()) {
+            Some(kind) => kind,
+            None => unreachable!(),
         }
     }
+}
+
+const fn kind_from_offset(offset: u8) -> Option<FrameType> {
+    Some(match offset {
+        type_value::CANDIDATE_ADDRESS_BASE..=type_value::CANDIDATE_ADDRESS_MAX => {
+            FrameType::CandidateAddress
+        }
+        type_value::WITHDRAW_CANDIDATE_ADDRESS => FrameType::WithdrawCandidateAddress,
+        type_value::PAIR_PATH_V4 | type_value::PAIR_PATH_V6 => FrameType::PairPath,
+        type_value::REQUEST_PAIRING_OPTIONAL | type_value::REQUEST_PAIRING_REQUIRED => {
+            FrameType::RequestPairing
+        }
+        _ => return None,
+    })
 }
 
 impl From<FrameTypeValue> for VarInt {

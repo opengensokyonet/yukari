@@ -32,7 +32,9 @@ pub mod frame;
 pub mod reachability;
 pub mod transport_parameter;
 
-use frame::{Frame, FrameType, FrameTypeValue, codec::ReadFieldsError, codec::read_fields};
+use frame::{
+    Frame, FrameType, FrameTypeValue, codec::ReadFieldsError, codec::read_fields, type_value,
+};
 use transport_parameter::MaxCandidateAddresses;
 
 /// Current Yukari wire format version (`0`).
@@ -75,8 +77,14 @@ impl FrameSetPart for Part {
     type FieldsError = ReadFieldsError;
 
     const FRAME_TYPE_VALUES: &'static FrameTypeValues = &FrameTypeValues::new(&[
-        RangeInclusive::new(codepoint(0x00), codepoint(0x06)),
-        RangeInclusive::new(codepoint(0x08), codepoint(0x0b)),
+        RangeInclusive::new(
+            codepoint(type_value::CANDIDATE_ADDRESS_BASE),
+            codepoint(type_value::WITHDRAW_CANDIDATE_ADDRESS),
+        ),
+        RangeInclusive::new(
+            codepoint(type_value::PAIR_PATH_V4),
+            codepoint(type_value::REQUEST_PAIRING_REQUIRED),
+        ),
     ]);
 
     fn type_value_of(value: VarInt) -> Option<Self::TypeValue> {
