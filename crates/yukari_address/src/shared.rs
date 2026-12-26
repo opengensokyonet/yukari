@@ -320,16 +320,13 @@ impl<L: Link> Clone for SharedAddressWriter<L> {
 
 impl<L: Link> Drop for SharedAddressWriter<L> {
     fn drop(&mut self) {
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
+        self.shared.update(|state, wakers| {
             state.writer_count -= 1;
             if state.writer_count == 0 {
-                state.network_waiters.drain_into(&mut wakers);
+                state.network_waiters.drain_into(wakers);
             }
-            state.maybe_close_locked(&mut wakers);
-        }
-        wake_all(wakers);
+            state.maybe_close_locked(wakers);
+        });
     }
 }
 
@@ -347,15 +344,11 @@ impl<L: Link> SharedAddressWriter<L> {
     /// Does not modify external address observations or published candidate
     /// versions, and never wakes Layer 2 or Layer 3 waiters.
     pub fn notify_network_change(&self) -> u64 {
-        let mut wakers = Vec::new();
-        let epoch = {
-            let mut state = self.shared.lock_state();
+        self.shared.update(|state, wakers| {
             state.network_epoch += 1;
-            state.network_waiters.drain_into(&mut wakers);
+            state.network_waiters.drain_into(wakers);
             state.network_epoch
-        };
-        wake_all(wakers);
-        epoch
+        })
     }
 
     /// Registers a new isolated observation source, returning its handle.
@@ -377,25 +370,15 @@ impl<L: Link> SharedAddressWriter<L> {
     /// Replaces the set of registered relay candidate addresses.
     pub fn set_relay_addresses(&self, addresses: impl IntoIterator<Item = L::Peer>) {
         let relay_addresses: Vec<L::Peer> = addresses.into_iter().collect();
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
-            state.relay_addresses = relay_addresses;
-            state.recompute_published_locked(&mut wakers);
-        }
-        wake_all(wakers);
+        self.shared
+            .replace_addresses(|state| state.relay_addresses = relay_addresses);
     }
 
     /// Replaces the set of registered open candidate addresses.
     pub fn set_open_addresses(&self, addresses: impl IntoIterator<Item = OpenAddress<L>>) {
         let open_addresses: Vec<OpenAddress<L>> = addresses.into_iter().collect();
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
-            state.open_addresses = open_addresses;
-            state.recompute_published_locked(&mut wakers);
-        }
-        wake_all(wakers);
+        self.shared
+            .replace_addresses(|state| state.open_addresses = open_addresses);
     }
 
     /// Replaces the set of host-local hole-punching candidate addresses.
@@ -404,13 +387,8 @@ impl<L: Link> SharedAddressWriter<L> {
         addresses: impl IntoIterator<Item = LocalPunchAddress<L>>,
     ) {
         let local_punch_addresses: Vec<LocalPunchAddress<L>> = addresses.into_iter().collect();
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
-            state.local_punch_addresses = local_punch_addresses;
-            state.recompute_published_locked(&mut wakers);
-        }
-        wake_all(wakers);
+        self.shared
+            .replace_addresses(|state| state.local_punch_addresses = local_punch_addresses);
     }
 }
 
@@ -439,40 +417,31 @@ impl<L: Link> SourceRegistration<L> {
     /// incremented and their Layer 2 waiters woken. Updates Layer 3 only if the
     /// published candidate set changes. Never increments `network_epoch`.
     pub fn apply(&self, change: ExternalAddressChange<L>) {
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
+        self.shared.update(|state, wakers| {
             let Some(affected_local) = state.apply_source_change_locked(self.id, change) else {
                 return;
             };
-            state.recompute_local_locked(&affected_local, &mut wakers);
-            state.recompute_published_locked(&mut wakers);
-        }
-        wake_all(wakers);
+            state.recompute_local_locked(&affected_local, wakers);
+            state.recompute_published_locked(wakers);
+        });
     }
 
     /// Clears all observations previously reported by this source, waking any
     /// affected Layer 2 and Layer 3 waiters. Idempotent.
     pub fn clear(&self) {
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
-            state.clear_source_locked(self.id, false, &mut wakers);
-        }
-        wake_all(wakers);
+        self.shared.update(|state, wakers| {
+            state.clear_source_locked(self.id, false, wakers);
+        });
     }
 }
 
 impl<L: Link> Drop for SourceRegistration<L> {
     fn drop(&mut self) {
-        let mut wakers = Vec::new();
-        {
-            let mut state = self.shared.lock_state();
-            state.clear_source_locked(self.id, true, &mut wakers);
+        self.shared.update(|state, wakers| {
+            state.clear_source_locked(self.id, true, wakers);
             state.source_count -= 1;
-            state.maybe_close_locked(&mut wakers);
-        }
-        wake_all(wakers);
+            state.maybe_close_locked(wakers);
+        });
     }
 }
 
@@ -489,14 +458,9 @@ impl<L: Link> Future for NetworkChangeWait<'_, L> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        let mut state = this.shared.lock_state();
-        let version = state.network_epoch;
-        let closed = state.writer_count == 0;
-        poll_version_wait(
-            version,
+        this.shared.poll_change(
+            WaitTarget::Network,
             this.seen,
-            closed,
-            &mut state.network_waiters,
             &mut this.waiter_id,
             cx.waker(),
         )
@@ -506,7 +470,7 @@ impl<L: Link> Future for NetworkChangeWait<'_, L> {
 impl<L: Link> Drop for NetworkChangeWait<'_, L> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.lock_state().network_waiters.remove_id(id);
+            self.shared.cancel(WaitTarget::Network, id);
         }
     }
 }
@@ -525,51 +489,19 @@ impl<L: Link> Future for ExternalChangeWait<'_, L> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        let mut state = this.shared.lock_state();
-        let closed = state.closed;
-
-        let version = state.locals.get(this.local).map_or(0, |e| e.version);
-        if version > this.seen {
-            if let Some(id) = this.waiter_id.take()
-                && let Some(entry) = state.locals.get_mut(this.local)
-            {
-                entry.waiters.remove_id(id);
-            }
-            return Poll::Ready(Some(version));
-        }
-        if closed {
-            if let Some(id) = this.waiter_id.take()
-                && let Some(entry) = state.locals.get_mut(this.local)
-            {
-                entry.waiters.remove_id(id);
-                if entry.can_prune() {
-                    state.locals.remove(this.local);
-                }
-            }
-            return Poll::Ready(None);
-        }
-
-        let entry = match state.locals.get_mut(this.local) {
-            Some(entry) => entry,
-            None => state.locals.entry(this.local.clone()).or_default(),
-        };
-        entry
-            .waiters
-            .register_or_update(&mut this.waiter_id, cx.waker());
-        Poll::Pending
+        this.shared.poll_change(
+            WaitTarget::External(this.local),
+            this.seen,
+            &mut this.waiter_id,
+            cx.waker(),
+        )
     }
 }
 
 impl<L: Link> Drop for ExternalChangeWait<'_, L> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            let mut state = self.shared.lock_state();
-            if let Some(entry) = state.locals.get_mut(self.local) {
-                entry.waiters.remove_id(id);
-                if entry.can_prune() {
-                    state.locals.remove(self.local);
-                }
-            }
+            self.shared.cancel(WaitTarget::External(self.local), id);
         }
     }
 }
@@ -587,14 +519,9 @@ impl<L: Link> Future for PublishedChangeWait<'_, L> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        let mut state = this.shared.lock_state();
-        let version = state.published_version;
-        let closed = state.closed;
-        poll_version_wait(
-            version,
+        this.shared.poll_change(
+            WaitTarget::Published,
             this.seen,
-            closed,
-            &mut state.published_waiters,
             &mut this.waiter_id,
             cx.waker(),
         )
@@ -604,7 +531,7 @@ impl<L: Link> Future for PublishedChangeWait<'_, L> {
 impl<L: Link> Drop for PublishedChangeWait<'_, L> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.lock_state().published_waiters.remove_id(id);
+            self.shared.cancel(WaitTarget::Published, id);
         }
     }
 }
@@ -629,6 +556,56 @@ impl<L: Link> SharedAddressInner<L> {
         // without user callbacks, and `visit_*` callbacks are read-only.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn update<R>(
+        &self,
+        change: impl FnOnce(&mut SharedAddressState<L>, &mut Vec<Waker>) -> R,
+    ) -> R {
+        let mut wakers = Vec::new();
+        let result = change(&mut self.lock_state(), &mut wakers);
+        for waker in wakers {
+            waker.wake();
+        }
+        result
+    }
+
+    fn replace_addresses(&self, replace: impl FnOnce(&mut SharedAddressState<L>)) {
+        self.update(|state, wakers| {
+            replace(state);
+            state.recompute_published_locked(wakers);
+        });
+    }
+
+    fn poll_change(
+        &self,
+        target: WaitTarget<'_, L>,
+        seen: u64,
+        id: &mut Option<u64>,
+        waker: &Waker,
+    ) -> Poll<Option<u64>> {
+        // Even clone and drop can call back into the table.
+        let fresh = waker.clone();
+        let mut state = self.lock_state();
+        let poll = state.change_since(&target, seen);
+        let retired = match poll {
+            Poll::Ready(_) => id.take().and_then(|id| state.remove_waiter(target, id)),
+            Poll::Pending => state.waiters(target).register_or_update(id, fresh),
+        };
+        drop(state);
+        drop(retired);
+        poll
+    }
+
+    fn cancel(&self, target: WaitTarget<'_, L>, id: u64) {
+        let retired = self.lock_state().remove_waiter(target, id);
+        drop(retired);
+    }
+}
+
+enum WaitTarget<'a, L: Link> {
+    Network,
+    External(&'a L::Local),
+    Published,
 }
 
 struct SharedAddressState<L: Link> {
@@ -649,6 +626,53 @@ struct SharedAddressState<L: Link> {
 }
 
 impl<L: Link> SharedAddressState<L> {
+    fn change_since(&self, target: &WaitTarget<'_, L>, seen: u64) -> Poll<Option<u64>> {
+        let (version, closed) = match *target {
+            WaitTarget::Network => (self.network_epoch, self.writer_count == 0),
+            WaitTarget::External(local) => (
+                self.locals.get(local).map_or(0, |entry| entry.version),
+                self.closed,
+            ),
+            WaitTarget::Published => (self.published_version, self.closed),
+        };
+        if version > seen {
+            Poll::Ready(Some(version))
+        } else if closed {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn waiters(&mut self, target: WaitTarget<'_, L>) -> &mut WaiterTable {
+        match target {
+            WaitTarget::Network => &mut self.network_waiters,
+            WaitTarget::Published => &mut self.published_waiters,
+            WaitTarget::External(local) => {
+                let entry = match self.locals.get_mut(local) {
+                    Some(entry) => entry,
+                    None => self.locals.entry(local.clone()).or_default(),
+                };
+                &mut entry.waiters
+            }
+        }
+    }
+
+    fn remove_waiter(&mut self, target: WaitTarget<'_, L>, id: u64) -> Option<Waker> {
+        match target {
+            WaitTarget::Network => self.network_waiters.remove(id),
+            WaitTarget::Published => self.published_waiters.remove(id),
+            WaitTarget::External(local) => {
+                let entry = self.locals.get_mut(local)?;
+                let retired = entry.waiters.remove(id);
+                if entry.can_prune() {
+                    self.locals.remove(local);
+                }
+                retired
+            }
+        }
+    }
+
     fn apply_source_change_locked(
         &mut self,
         source_id: SourceId,
@@ -831,29 +855,20 @@ struct WaiterTable {
 }
 
 impl WaiterTable {
-    fn register_or_update(&mut self, slot: &mut Option<u64>, waker: &Waker) {
+    fn register_or_update(&mut self, slot: &mut Option<u64>, waker: Waker) -> Option<Waker> {
         if let Some(id) = *slot
             && let Some(existing) = self.waiters.get_mut(&id)
         {
-            if !existing.will_wake(waker) {
-                existing.clone_from(waker);
-            }
-            return;
+            return Some(core::mem::replace(existing, waker));
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.waiters.insert(id, waker.clone());
         *slot = Some(id);
+        self.waiters.insert(id, waker)
     }
 
-    fn remove(&mut self, slot: &mut Option<u64>) {
-        if let Some(id) = slot.take() {
-            self.waiters.remove(&id);
-        }
-    }
-
-    fn remove_id(&mut self, id: u64) {
-        self.waiters.remove(&id);
+    fn remove(&mut self, id: u64) -> Option<Waker> {
+        self.waiters.remove(&id)
     }
 
     fn drain_into(&mut self, out: &mut Vec<Waker>) {
@@ -862,32 +877,6 @@ impl WaiterTable {
 
     fn is_empty(&self) -> bool {
         self.waiters.is_empty()
-    }
-}
-
-fn poll_version_wait(
-    version: u64,
-    seen: u64,
-    closed: bool,
-    waiters: &mut WaiterTable,
-    waiter_id: &mut Option<u64>,
-    waker: &Waker,
-) -> Poll<Option<u64>> {
-    if version > seen {
-        waiters.remove(waiter_id);
-        return Poll::Ready(Some(version));
-    }
-    if closed {
-        waiters.remove(waiter_id);
-        return Poll::Ready(None);
-    }
-    waiters.register_or_update(waiter_id, waker);
-    Poll::Pending
-}
-
-fn wake_all(wakers: Vec<Waker>) {
-    for waker in wakers {
-        waker.wake();
     }
 }
 

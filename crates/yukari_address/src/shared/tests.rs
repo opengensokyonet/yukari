@@ -441,6 +441,62 @@ fn layer3_published_dedup_priority_and_observation_integration() {
 }
 
 #[test]
+fn wakers_can_reenter_the_table_on_replacement_cancellation_and_notification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Probe {
+        reader: SharedAddressReader<TestLink>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Probe {
+        fn reenter(&self) {
+            // Fail immediately instead of hanging on a recursive lock.
+            assert!(self.reader.shared.state.try_lock().is_ok());
+            let _ = self.reader.network_epoch();
+        }
+    }
+
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.reenter();
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.reenter();
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let probe = || {
+        Waker::from(Arc::new(Probe {
+            reader: reader.clone(),
+            drops: Arc::clone(&drops),
+        }))
+    };
+    let local = addr("192.0.2.1:1000");
+    {
+        let mut network = pin!(reader.wait_network_change(0));
+        let mut external = pin!(reader.wait_external_change(&local, 0));
+        let mut published = pin!(reader.wait_published_change(0));
+        for _ in 0..2 {
+            assert_eq!(poll_once(network.as_mut(), &probe()), Poll::Pending);
+            assert_eq!(poll_once(external.as_mut(), &probe()), Poll::Pending);
+            assert_eq!(poll_once(published.as_mut(), &probe()), Poll::Pending);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        writer.notify_network_change();
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 6);
+    assert!(!reader.shared.lock_state().locals.contains_key(&local));
+}
+
+#[test]
 fn cancellation_safety_removes_waiters_without_leaking() {
     let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
     let unseen_local = addr("192.168.1.99:9999");
