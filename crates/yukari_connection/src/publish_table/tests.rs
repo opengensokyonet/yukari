@@ -296,3 +296,30 @@ fn ipv6_publication_uses_only_ip_and_port() {
     assert_eq!(table.revision(), revision);
     assert!(!table.has_pending_frames());
 }
+
+#[test]
+fn sync_updates_then_replaces_then_fills_empty_before_unused_indices() {
+    let mut table = PublishTable::new(limit(5));
+    let open = |n| cand(&format!("192.0.2.{n}:443"), Reachability::Open);
+    table.set_slot(VarInt::from(4u8), open(4)).unwrap();
+    table.set_slot(VarInt::from(2u8), open(2)).unwrap();
+    table.set_slot(VarInt::from(3u8), open(3)).unwrap();
+    table.withdraw_slot(VarInt::from(3u8)).unwrap();
+
+    let updated = cand("192.0.2.4:443", Reachability::Relay);
+    table
+        .sync_desired(&[open(9), open(7), updated.clone(), open(6), open(8), open(1)])
+        .unwrap();
+    // Input order excludes 1. Address order places 6 through 9.
+    for (index, candidate, generation) in [
+        (4, updated, 5u8),
+        (2, open(6), 6),
+        (3, open(7), 7),
+        (0, open(8), 8),
+        (1, open(9), 9),
+    ] {
+        let slot = &table.slots[&index];
+        assert_eq!(slot.candidate.as_ref(), Some(&candidate));
+        assert_eq!(slot.generation, VarInt::from(generation));
+    }
+}

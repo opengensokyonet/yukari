@@ -87,6 +87,13 @@ pub struct PublishTable {
     slots: BTreeMap<u64, PublishedSlot>,
 }
 
+struct PublishDiff {
+    updates: Vec<(VarInt, PublishedCandidate)>,
+    withdrawals: Vec<VarInt>,
+    empty: Vec<VarInt>,
+    additions: BTreeMap<SocketAddr, PublishedCandidate>,
+}
+
 impl PublishTable {
     /// Creates an empty publish table bounded by the peer's `peer_limit`.
     pub fn new(peer_limit: MaxCandidateAddresses) -> Self {
@@ -213,6 +220,15 @@ impl PublishTable {
     /// Returns [`PublishSlotError::GenerationExhausted`] if the monotonic
     /// generation counter reaches `VarInt::MAX`.
     pub fn sync_desired(&mut self, desired: &[PublishedCandidate]) -> Result<(), PublishSlotError> {
+        let targets = self.select_targets(desired);
+        let diff = self.compare_slots(targets);
+        self.apply_diff(diff)
+    }
+
+    fn select_targets(
+        &self,
+        desired: &[PublishedCandidate],
+    ) -> BTreeMap<SocketAddr, PublishedCandidate> {
         // Deduplicate by IP and port keeping best Reachability (Relay < Open < Punch).
         let mut deduped: Vec<PublishedCandidate> = Vec::new();
         let mut addr_index: BTreeMap<SocketAddr, usize> = BTreeMap::new();
@@ -235,99 +251,81 @@ impl PublishTable {
                 .values()
                 .filter_map(|slot| slot.candidate.as_ref().map(|c| c.address))
                 .collect();
-            let mut indexed: Vec<(usize, PublishedCandidate)> =
-                deduped.into_iter().enumerate().collect();
-            indexed.sort_by_key(|(order, item)| {
+            // Stable sorting keeps input order as the final tie breaker.
+            deduped.sort_by_key(|item| {
                 (
                     item.reachability,
                     !currently_published.contains(&item.address),
-                    *order,
                 )
             });
-            indexed.truncate(limit);
-            deduped = indexed.into_iter().map(|(_, item)| item).collect();
+            deduped.truncate(limit);
         }
 
-        let mut desired_by_addr: BTreeMap<SocketAddr, PublishedCandidate> = BTreeMap::new();
-        for item in deduped {
-            desired_by_addr.insert(item.address, item);
-        }
+        deduped
+            .into_iter()
+            .map(|item| (item.address, item))
+            .collect()
+    }
 
-        // First pass: keep unchanged addresses in their existing slots; collect
-        // slots to update and slots to withdraw.
-        let existing_indices: Vec<u64> = self.slots.keys().copied().collect();
-        let mut to_update: Vec<(u64, PublishedCandidate)> = Vec::new();
-        let mut to_withdraw: Vec<u64> = Vec::new();
-
-        for idx in existing_indices {
-            let Some(current) = self.slots.get(&idx).and_then(|s| s.candidate.as_ref()) else {
+    fn compare_slots(&self, mut targets: BTreeMap<SocketAddr, PublishedCandidate>) -> PublishDiff {
+        let mut updates = Vec::new();
+        let mut withdrawals = Vec::new();
+        let mut empty = Vec::new();
+        for (&idx, slot) in &self.slots {
+            // Every slot was checked against the peer limit on insertion.
+            let index = VarInt::new(idx).expect("existing slot index fits VarInt");
+            let Some(current) = &slot.candidate else {
+                empty.push(index);
                 continue;
             };
-            if let Some(target_item) = desired_by_addr.remove(&current.address) {
-                if current != &target_item {
-                    to_update.push((idx, target_item));
-                }
-            } else {
-                to_withdraw.push(idx);
+            match targets.remove(&current.address) {
+                Some(target) if target != *current => updates.push((index, target)),
+                Some(_) => {}
+                None => withdrawals.push(index),
+            }
+        }
+        PublishDiff {
+            updates,
+            withdrawals,
+            empty,
+            additions: targets,
+        }
+    }
+
+    fn apply_diff(&mut self, diff: PublishDiff) -> Result<(), PublishSlotError> {
+        // A replacement consumes just one generation. Check the whole batch
+        // before changing any slot.
+        let needed = diff
+            .updates
+            .len()
+            .saturating_add(diff.withdrawals.len().max(diff.additions.len()));
+        self.ensure_generations_available(needed)?;
+        for (index, candidate) in diff.updates {
+            self.set_slot(index, candidate)?;
+        }
+
+        let mut additions = diff.additions.into_values();
+        for index in diff.withdrawals {
+            match additions.next() {
+                Some(candidate) => self.set_slot(index, candidate)?,
+                None => self.withdraw_slot(index)?,
             }
         }
 
-        let new_candidates: Vec<PublishedCandidate> = desired_by_addr.into_values().collect();
-        let gens_for_updates = to_update.len();
-        let needed_gens =
-            gens_for_updates.saturating_add(to_withdraw.len().max(new_candidates.len()));
-        self.ensure_generations_available(needed_gens)?;
-
-        for (idx, candidate) in to_update {
-            // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
-            let index = VarInt::new(idx).expect("existing slot index fits VarInt");
-            self.set_slot(index, candidate)?;
-        }
-
-        // Pair withdrawn slots directly with new candidates (1 generation per slot),
-        // then withdraw leftover slots, then place leftover new candidates into
-        // empty slots or lowest unused indices.
-        let paired = to_withdraw.len().min(new_candidates.len());
-        let mut withdraw_iter = to_withdraw.into_iter();
-        let mut new_iter = new_candidates.into_iter();
-
-        for (idx, candidate) in (&mut withdraw_iter).take(paired).zip(&mut new_iter) {
-            // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
-            let index = VarInt::new(idx).expect("existing slot index fits VarInt");
-            self.set_slot(index, candidate)?;
-        }
-
-        for idx in withdraw_iter {
-            // invariant: `idx` came from an existing slot checked against `peer_limit <= VarInt::MAX`.
-            let index = VarInt::new(idx).expect("existing slot index fits VarInt");
-            self.withdraw_slot(index)?;
-        }
-
-        let empty_slots: Vec<u64> = self
-            .slots
-            .iter()
-            .filter_map(|(&idx, slot)| slot.candidate.is_none().then_some(idx))
-            .collect();
-        let mut empty_iter = empty_slots.into_iter();
-        let mut next_unused: u64 = 0;
-
-        for candidate in new_iter {
-            let target_idx = if let Some(reused) = empty_iter.next() {
-                reused
-            } else {
+        let mut empty = diff.empty.into_iter();
+        let mut next_unused = 0;
+        for candidate in additions {
+            let index = empty.next().unwrap_or_else(|| {
                 while self.slots.contains_key(&next_unused) {
-                    next_unused = next_unused.saturating_add(1);
+                    next_unused += 1;
                 }
-                let allocated = next_unused;
-                next_unused = next_unused.saturating_add(1);
-                allocated
-            };
-            // invariant: deduplicated `desired` was truncated to `peer_limit <= VarInt::MAX`,
-            // so `target_idx < peer_limit <= VarInt::MAX`.
-            let index = VarInt::new(target_idx).expect("allocated slot index fits VarInt");
+                // Targets were truncated to the peer limit, so a free slot fits.
+                let index = VarInt::new(next_unused).expect("allocated slot index fits VarInt");
+                next_unused += 1;
+                index
+            });
             self.set_slot(index, candidate)?;
         }
-
         Ok(())
     }
 
