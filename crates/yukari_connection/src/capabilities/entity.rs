@@ -26,7 +26,7 @@ use snafu::{ResultExt as _, Snafu};
 use crate::{
     Part, YUKARI_AUTH,
     capabilities::{EntityProbe, PairedPath, ProbeQuotaSnapshot},
-    driver_state::YukariStateOf,
+    driver_state::{ObserverWakes, YukariStateOf},
     negotiation::NegotiationState,
     pairing::RequestPairingSender,
     publish_table::{PublishSlotError, PublishTable, PublishedCandidate},
@@ -196,8 +196,9 @@ where
         let before = table.revision();
         update(table).context(entity_mutation_error::PublishSnafu)?;
         if table.revision() != before {
-            self.state.publication_changed();
+            let wakes = self.state.publication_changed();
             self.wake_if_pending();
+            drop(wakes);
         }
         Ok(())
     }
@@ -244,8 +245,10 @@ where
         let before = entity.request_pairing;
         entity.request_pairing.request(required);
         if entity.request_pairing != before {
-            self.state.wake_observers();
+            let mut wakes = ObserverWakes::default();
+            self.state.collect_observers(&mut wakes);
             self.wake_if_pending();
+            drop(wakes);
         }
         Ok(())
     }

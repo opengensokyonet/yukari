@@ -567,7 +567,7 @@ where
         let path_id = claimed?;
 
         next.next(|list_pat![state, clock, mut wake]| {
-            commit_client_pair_started_prechecked(
+            let wakes = commit_client_pair_started_prechecked(
                 state,
                 path_id,
                 addresses,
@@ -580,6 +580,7 @@ where
             if let Some(waker) = state.mark_control_pending() {
                 wake.wake::<Part>(YUKARI_AUTH, &waker);
             }
+            drop(wakes);
             Ok(result(state, path_id))
         })
         .0

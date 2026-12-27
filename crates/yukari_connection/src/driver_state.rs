@@ -98,11 +98,11 @@ impl<I> EntityMechanismState<I> {
         self.pending_abandons.insert(path_id, error);
     }
 
-    fn clear_path(&mut self, path_id: PathId) {
+    fn clear_path(&mut self, path_id: PathId, wakes: &mut ObserverWakes) {
         self.started_paths.remove(&path_id);
         self.pending_abandons.remove(&path_id);
         self.pending_ready_pairs.remove(&path_id);
-        self.cancel_probe(path_id, EntityProbeOutcome::PathEnded);
+        self.cancel_probe(path_id, EntityProbeOutcome::PathEnded, wakes);
     }
 }
 
@@ -132,6 +132,7 @@ use entity_probe::PendingProbe;
 pub use entity_probe::{EntityProbe, EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
 mod observation;
 pub use observation::ObserverChanged;
+pub(crate) use observation::ObserverWakes;
 pub use paired_path::{
     PairedPath, PairedPathEnd, PairedPathObservation, PairedPathSnapshot, PathAbandonment,
 };
@@ -152,7 +153,7 @@ impl<I> ExternalAuthority for YukariState<I> {
 
 impl<I> Drop for YukariState<I> {
     fn drop(&mut self) {
-        self.wake_observers();
+        self.close_observers(|| None);
     }
 }
 
@@ -292,19 +293,37 @@ impl<I> YukariState<I> {
     }
 
     pub(crate) fn wake_observers(&mut self) {
+        self.collect_observers(&mut ObserverWakes::default());
+    }
+
+    // The timestamp is absent on driver drop, including for clocks whose
+    // instant need not be Copy when the state is destroyed.
+    pub(crate) fn close_observers(&mut self, at: impl Fn() -> Option<I>) {
+        let mut wakes = ObserverWakes::default();
+        match &mut self.phase {
+            MechanismPhase::Client(client) => client.close_paths(at, &mut wakes),
+            MechanismPhase::Entity(entity) => entity.close_probes(at, &mut wakes),
+            MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
+        }
+        self.collect_observers(&mut wakes);
+    }
+
+    pub(crate) fn collect_observers(&mut self, wakes: &mut ObserverWakes) {
         self.observer_epoch = self.observer_epoch.wrapping_add(1);
-        self.observations.notify();
+        self.observations.finish_into(wakes);
     }
 
     pub(crate) fn prune_ended_entity_paths(
         &mut self,
         at: I,
         mut status_of: impl FnMut(PathId) -> PathIdStatus,
-    ) where
+    ) -> ObserverWakes
+    where
         I: Copy,
     {
+        let mut wakes = ObserverWakes::default();
         let Some(entity) = self.entity_mut() else {
-            return;
+            return wakes;
         };
         entity
             .pairing
@@ -317,7 +336,7 @@ impl<I> YukariState<I> {
             .retain_paths(|&path_id| status_of(path_id) != PathIdStatus::Ended);
         entity.probe_paths.retain(|&path_id, path| {
             if status_of(path_id) == PathIdStatus::Ended {
-                path.end(PairedPathEnd::Retired { at });
+                path.end(PairedPathEnd::Retired { at }, &mut wakes);
                 return false;
             }
             true
@@ -334,14 +353,15 @@ impl<I> YukariState<I> {
                 status_of(probe.request.path_id()),
                 PathIdStatus::Held | PathIdStatus::Ended
             ) {
-                probe.cancel(EntityProbeOutcome::PathEnded);
+                probe.cancel(EntityProbeOutcome::PathEnded, &mut wakes);
                 return false;
             }
             true
         });
         if entity.pending_probes.len() != before {
-            self.wake_observers();
+            self.collect_observers(&mut wakes);
         }
+        wakes
     }
 
     pub(crate) fn mark_control_pending(&mut self) -> Option<ComponentWaker> {

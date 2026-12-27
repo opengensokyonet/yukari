@@ -301,3 +301,213 @@ fn delayed_path_start_cannot_upgrade_or_revive_a_passive_pair() {
     );
     assert_eq!(read(&state).path_id(), PathId::new(5));
 }
+
+#[test]
+fn a_panicking_probe_task_does_not_lose_other_publication_wakes() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("first probe task");
+        }
+    }
+
+    let mut state = queued();
+    let request = read(&state);
+    let mut first = wait(&request);
+    let mut second = wait(&request);
+    let mut changed = state.observer_changed();
+    let epoch = state.observer_epoch();
+    let waker = Waker::from(Arc::new(Panics));
+    assert!(
+        Pin::new(&mut first)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let probe_task = Arc::new(Task::default());
+    let connection_task = Arc::new(Task::default());
+    register(&mut second, &probe_task);
+    register(&mut changed, &connection_task);
+
+    state
+        .entity_mut()
+        .unwrap()
+        .publish_table
+        .withdraw_slot(VarInt::ZERO)
+        .unwrap();
+    let wakes = state.publication_changed();
+    assert_eq!(state.observer_epoch(), epoch.wrapping_add(1));
+    assert!(matches!(
+        request.observe(),
+        EntityProbeObservation::Decided(EntityProbeOutcome::PublicationChanged)
+    ));
+    assert_eq!(probe_task.0.load(Ordering::Relaxed), 0);
+    assert_eq!(connection_task.0.load(Ordering::Relaxed), 0);
+    let panic = catch_unwind(AssertUnwindSafe(|| drop(wakes))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"first probe task"));
+    assert_eq!(probe_task.0.load(Ordering::Relaxed), 1);
+    assert_eq!(connection_task.0.load(Ordering::Relaxed), 1);
+    for mut wait in [first, second, changed] {
+        assert!(
+            Pin::new(&mut wait)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    }
+    let mut later = state.observer_changed();
+    register(&mut later, &connection_task);
+    state.wake_observers();
+    assert_eq!(connection_task.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn probe_cancellation_panic_cannot_interrupt_pruning_or_connection_notification() {
+    use sakuya_connection_multipath::paths::PathIdStatus;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Panics;
+    impl Wake for Panics {
+        fn wake(self: Arc<Self>) {
+            panic!("cancelled probe");
+        }
+    }
+
+    for prune in [false, true] {
+        let mut state = queued();
+        let first = read(&state);
+        let second_id = PathId::new(2);
+        let second = PendingProbe::new(second_id, first.addresses());
+        let other = second.request.clone();
+        state.entity_mut().unwrap().pending_probes.push_back(second);
+        let mut cancelled = wait(&first);
+        let waker = Waker::from(Arc::new(Panics));
+        assert!(
+            Pin::new(&mut cancelled)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut later = wait(&other);
+        let other_task = Arc::new(Task::default());
+        register(&mut later, &other_task);
+        let epoch = state.observer_epoch();
+        let mut changed = state.observer_changed();
+        let connection = Arc::new(Task::default());
+        register(&mut changed, &connection);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            if prune {
+                state.prune_ended_entity_paths(TestInstant(9), |_| PathIdStatus::Ended);
+            } else {
+                state.on_link_path_started(first.path_id());
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"cancelled probe"));
+        assert_eq!(state.observer_epoch(), epoch.wrapping_add(1));
+        assert_eq!(connection.0.load(Ordering::Relaxed), 1);
+        assert!(
+            Pin::new(&mut changed)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        if prune {
+            assert!(state.entity().unwrap().pending_probes.is_empty());
+            for request in [first, other] {
+                assert!(matches!(
+                    request.observe(),
+                    EntityProbeObservation::Decided(EntityProbeOutcome::PathEnded)
+                ));
+            }
+        } else {
+            assert!(matches!(
+                first.observe(),
+                EntityProbeObservation::Decided(EntityProbeOutcome::PathOpened)
+            ));
+            assert!(read(&state).same_request(&other));
+            assert_eq!(other_task.0.load(Ordering::Relaxed), 0);
+            state.on_link_path_started(second_id);
+        }
+        assert_eq!(other_task.0.load(Ordering::Relaxed), 1);
+        assert!(
+            Pin::new(&mut later)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    }
+}
+
+#[test]
+fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Check {
+        other: Request,
+        path: PairedPath<TestInstant>,
+    }
+    impl Wake for Check {
+        fn wake(self: Arc<Self>) {
+            assert!(matches!(
+                self.other.observe(),
+                EntityProbeObservation::Decided(EntityProbeOutcome::ConnectionClosed)
+            ));
+            assert!(matches!(
+                self.path.snapshot().end,
+                Some(PairedPathEnd::ConnectionClosed { .. })
+            ));
+            panic!("closed probe");
+        }
+    }
+
+    for explicit in [false, true] {
+        let mut state = queued();
+        let first = read(&state);
+        let next = PendingProbe::new(PathId::new(2), first.addresses());
+        let other = next.request.clone();
+        let path = PairedPath::new(PathId::new(3), first.addresses().entity());
+        let entity = state.entity_mut().unwrap();
+        entity.pending_probes.push_back(next);
+        entity.probe_paths.insert(path.path_id(), path.clone());
+        let mut first_wait = wait(&first);
+        let waker = Waker::from(Arc::new(Check {
+            other: other.clone(),
+            path: path.clone(),
+        }));
+        assert!(
+            Pin::new(&mut first_wait)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut waits = [
+            wait(&other),
+            path.observe().changed.unwrap(),
+            state.observer_changed(),
+        ];
+        let tasks = waits.each_mut().map(|wait| {
+            let task = Arc::new(Task::default());
+            register(wait, &task);
+            task
+        });
+
+        let at = explicit.then_some(TestInstant(8));
+        let panic = catch_unwind(AssertUnwindSafe(move || {
+            if explicit {
+                state.close_observers(|| at);
+            }
+            drop(state);
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"closed probe"));
+        assert_eq!(
+            path.snapshot().end,
+            Some(PairedPathEnd::ConnectionClosed { at })
+        );
+        for (mut wait, task) in waits.into_iter().zip(tasks) {
+            assert_eq!(task.0.load(Ordering::Relaxed), 1);
+            assert!(
+                Pin::new(&mut wait)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            );
+        }
+    }
+}

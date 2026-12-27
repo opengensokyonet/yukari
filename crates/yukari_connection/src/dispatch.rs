@@ -175,7 +175,7 @@ where
                 let Some(paths) = table.paths() else {
                     return Err(inject(ConnectionError::FrameNotNegotiated { frame_type }));
                 };
-                state.prune_ended_entity_paths(clock.now(), |id| paths.target(id));
+                let mut wakes = state.prune_ended_entity_paths(clock.now(), |id| paths.target(id));
                 let path_id = f.path_id().get();
                 let path_status = entity_path_status(paths, path_id);
                 let entity = state
@@ -230,7 +230,7 @@ where
                         }
                     }
                     EntityPairAction::ActiveProbe { .. } => {
-                        state.wake_observers();
+                        state.collect_observers(&mut wakes);
                     }
                 }
             }

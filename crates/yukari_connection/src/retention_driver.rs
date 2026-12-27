@@ -249,7 +249,7 @@ where
         if has_other_links {
             return;
         }
-        if state.on_opening_candidates_exhausted(key.0, clock.now()) {
+        if let Some(wakes) = state.on_opening_candidates_exhausted(key.0, clock.now()) {
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionRequest::AbandonPath {
@@ -257,6 +257,7 @@ where
                     error: PATH_UNSTABLE_OR_POOR,
                 },
             ));
+            drop(wakes);
         }
     }
 }
@@ -455,9 +456,8 @@ where
     ];
 
     fn run<I: Pos>(list_pat![state, clock]: View<'_, Self::Needs, I>, (): ()) {
-        state.close_client_paths(clock.now());
-        state.close_entity_probes(clock.now());
-        state.wake_observers();
+        let at = clock.now();
+        state.close_observers(|| Some(at));
     }
 }
 

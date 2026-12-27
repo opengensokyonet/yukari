@@ -7,7 +7,9 @@ use sakuya_connection::v1::path_validation::PathValidationOutcome;
 use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 
-use super::{ClientMechanismState, ObserverChanged, YukariState, observation::Observations};
+use super::{
+    ClientMechanismState, ObserverChanged, ObserverWakes, YukariState, observation::Observations,
+};
 
 /// Why and when a paired logical path was first abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +151,11 @@ impl<I> PairedPath<I> {
         }
     }
 
-    fn update(&self, change: impl FnOnce(&mut PairedPathSnapshot<I>) -> bool) -> bool {
+    fn update(
+        &self,
+        wakes: &mut ObserverWakes,
+        change: impl FnOnce(&mut PairedPathSnapshot<I>) -> bool,
+    ) -> bool {
         let mut observers = {
             let mut record = self.record.lock().unwrap_or_else(PoisonError::into_inner);
             if record.snapshot.end.is_some() || !change(&mut record.snapshot) {
@@ -157,12 +163,12 @@ impl<I> PairedPath<I> {
             }
             mem::take(&mut record.observers)
         };
-        observers.notify();
+        observers.finish_into(wakes);
         true
     }
 
-    pub(super) fn validate(&self, at: I) -> bool {
-        self.update(|snapshot| {
+    pub(super) fn validate(&self, at: I, wakes: &mut ObserverWakes) -> bool {
+        self.update(wakes, |snapshot| {
             if snapshot.validated_at.is_some() || snapshot.abandoned.is_some() {
                 return false;
             }
@@ -171,8 +177,8 @@ impl<I> PairedPath<I> {
         })
     }
 
-    pub(super) fn abandon(&self, reason: PathAbandonment<I>) {
-        self.update(|snapshot| {
+    pub(super) fn abandon(&self, reason: PathAbandonment<I>, wakes: &mut ObserverWakes) {
+        self.update(wakes, |snapshot| {
             if snapshot.abandoned.is_some() {
                 return false;
             }
@@ -181,8 +187,8 @@ impl<I> PairedPath<I> {
         });
     }
 
-    pub(super) fn end(&self, end: PairedPathEnd<I>) {
-        self.update(|snapshot| {
+    pub(super) fn end(&self, end: PairedPathEnd<I>, wakes: &mut ObserverWakes) {
+        self.update(wakes, |snapshot| {
             snapshot.end = Some(end);
             true
         });
@@ -191,23 +197,35 @@ impl<I> PairedPath<I> {
 
 impl<I> Drop for ClientMechanismState<I> {
     fn drop(&mut self) {
-        // A dropped driver need not have processed a close reaction.
+        self.close_paths(|| None, &mut ObserverWakes::default());
+    }
+}
+
+impl<I> ClientMechanismState<I> {
+    pub(super) fn close_paths(&mut self, at: impl Fn() -> Option<I>, wakes: &mut ObserverWakes) {
+        self.prepayments.clear_all();
         for path in self.paths.values() {
-            path.end(PairedPathEnd::ConnectionClosed { at: None });
+            path.end(PairedPathEnd::ConnectionClosed { at: at() }, wakes);
         }
     }
 }
 
 impl<I> YukariState<I> {
-    pub(crate) fn record_client_pair_started(&mut self, path_id: PathId, entity: SocketAddr) {
+    pub(crate) fn record_client_pair_started(
+        &mut self,
+        path_id: PathId,
+        entity: SocketAddr,
+    ) -> ObserverWakes {
+        let mut wakes = ObserverWakes::default();
         if path_id != PathId::ZERO
             && let Some(client) = self.client_mut()
             && let std::collections::btree_map::Entry::Vacant(entry) = client.paths.entry(path_id)
         {
             entry.insert(PairedPath::new(path_id, entity));
             client.tracked_paths.insert(path_id);
-            self.wake_observers();
+            self.collect_observers(&mut wakes);
         }
+        wakes
     }
 
     pub(crate) fn client_path(&self, path_id: PathId) -> Option<PairedPath<I>>
@@ -215,18 +233,6 @@ impl<I> YukariState<I> {
         I: Copy,
     {
         self.client()?.paths.get(&path_id).cloned()
-    }
-
-    pub(crate) fn close_client_paths(&mut self, at: I)
-    where
-        I: Copy,
-    {
-        if let Some(client) = self.client_mut() {
-            client.prepayments.clear_all();
-            for path in client.paths.values() {
-                path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
-            }
-        }
     }
 }
 
@@ -401,7 +407,7 @@ mod tests {
         state.on_path_validation_failed(id, failure);
         let path = state.client_path(id).unwrap();
         let mut wait = path.observe().changed.unwrap();
-        state.close_client_paths(TestInstant(5));
+        state.close_observers(|| Some(TestInstant(5)));
         state.on_path_retired(id, TestInstant(6));
         drop(state);
         assert!(poll(&mut wait, &Arc::new(Task::default())).is_ready());
@@ -439,5 +445,59 @@ mod tests {
         state.on_path_entry_ended(id, TestInstant(3));
         assert!(weak.upgrade().is_none());
         assert!(state.client_path(id).is_none());
+    }
+
+    #[test]
+    fn all_paths_close_before_the_first_panicking_task_runs() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        struct Check(PairedPath<TestInstant>);
+        impl Wake for Check {
+            fn wake(self: Arc<Self>) {
+                assert!(matches!(
+                    self.0.snapshot().end,
+                    Some(PairedPathEnd::ConnectionClosed { .. })
+                ));
+                panic!("first path");
+            }
+        }
+
+        for explicit in [false, true] {
+            let mut state = paired();
+            let a = state.client_path(PathId::new(1)).unwrap();
+            state.record_client_pair_started(PathId::new(2), a.entity());
+            let b = state.client_path(PathId::new(2)).unwrap();
+            let mut first = a.observe().changed.unwrap();
+            let mut second = b.observe().changed.unwrap();
+            let mut connection = state.observer_changed();
+            let task = Waker::from(Arc::new(Check(b.clone())));
+            assert!(
+                Pin::new(&mut first)
+                    .poll(&mut Context::from_waker(&task))
+                    .is_pending()
+            );
+            let paths = Arc::new(Task::default());
+            let changes = Arc::new(Task::default());
+            assert!(poll(&mut second, &paths).is_pending());
+            assert!(poll(&mut connection, &changes).is_pending());
+            let at = explicit.then_some(TestInstant(7));
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                if explicit {
+                    state.close_observers(|| at);
+                }
+                drop(state);
+            }))
+            .unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"first path"));
+            for path in [a, b] {
+                assert_eq!(
+                    path.snapshot().end,
+                    Some(PairedPathEnd::ConnectionClosed { at })
+                );
+            }
+            assert_eq!(paths.0.load(Ordering::Relaxed), 1);
+            assert_eq!(changes.0.load(Ordering::Relaxed), 1);
+            assert!(poll(&mut second, &paths).is_ready());
+            assert!(poll(&mut connection, &changes).is_ready());
+        }
     }
 }

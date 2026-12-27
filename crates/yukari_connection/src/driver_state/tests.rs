@@ -255,8 +255,16 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
         },
     };
 
-    assert!(!client.on_opening_candidates_exhausted(PathId::ZERO, TestInstant::ZERO));
-    assert!(!client.on_opening_candidates_exhausted(PathId::new(1), TestInstant::ZERO));
+    assert!(
+        client
+            .on_opening_candidates_exhausted(PathId::ZERO, TestInstant::ZERO)
+            .is_none()
+    );
+    assert!(
+        client
+            .on_opening_candidates_exhausted(PathId::new(1), TestInstant::ZERO)
+            .is_none()
+    );
 
     let p1 = PathId::new(1);
     let p2 = PathId::new(2);
@@ -282,7 +290,11 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
     // Validated path must not be treated as opening-exhausted.
     client.on_path_validated(p1, TestInstant::ZERO);
     let epoch = client.observer_epoch();
-    assert!(!client.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
+    assert!(
+        client
+            .on_opening_candidates_exhausted(p1, TestInstant::ZERO)
+            .is_none()
+    );
     assert_eq!(client.observer_epoch(), epoch);
 
     // Unvalidated tracked path transitions to abandoned and wakes observers.
@@ -294,7 +306,11 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    assert!(client.on_opening_candidates_exhausted(p2, TestInstant::ZERO));
+    assert!(
+        client
+            .on_opening_candidates_exhausted(p2, TestInstant::ZERO)
+            .is_some()
+    );
     assert!(flag.0.load(Ordering::Relaxed));
     assert!(!client.client().unwrap().tracked_paths.contains(&p2));
     assert!(client.client().unwrap().pairing.is_abandoned(p2));
@@ -306,7 +322,11 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
     );
 
     // Idempotent once already abandoned.
-    assert!(!client.on_opening_candidates_exhausted(p2, TestInstant::ZERO));
+    assert!(
+        client
+            .on_opening_candidates_exhausted(p2, TestInstant::ZERO)
+            .is_none()
+    );
 }
 
 #[test]
@@ -392,8 +412,16 @@ fn baton1_mechanism_state_transitions_and_pruning() {
 
     // 3. Exhaustion abandons an opening probe once. A validated probe
     // does not count as opening, even after its last candidate disappears.
-    assert!(entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
-    assert!(!entity.on_opening_candidates_exhausted(p1, TestInstant::ZERO));
+    assert!(
+        entity
+            .on_opening_candidates_exhausted(p1, TestInstant::ZERO)
+            .is_some()
+    );
+    assert!(
+        entity
+            .on_opening_candidates_exhausted(p1, TestInstant::ZERO)
+            .is_none()
+    );
     assert!(matches!(
         path.snapshot().abandoned,
         Some(PathAbandonment::CandidatesExhausted { .. })
@@ -406,7 +434,11 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         .insert(p2, validated.clone());
     entity.on_path_validated(p2, TestInstant(1));
     assert_eq!(validated.snapshot().validated_at, Some(TestInstant(1)));
-    assert!(!entity.on_opening_candidates_exhausted(p2, TestInstant(2)));
+    assert!(
+        entity
+            .on_opening_candidates_exhausted(p2, TestInstant(2))
+            .is_none()
+    );
 
     // 4. prune_ended_entity_paths + on_local_path_abandoned + on_path_entry_ended.
     {

@@ -13,7 +13,7 @@ use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 
 use crate::{
     capabilities::{BeginPairAndProbeError, ProbeQuotaSnapshot, begin_pair_and_probe_error},
-    driver_state::YukariState,
+    driver_state::{ObserverWakes, YukariState},
     policy::AddressFilterPolicy,
     publish_table::wire_address,
     quota::ProbeTokenBucket,
@@ -175,12 +175,13 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
     generation: VarInt,
     prechecked: PrecheckedClientPair<I>,
     checked_add: impl FnMut(I, Duration) -> Option<I>,
-) where
+) -> ObserverWakes
+where
     I: Ord + Copy + Sub<Output = Duration>,
 {
     let Some(client) = state.client_mut() else {
         debug_assert!(false, "prechecked client pair state must remain enabled");
-        return;
+        return ObserverWakes::default();
     };
     let addresses = wire_pair(addresses);
     let result = client.pairing.begin_pair_with(
@@ -205,7 +206,9 @@ pub(crate) fn commit_client_pair_started_prechecked<I>(
             prechecked.quota_bytes,
             prechecked.now,
         );
-        state.record_client_pair_started(path_id, addresses.entity());
+        state.record_client_pair_started(path_id, addresses.entity())
+    } else {
+        ObserverWakes::default()
     }
 }
 

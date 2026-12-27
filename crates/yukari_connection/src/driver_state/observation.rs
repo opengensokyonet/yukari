@@ -5,7 +5,10 @@ use core::{
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 use super::YukariState;
 
@@ -64,6 +67,35 @@ impl Drop for ObserverChanged {
     }
 }
 
+// Finish all slots before the first callback. A probe decision and the
+// connection change it causes can contribute to the same batch.
+#[derive(Default)]
+pub(crate) struct ObserverWakes(Vec<Waker>);
+
+impl Drop for ObserverWakes {
+    fn drop(&mut self) {
+        // A task may panic. Still deliver the other committed notifications
+        // and preserve the original panic if the caller is already unwinding.
+        let unwinding = std::thread::panicking();
+        let mut first = None;
+        for task in self.0.drain(..) {
+            let Err(payload) = catch_unwind(|| task.wake()) else {
+                continue;
+            };
+            if !unwinding && first.is_none() {
+                first = Some(payload);
+            } else if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                // This destructor failed. Even its own payload could have
+                // another panicking destructor, so don't recurse into it.
+                mem::forget(nested);
+            }
+        }
+        if let Some(payload) = first {
+            resume_unwind(payload);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Observations(Vec<Weak<Slot>>);
 
@@ -75,12 +107,12 @@ impl Observations {
         ObserverChanged { slot }
     }
 
-    pub(super) fn notify(&mut self) {
+    pub(super) fn finish_into(&mut self, wakes: &mut ObserverWakes) {
         for weak in self.0.drain(..) {
             if let Some(slot) = weak.upgrade()
                 && let Some(task) = slot.finish()
             {
-                task.wake();
+                wakes.0.push(task);
             }
         }
     }
@@ -251,5 +283,63 @@ mod tests {
         assert_eq!(new.0.load(Ordering::Relaxed), 1);
         assert!(poll(&mut wait, Waker::noop()).is_ready());
         assert!(poll(&mut unpolled, Waker::noop()).is_ready());
+    }
+
+    #[test]
+    fn a_panicking_payload_drop_does_not_mask_the_first_panic_or_lose_a_wake() {
+        struct Payload(Arc<AtomicUsize>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("payload drop");
+            }
+        }
+        struct Throws(Arc<AtomicUsize>);
+        impl Wake for Throws {
+            fn wake(self: Arc<Self>) {
+                std::panic::panic_any(Payload(Arc::clone(&self.0)));
+            }
+        }
+        struct First;
+        impl Wake for First {
+            fn wake(self: Arc<Self>) {
+                panic!("first wake");
+            }
+        }
+
+        for unwinding in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let last = Arc::new(Task::default());
+            let mut state = state();
+            let mut first = state.observer_changed();
+            let mut second = state.observer_changed();
+            let mut third = state.observer_changed();
+            let ordinary = Waker::from(Arc::new(First));
+            let throwing = Waker::from(Arc::new(Throws(Arc::clone(&drops))));
+            // During an existing unwind, even the first payload must be
+            // disposed of under protection.
+            let (a, b) = if unwinding {
+                (&throwing, &ordinary)
+            } else {
+                (&ordinary, &throwing)
+            };
+            assert!(poll(&mut first, a).is_pending());
+            assert!(poll(&mut second, b).is_pending());
+            assert!(poll(&mut third, &Waker::from(Arc::clone(&last))).is_pending());
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut wakes = ObserverWakes::default();
+                state.collect_observers(&mut wakes);
+                if unwinding {
+                    panic!("caller");
+                }
+            }));
+            let expected = if unwinding { "caller" } else { "first wake" };
+            assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&expected));
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(last.0.load(Ordering::Relaxed), 1);
+            for wait in [&mut first, &mut second, &mut third] {
+                assert!(poll(wait, Waker::noop()).is_ready());
+            }
+        }
     }
 }

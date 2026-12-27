@@ -202,8 +202,9 @@ pub fn shared_address_table<L: Link>() -> SharedAddressTable<L> {
 /// [`visit_external_addresses`](ExternalAddressLookup::visit_external_addresses)
 /// and
 /// [`visit_published_candidates`](PublishedCandidateAddresses::visit_published_candidates)
-/// run while holding the table's internal lock; they should be short and must
-/// not call back into the same table.
+/// run after the table's internal lock is released and may read or update the
+/// same table. Each visit iterates the snapshot captured at entry and returns
+/// its version, even if a callback changes the table.
 pub struct SharedAddressReader<L: Link> {
     shared: Arc<SharedAddressInner<L>>,
 }
@@ -257,14 +258,20 @@ impl<L: Link> ExternalAddressLookup<L> for SharedAddressReader<L> {
         local: &L::Local,
         mut visit: impl FnMut(&L::Peer),
     ) -> ObservationVersion {
-        let state = self.shared.lock_state();
-        let Some(entry) = state.locals.get(local) else {
-            return ObservationVersion::EMPTY;
+        let (version, addresses) = {
+            let state = self.shared.lock_state();
+            let Some(entry) = state.locals.get(local) else {
+                return ObservationVersion::EMPTY;
+            };
+            (
+                entry.version,
+                entry.addresses.iter().cloned().collect::<Vec<_>>(),
+            )
         };
-        for peer in &entry.addresses {
+        for peer in &addresses {
             visit(peer);
         }
-        entry.version
+        version
     }
 
     fn wait_external_change<'a>(
@@ -292,15 +299,19 @@ impl<L: Link> PublishedCandidateAddresses<L> for SharedAddressReader<L> {
     }
 
     fn visit_published_candidates(&self, mut visit: impl FnMut(CandidateAddressRef<'_, L>)) -> u64 {
-        let state = self.shared.lock_state();
-        for (address, entry) in &state.published {
-            visit(CandidateAddressRef::new(
-                address,
-                entry.local.as_ref(),
-                entry.kind,
-            ));
+        let (version, published) = {
+            let state = self.shared.lock_state();
+            let snapshot = state
+                .published
+                .iter()
+                .map(|(address, entry)| (address.clone(), entry.local.clone(), entry.kind))
+                .collect::<Vec<_>>();
+            (state.published_version, snapshot)
+        };
+        for (address, local, kind) in &published {
+            visit(CandidateAddressRef::new(address, local.as_ref(), *kind));
         }
-        state.published_version
+        version
     }
 
     fn wait_published_change(&self, seen: u64) -> Self::WaitChange<'_> {
@@ -579,8 +590,6 @@ struct SharedAddressInner<L: Link> {
 
 impl<L: Link> SharedAddressInner<L> {
     fn lock_state(&self) -> MutexGuard<'_, SharedAddressState<L>> {
-        // Recover from poison because mutating paths update state atomically
-        // without user callbacks, and `visit_*` callbacks are read-only.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

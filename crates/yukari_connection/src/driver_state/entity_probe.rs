@@ -10,8 +10,8 @@ use yukari_wire::{
 };
 
 use super::{
-    EntityMechanismState, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, ObserverChanged, PairedPath,
-    PairedPathEnd, YukariState, observation::Observations,
+    EntityMechanismState, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, ObserverChanged,
+    ObserverWakes, PairedPath, PairedPathEnd, YukariState, observation::Observations,
 };
 use crate::{
     pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
@@ -125,7 +125,7 @@ impl<I> EntityProbe<I> {
         }
     }
 
-    fn finish(&self, result: EntityProbeOutcome<I>) {
+    fn finish(&self, result: EntityProbeOutcome<I>, wakes: &mut ObserverWakes) {
         let mut observers = {
             let mut decision = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
             let Decision::Waiting(observers) = &mut *decision else {
@@ -135,7 +135,7 @@ impl<I> EntityProbe<I> {
             *decision = Decision::Decided(result);
             observers
         };
-        observers.notify();
+        observers.finish_into(wakes);
     }
 }
 
@@ -156,26 +156,37 @@ impl<I> PendingProbe<I> {
         }
     }
 
-    pub(super) fn cancel(&self, result: EntityProbeOutcome<I>) {
-        self.request.finish(result);
+    pub(super) fn cancel(&self, result: EntityProbeOutcome<I>, wakes: &mut ObserverWakes) {
+        self.request.finish(result, wakes);
     }
 }
 
 impl<I> Drop for PendingProbe<I> {
     fn drop(&mut self) {
-        self.request.finish(EntityProbeOutcome::ConnectionClosed);
+        self.cancel(
+            EntityProbeOutcome::ConnectionClosed,
+            &mut ObserverWakes::default(),
+        );
     }
 }
 
 impl<I> Drop for EntityMechanismState<I> {
     fn drop(&mut self) {
-        for path in self.probe_paths.values() {
-            path.end(PairedPathEnd::ConnectionClosed { at: None });
-        }
+        self.close_probes(|| None, &mut ObserverWakes::default());
     }
 }
 
 impl<I> EntityMechanismState<I> {
+    pub(super) fn close_probes(&mut self, at: impl Fn() -> Option<I>, wakes: &mut ObserverWakes) {
+        for probe in self.pending_probes.drain(..) {
+            probe.cancel(EntityProbeOutcome::ConnectionClosed, wakes);
+        }
+        self.prepayments.clear_all();
+        for path in self.probe_paths.values() {
+            path.end(PairedPathEnd::ConnectionClosed { at: at() }, wakes);
+        }
+    }
+
     // Decide eligibility at receipt. Only the path ID needs to wait: the
     // pairing core already holds the addresses and rejects conflicting frames.
     pub(crate) fn defer_pair(
@@ -263,7 +274,12 @@ impl<I> EntityMechanismState<I> {
         Ok(action)
     }
 
-    pub(super) fn cancel_probe(&mut self, path_id: PathId, reason: EntityProbeOutcome<I>) -> bool {
+    pub(super) fn cancel_probe(
+        &mut self,
+        path_id: PathId,
+        reason: EntityProbeOutcome<I>,
+        wakes: &mut ObserverWakes,
+    ) -> bool {
         let Some(index) = self
             .pending_probes
             .iter()
@@ -272,7 +288,7 @@ impl<I> EntityMechanismState<I> {
             return false;
         };
         if let Some(probe) = self.pending_probes.remove(index) {
-            probe.cancel(reason);
+            probe.cancel(reason, wakes);
         }
         true
     }
@@ -295,9 +311,10 @@ impl<I> EntityMechanismState<I> {
 }
 
 impl<I> YukariState<I> {
-    pub(crate) fn publication_changed(&mut self) {
+    pub(crate) fn publication_changed(&mut self) -> ObserverWakes {
+        let mut wakes = ObserverWakes::default();
         let Some(entity) = self.entity_mut() else {
-            return;
+            return wakes;
         };
         // Re-publishing an address cannot revive a previously withdrawn
         // pairing, including one whose logical path has not started yet.
@@ -312,10 +329,13 @@ impl<I> YukariState<I> {
             if !entity.matches_publication(&entity.pending_probes[i].request)
                 && let Some(probe) = entity.pending_probes.remove(i)
             {
-                probe.cancel(EntityProbeOutcome::PublicationChanged);
+                probe
+                    .request
+                    .finish(EntityProbeOutcome::PublicationChanged, &mut wakes);
             }
         }
-        self.wake_observers();
+        self.collect_observers(&mut wakes);
+        wakes
     }
 
     pub(crate) fn finish_probe(
@@ -342,22 +362,10 @@ impl<I> YukariState<I> {
         if let EntityProbeOutcome::Started { path, .. } = &outcome {
             entity.probe_paths.insert(probe.path_id, path.clone());
         }
-        pending.request.finish(outcome);
-        self.wake_observers();
+        let mut wakes = ObserverWakes::default();
+        pending.request.finish(outcome, &mut wakes);
+        self.collect_observers(&mut wakes);
         true
-    }
-
-    pub(crate) fn close_entity_probes(&mut self, at: I)
-    where
-        I: Copy,
-    {
-        if let Some(entity) = self.entity_mut() {
-            entity.pending_probes.clear();
-            entity.prepayments.clear_all();
-            for path in entity.probe_paths.values() {
-                path.end(PairedPathEnd::ConnectionClosed { at: Some(at) });
-            }
-        }
     }
 }
 

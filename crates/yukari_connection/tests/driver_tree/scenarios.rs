@@ -694,3 +694,75 @@ fn entity_observers_follow_publication_and_pairing_changes_without_pending_probe
         h.shut_down().await;
     });
 }
+
+#[test]
+fn discarding_a_panicked_tree_allows_observers_to_reenter_the_connection() {
+    use super::fixtures::{Handle, Parts, ServerChoices, ServerComposition};
+    use nitori_driver::need::Cap;
+    use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
+    use std::{
+        cell::RefCell,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::atomic::AtomicUsize,
+    };
+    use yukari_connection::capabilities::YukariEntityCap;
+
+    type Entity = Cap<YukariEntityCap<ServerChoices, Parts>>;
+    // The harness uses Rc<RefCell<_>> on a single-threaded runtime. Keep
+    // the handle on this thread so Wake can synchronously borrow it again.
+    thread_local! {
+        static HANDLE: RefCell<Option<Handle<ServerComposition>>> = const { RefCell::new(None) };
+    }
+    struct Reenter(Arc<AtomicUsize>);
+    impl Reenter {
+        fn check(&self) {
+            HANDLE.with_borrow(|handle| {
+                let handle = handle.as_ref().unwrap();
+                handle.lend_connection::<Entity, (), _>(|loan| {
+                    assert!(matches!(loan, ConnectionLoan::Ended(_)));
+                });
+            });
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Wake for Reenter {
+        fn wake(self: Arc<Self>) {
+            self.check();
+        }
+    }
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.check();
+            }
+        }
+    }
+
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let mut wait = h.lend_entity(|g| g.observer_changed());
+        let calls = Arc::new(AtomicUsize::new(0));
+        HANDLE.set(Some(h.server_conn.clone()));
+        let task = Waker::from(Arc::new(Reenter(Arc::clone(&calls))));
+        assert!(
+            Pin::new(&mut wait)
+                .poll(&mut Context::from_waker(&task))
+                .is_pending()
+        );
+        drop(task);
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            h.lend_entity(|_| panic!("abort loan"));
+        }));
+        assert!(failed.is_err());
+        // The next loan gives up the failed tree. Both wake and the last
+        // task drop must run after the connection's RefMut has gone away.
+        h.server_conn.lend_connection::<Entity, (), _>(|loan| {
+            assert!(matches!(loan, ConnectionLoan::Ended(_)));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        HANDLE.set(None);
+        within("discarded tree observer", wait).await;
+        h.shut_down().await;
+    });
+}

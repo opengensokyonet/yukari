@@ -782,3 +782,83 @@ fn closing_releases_an_empty_local_before_its_wait_is_polled_again() {
     assert!(reader.shared.lock_state().locals.is_empty());
     assert_eq!(poll_once(wait.as_mut(), &task.waker()), Poll::Ready(None));
 }
+
+#[test]
+fn external_visit_keeps_its_version_across_reentrant_changes_and_panic() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let first = writer.register_source();
+    let second = writer.register_source();
+    let local = addr("192.168.1.1:1000");
+    let a = addr("203.0.113.1:1001");
+    let b = addr("203.0.113.2:1002");
+    first.apply(ExternalAddressChange::Observed { local, external: a });
+    second.apply(ExternalAddressChange::Observed { local, external: b });
+    let before = collect_external(&reader, &local);
+    let mut seen = BTreeSet::new();
+    let version = reader.visit_external_addresses(&local, |peer| {
+        assert!(reader.shared.state.try_lock().is_ok());
+        if seen.is_empty() {
+            assert_eq!(collect_external(&reader, &local), before);
+            first.clear();
+            assert_ne!(reader.observation_version(&local), before.0);
+        }
+        assert!(seen.insert(*peer));
+    });
+    assert_eq!((version, seen), before);
+    assert_eq!(collect_external(&reader, &local).1, BTreeSet::from([b]));
+
+    assert!(
+        std::panic::catch_unwind(|| {
+            reader.visit_external_addresses(&local, |_| panic!("external visitor"));
+        })
+        .is_err()
+    );
+    assert!(!reader.shared.state.is_poisoned());
+    second.clear();
+    assert_eq!(
+        collect_external(&reader, &local),
+        (ObservationVersion::EMPTY, BTreeSet::new())
+    );
+}
+
+#[test]
+fn published_visit_keeps_its_version_across_reentrant_changes_and_panic() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let a = addr("203.0.113.1:1001");
+    let b = addr("203.0.113.2:1002");
+    writer.set_open_addresses([OpenAddress {
+        address: a,
+        local: Some(b),
+    }]);
+    writer.set_relay_addresses([b]);
+    let before = collect_published(&reader);
+    let mut seen = BTreeMap::new();
+    let version = reader.visit_published_candidates(|entry| {
+        assert!(reader.shared.state.try_lock().is_ok());
+        if seen.is_empty() {
+            assert_eq!(collect_published(&reader), before);
+            writer.set_relay_addresses([a]);
+            assert_ne!(reader.published_version(), before.0);
+        }
+        let old = seen.insert(*entry.address(), (entry.local().copied(), entry.kind()));
+        assert!(old.is_none());
+    });
+    assert_eq!((version, seen), before);
+    assert_eq!(
+        collect_published(&reader).1,
+        BTreeMap::from([(a, (None, CandidateKind::Relay))])
+    );
+
+    assert!(
+        std::panic::catch_unwind(|| {
+            reader.visit_published_candidates(|_| panic!("candidate visitor"));
+        })
+        .is_err()
+    );
+    assert!(!reader.shared.state.is_poisoned());
+    writer.set_relay_addresses([]);
+    assert_eq!(
+        collect_published(&reader).1,
+        BTreeMap::from([(a, (Some(b), CandidateKind::Open))])
+    );
+}
