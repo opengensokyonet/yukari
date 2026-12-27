@@ -83,14 +83,15 @@ pub(super) async fn candidates_return_after_withdrawal(recovery: Recovery) {
         address: open.0,
         local: None,
     }]);
-    probing
-        .tasks
-        .push(tokio::task::spawn_local(drive_entity_publisher(
-            probing.server_conn.clone(),
-            probing.table.reader.clone(),
-            probing.table.reader.clone(),
-            DELAY,
-        )));
+    let publisher = drive_entity_publisher(
+        probing.server_conn.clone(),
+        probing.table.reader.clone(),
+        probing.table.reader.clone(),
+        DELAY,
+    );
+    probing.tasks.push(tokio::task::spawn_local(
+        async move { publisher.await.unwrap() },
+    ));
     let initial = HashSet::from([original, relay, open]);
     expect_candidates(&probing.client_conn, &initial).await;
     let full = probe_quota(&probing.server_conn);

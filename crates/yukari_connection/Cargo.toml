@@ -6,6 +6,9 @@ publish.workspace = true
 license.workspace = true
 description = "Yukari NAT traversal protocol and connection capabilities"
 
+[features]
+test-util = []
+
 [dependencies]
 bytes.workspace = true
 nitori_bytes.workspace = true

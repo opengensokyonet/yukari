@@ -446,7 +446,7 @@ where
                 return Ok(());
             }
             if bucket.tokens < link_prepayment {
-                return Err(QuotaExhaustedError::new(
+                return Err(QuotaExhaustedError::unvalidated_target(
                     bucket.tokens,
                     link_prepayment,
                     Self::next_refill_delay(bucket, capacity, now),
@@ -457,8 +457,7 @@ where
         if self.unvalidated_targets.len() >= MAX_TRACKED_UNVALIDATED_TARGETS {
             self.prune_full_targets(capacity, prepaid_per_probe, now, &mut checked_add);
             if self.unvalidated_targets.len() >= MAX_TRACKED_UNVALIDATED_TARGETS {
-                return Err(QuotaExhaustedError::new(
-                    0,
+                return Err(QuotaExhaustedError::target_table_full(
                     link_prepayment,
                     Self::earliest_slot_release_delay(
                         &self.unvalidated_targets,
@@ -533,6 +532,64 @@ where
                 },
             );
         }
+    }
+}
+
+/// Probe admission fixtures for testing drivers against the real target limits.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::*;
+    use crate::quota::ProbeQuotaConfig;
+    use core::net::SocketAddrV4;
+
+    /// Check another probe after a target spent its full burst at time zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the target refusal if the allowance has not yet refilled.
+    pub fn check_depleted_target(elapsed: Duration) -> Result<(), QuotaExhaustedError> {
+        let mut tracker = UnvalidatedPrepaymentTracker::for_client();
+        let target = Ipv4Addr::new(192, 0, 2, 1);
+        tracker.unvalidated_targets.insert(
+            UnvalidatedTargetKey::V4(target),
+            TargetBucket {
+                tokens: 0,
+                last_refill: Duration::ZERO,
+            },
+        );
+        check(tracker, target, elapsed)
+    }
+
+    /// Check a new target after every slot prepaid one probe at time zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the table refusal if no slot has been released.
+    pub fn check_full_target_table(elapsed: Duration) -> Result<(), QuotaExhaustedError> {
+        let mut tracker = UnvalidatedPrepaymentTracker::for_client();
+        for octet in (1..=u8::MAX).take(MAX_TRACKED_UNVALIDATED_TARGETS) {
+            tracker.unvalidated_targets.insert(
+                UnvalidatedTargetKey::V4(Ipv4Addr::new(192, 0, 2, octet)),
+                TargetBucket {
+                    tokens: ProbeQuotaConfig::standard().prepaid_per_probe(),
+                    last_refill: Duration::ZERO,
+                },
+            );
+        }
+        check(tracker, Ipv4Addr::new(198, 51, 100, 1), elapsed)
+    }
+
+    fn check(
+        mut tracker: UnvalidatedPrepaymentTracker<Duration>,
+        target: Ipv4Addr,
+        elapsed: Duration,
+    ) -> Result<(), QuotaExhaustedError> {
+        let pair = PairAddresses::V4 {
+            entity: SocketAddrV4::new(target, 443),
+            client: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 1), 5000),
+        };
+        let bytes = ProbeQuotaConfig::standard().prepaid_per_probe();
+        tracker.check_target_charge(pair, bytes, bytes, elapsed, Duration::checked_add)
     }
 }
 

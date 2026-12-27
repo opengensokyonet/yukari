@@ -109,8 +109,8 @@ impl PublishTable {
         self.next_generation
     }
 
-    #[cfg(test)]
-    fn set_next_generation_for_test(&mut self, next: u64) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn set_next_generation_for_test(&mut self, next: u64) {
         self.next_generation = next;
     }
 

@@ -11,10 +11,14 @@ use std::{
 use super::*;
 use crate::test_support::{TestLink, WakeCounter, addr, poll_once};
 
+fn version(id: u64) -> ObservationVersion {
+    core::num::NonZeroU64::new(id).unwrap().into()
+}
+
 fn collect_external(
     lookup: &impl ExternalAddressLookup<TestLink>,
     local: &SocketAddr,
-) -> (u64, BTreeSet<SocketAddr>) {
+) -> (ObservationVersion, BTreeSet<SocketAddr>) {
     let mut out = BTreeSet::new();
     let version = lookup.visit_external_addresses(local, |peer| {
         out.insert(*peer);
@@ -43,14 +47,14 @@ fn unit_and_forwarding_impls_work() {
     assert_eq!(().network_epoch(), 0);
     assert_eq!(
         ExternalAddressLookup::<TestLink>::observation_version(&(), &local),
-        0
+        ObservationVersion::EMPTY
     );
     let mut visited = 0usize;
     assert_eq!(
         ExternalAddressLookup::<TestLink>::visit_external_addresses(&(), &local, |_| {
             visited += 1;
         }),
-        0
+        ObservationVersion::EMPTY
     );
     assert_eq!(
         PublishedCandidateAddresses::<TestLink>::published_version(&()),
@@ -73,7 +77,7 @@ fn unit_and_forwarding_impls_work() {
             pin!(ExternalAddressLookup::<TestLink>::wait_external_change(
                 &(),
                 &local,
-                0
+                ObservationVersion::EMPTY
             )),
             Waker::noop()
         ),
@@ -103,8 +107,8 @@ fn unit_and_forwarding_impls_work() {
         local,
         external: addr("203.0.113.1:5000"),
     });
-    assert_eq!(ref_reader.observation_version(&local), 1);
-    assert_eq!(arc_reader.observation_version(&local), 1);
+    assert_eq!(ref_reader.observation_version(&local), version(1));
+    assert_eq!(arc_reader.observation_version(&local), version(1));
 
     let mut fut_ref = pin!(ref_reader.wait_network_change(0));
     assert_eq!(poll_once(fut_ref.as_mut(), Waker::noop()), Poll::Pending);
@@ -114,8 +118,11 @@ fn unit_and_forwarding_impls_work() {
         Poll::Ready(Some(1))
     );
 
-    let fut_arc = pin!(arc_reader.wait_external_change(&local, 0));
-    assert_eq!(poll_once(fut_arc, Waker::noop()), Poll::Ready(Some(1)));
+    let fut_arc = pin!(arc_reader.wait_external_change(&local, ObservationVersion::EMPTY));
+    assert_eq!(
+        poll_once(fut_arc, Waker::noop()),
+        Poll::Ready(Some(version(1)))
+    );
 }
 
 #[test]
@@ -129,7 +136,7 @@ fn layer1_is_strictly_isolated_from_layers_2_and_3() {
     let waker_l3 = WakeCounter::new();
 
     let mut wait_l1 = pin!(reader.wait_network_change(0));
-    let mut wait_l2 = pin!(reader.wait_external_change(&local, 0));
+    let mut wait_l2 = pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY));
     let mut wait_l3 = pin!(reader.wait_published_change(0));
 
     assert_eq!(
@@ -222,8 +229,8 @@ fn layer2_targeted_wakeup_and_duplicate_suppression() {
     let waker_a = WakeCounter::new();
     let waker_b = WakeCounter::new();
 
-    let mut wait_a = pin!(reader.wait_external_change(&local_a, 0));
-    let mut wait_b = pin!(reader.wait_external_change(&local_b, 0));
+    let mut wait_a = pin!(reader.wait_external_change(&local_a, ObservationVersion::EMPTY));
+    let mut wait_b = pin!(reader.wait_external_change(&local_b, ObservationVersion::EMPTY));
     assert_eq!(poll_once(wait_a.as_mut(), &waker_a.waker()), Poll::Pending);
     assert_eq!(poll_once(wait_b.as_mut(), &waker_b.waker()), Poll::Pending);
 
@@ -236,29 +243,35 @@ fn layer2_targeted_wakeup_and_duplicate_suppression() {
     assert_eq!(waker_b.count(), 0);
     assert_eq!(
         poll_once(wait_a.as_mut(), &waker_a.waker()),
-        Poll::Ready(Some(1))
+        Poll::Ready(Some(version(1)))
     );
     assert_eq!(poll_once(wait_b.as_mut(), &waker_b.waker()), Poll::Pending);
     assert_eq!(
         collect_external(&reader, &local_a),
-        (1, BTreeSet::from([ext_1]))
+        (version(1), BTreeSet::from([ext_1]))
     );
-    assert_eq!(collect_external(&reader, &local_b), (0, BTreeSet::new()));
+    assert_eq!(
+        collect_external(&reader, &local_b),
+        (ObservationVersion::EMPTY, BTreeSet::new())
+    );
 
     // Re-reporting the same external address does not bump version or wake.
-    let mut wait_a2 = pin!(reader.wait_external_change(&local_a, 1));
+    let mut wait_a2 = pin!(reader.wait_external_change(&local_a, version(1)));
     assert_eq!(poll_once(wait_a2.as_mut(), &waker_a.waker()), Poll::Pending);
     source.apply(ExternalAddressChange::Observed {
         local: local_a,
         external: ext_1,
     });
-    assert_eq!(reader.observation_version(&local_a), 1);
+    assert_eq!(reader.observation_version(&local_a), version(1));
     assert_eq!(waker_a.count(), 1);
     assert_eq!(waker_b.count(), 0);
 
     // Lost on an unseen local does nothing.
     source.apply(ExternalAddressChange::Lost { local: local_b });
-    assert_eq!(reader.observation_version(&local_b), 0);
+    assert_eq!(
+        reader.observation_version(&local_b),
+        ObservationVersion::EMPTY
+    );
     assert_eq!(waker_b.count(), 0);
 
     // Updating local_a to a new address wakes only local_a.
@@ -270,11 +283,11 @@ fn layer2_targeted_wakeup_and_duplicate_suppression() {
     assert_eq!(waker_b.count(), 0);
     assert_eq!(
         poll_once(wait_a2.as_mut(), &waker_a.waker()),
-        Poll::Ready(Some(2))
+        Poll::Ready(Some(version(2)))
     );
     assert_eq!(
         collect_external(&reader, &local_a),
-        (2, BTreeSet::from([ext_2]))
+        (version(2), BTreeSet::from([ext_2]))
     );
 }
 
@@ -294,25 +307,25 @@ fn multi_source_isolation_retains_remaining_observations() {
     });
     assert_eq!(
         collect_external(&reader, &local_a),
-        (1, BTreeSet::from([ext_shared]))
+        (version(1), BTreeSet::from([ext_shared]))
     );
 
     let waker = WakeCounter::new();
-    let mut wait = pin!(reader.wait_external_change(&local_a, 1));
+    let mut wait = pin!(reader.wait_external_change(&local_a, version(1)));
     assert_eq!(poll_once(wait.as_mut(), &waker.waker()), Poll::Pending);
 
     source2.apply(ExternalAddressChange::Observed {
         local: local_a,
         external: ext_shared,
     });
-    assert_eq!(reader.observation_version(&local_a), 1);
+    assert_eq!(reader.observation_version(&local_a), version(1));
     assert_eq!(waker.count(), 0);
 
     // Losing source1 keeps source2's observation without bumping or waking.
     source1.apply(ExternalAddressChange::Lost { local: local_a });
     assert_eq!(
         collect_external(&reader, &local_a),
-        (1, BTreeSet::from([ext_shared]))
+        (version(1), BTreeSet::from([ext_shared]))
     );
     assert_eq!(waker.count(), 0);
 
@@ -324,23 +337,26 @@ fn multi_source_isolation_retains_remaining_observations() {
     assert_eq!(waker.count(), 1);
     assert_eq!(
         poll_once(wait.as_mut(), &waker.waker()),
-        Poll::Ready(Some(2))
+        Poll::Ready(Some(version(2)))
     );
     assert_eq!(
         collect_external(&reader, &local_a),
-        (2, BTreeSet::from([ext_shared, ext_other]))
+        (version(2), BTreeSet::from([ext_shared, ext_other]))
     );
 
     // Dropping source1 removes only ext_other, leaving ext_shared from source2.
     drop(source1);
     assert_eq!(
         collect_external(&reader, &local_a),
-        (3, BTreeSet::from([ext_shared]))
+        (version(3), BTreeSet::from([ext_shared]))
     );
 
     // Dropping source2 empties local_a.
     drop(source2);
-    assert_eq!(collect_external(&reader, &local_a), (4, BTreeSet::new()));
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (ObservationVersion::EMPTY, BTreeSet::new())
+    );
 }
 
 #[test]
@@ -412,7 +428,10 @@ fn layer3_published_dedup_priority_and_observation_integration() {
     // Losing the underlying observation while Relay still covers shared_addr
     // updates Layer 2 but does not change Layer 3.
     source.apply(ExternalAddressChange::Lost { local: local_a });
-    assert_eq!(collect_external(&reader, &local_a), (2, BTreeSet::new()));
+    assert_eq!(
+        collect_external(&reader, &local_a),
+        (ObservationVersion::EMPTY, BTreeSet::new())
+    );
     assert_eq!(reader.published_version(), 4);
     assert_eq!(waker.count(), 0);
 
@@ -481,7 +500,7 @@ fn wakers_can_reenter_the_table_on_replacement_cancellation_and_notification() {
     let local = addr("192.0.2.1:1000");
     {
         let mut network = pin!(reader.wait_network_change(0));
-        let mut external = pin!(reader.wait_external_change(&local, 0));
+        let mut external = pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY));
         let mut published = pin!(reader.wait_published_change(0));
         for _ in 0..2 {
             assert_eq!(poll_once(network.as_mut(), &probe()), Poll::Pending);
@@ -513,8 +532,8 @@ fn cancellation_safety_removes_waiters_without_leaking() {
 
     {
         let mut f1 = pin!(reader.wait_network_change(0));
-        let mut f2 = pin!(reader.wait_external_change(&unseen_local, 0));
-        let mut f3 = pin!(reader.wait_external_change(&observed_local, 1));
+        let mut f2 = pin!(reader.wait_external_change(&unseen_local, ObservationVersion::EMPTY));
+        let mut f3 = pin!(reader.wait_external_change(&observed_local, version(1)));
         let mut f4 = pin!(reader.wait_published_change(1));
 
         assert_eq!(poll_once(f1.as_mut(), &waker1.waker()), Poll::Pending);
@@ -576,7 +595,7 @@ fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
     let w3 = WakeCounter::new();
 
     let mut wait_l1 = pin!(reader.wait_network_change(0));
-    let mut wait_l2 = pin!(reader.wait_external_change(&local, 0));
+    let mut wait_l2 = pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY));
     let mut wait_l3 = pin!(reader.wait_published_change(0));
 
     assert_eq!(poll_once(wait_l1.as_mut(), &w1.waker()), Poll::Pending);
@@ -607,7 +626,7 @@ fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
     assert_eq!(w3.count(), 1);
     assert_eq!(
         poll_once(wait_l2.as_mut(), &w2.waker()),
-        Poll::Ready(Some(1))
+        Poll::Ready(Some(version(1)))
     );
     assert_eq!(
         poll_once(wait_l3.as_mut(), &w3.waker()),
@@ -615,18 +634,18 @@ fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
     );
 
     // Re-arm Layer 2 and Layer 3 waits at version 1, then drop the last source.
-    let mut wait_l2_next = pin!(reader.wait_external_change(&local, 1));
+    let mut wait_l2_next = pin!(reader.wait_external_change(&local, version(1)));
     let mut wait_l3_next = pin!(reader.wait_published_change(1));
     assert_eq!(poll_once(wait_l2_next.as_mut(), &w2.waker()), Poll::Pending);
     assert_eq!(poll_once(wait_l3_next.as_mut(), &w3.waker()), Poll::Pending);
 
     drop(source);
 
-    // Layer 2 & 3 had clearing changes (version -> 2), so they observe Some(2)
-    // first before closing.
+    // Both layers report the clearing before closure.
+    assert!(reader.shared.lock_state().locals.is_empty());
     assert_eq!(
         poll_once(wait_l2_next.as_mut(), &w2.waker()),
-        Poll::Ready(Some(2))
+        Poll::Ready(Some(ObservationVersion::EMPTY))
     );
     assert_eq!(
         poll_once(wait_l3_next.as_mut(), &w3.waker()),
@@ -639,11 +658,127 @@ fn dropping_all_writers_and_sources_closes_and_wakes_waiters() {
         Poll::Ready(None)
     );
     assert_eq!(
-        poll_once(pin!(reader.wait_external_change(&local, 2)), Waker::noop()),
+        poll_once(
+            pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY)),
+            Waker::noop()
+        ),
         Poll::Ready(None)
     );
     assert_eq!(
         poll_once(pin!(reader.wait_published_change(2)), Waker::noop()),
         Poll::Ready(None)
     );
+}
+
+#[test]
+fn identity_allocation_stops_before_reusing_zero() {
+    assert_eq!(next_id(u64::MAX - 1), Some(core::num::NonZeroU64::MAX));
+    assert_eq!(next_id(u64::MAX), None);
+}
+
+#[test]
+fn nonempty_versions_are_table_wide_and_empty_locals_do_not_accumulate() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let source = writer.register_source();
+    let external = addr("203.0.113.7:40000");
+    for port in 1..=1024u16 {
+        let local = SocketAddr::from(([192, 0, 2, 1], port));
+        source.apply(ExternalAddressChange::Observed { local, external });
+        let seen = reader.observation_version(&local);
+        assert_eq!(seen, version(port.into()));
+        assert_eq!(reader.shared.lock_state().locals.len(), 1);
+        source.apply(ExternalAddressChange::Lost { local });
+        assert!(reader.shared.lock_state().locals.is_empty());
+        assert_eq!(
+            poll_once(
+                pin!(reader.wait_external_change(&local, seen)),
+                Waker::noop()
+            ),
+            Poll::Ready(Some(ObservationVersion::EMPTY))
+        );
+    }
+}
+
+#[test]
+fn cancelled_wait_from_a_pruned_entry_cannot_displace_a_new_wait() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let source = writer.register_source();
+    let local = addr("192.0.2.1:4000");
+    let external = addr("203.0.113.7:40000");
+    let old_task = WakeCounter::new();
+    let new_task = WakeCounter::new();
+    let mut old = Box::pin(reader.wait_external_change(&local, ObservationVersion::EMPTY));
+    assert!(poll_once(old.as_mut(), &old_task.waker()).is_pending());
+    source.apply(ExternalAddressChange::Observed { local, external });
+    let seen = reader.observation_version(&local);
+    source.clear();
+    assert!(reader.shared.lock_state().locals.is_empty());
+    assert_eq!(old_task.count(), 1);
+
+    let mut current = pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY));
+    assert!(poll_once(current.as_mut(), &new_task.waker()).is_pending());
+    assert!(poll_once(old.as_mut(), &old_task.waker()).is_pending());
+    drop(old);
+    assert_eq!(
+        reader.shared.lock_state().locals[&local]
+            .waiters
+            .waiters
+            .len(),
+        1
+    );
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| source.apply(ExternalAddressChange::Observed { local, external }));
+    });
+    let latest = reader.observation_version(&local);
+    assert_ne!(latest, seen);
+    assert_ne!(latest, ObservationVersion::EMPTY);
+    assert_eq!(new_task.count(), 1);
+    assert_eq!(old_task.count(), 1);
+    assert_eq!(
+        poll_once(current.as_mut(), &new_task.waker()),
+        Poll::Ready(Some(latest))
+    );
+    assert_eq!(
+        poll_once(
+            pin!(reader.wait_external_change(&local, seen)),
+            Waker::noop()
+        ),
+        Poll::Ready(Some(latest))
+    );
+}
+
+#[test]
+fn concurrent_sources_allocate_distinct_versions_and_release_their_locals() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let external = addr("203.0.113.7:40000");
+    let locals = [addr("192.0.2.1:4000"), addr("192.0.2.2:4000")];
+    let sources = [writer.register_source(), writer.register_source()];
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (source, local) in sources.iter().zip(locals) {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                source.apply(ExternalAddressChange::Observed { local, external });
+            });
+        }
+    });
+    let ids = locals.map(|local| reader.observation_version(&local));
+    assert!(ids.contains(&version(1)) && ids.contains(&version(2)));
+    drop(sources);
+    assert!(reader.shared.lock_state().locals.is_empty());
+}
+
+#[test]
+fn closing_releases_an_empty_local_before_its_wait_is_polled_again() {
+    let SharedAddressTable { writer, reader } = shared_address_table::<TestLink>();
+    let local = addr("192.0.2.1:4000");
+    let task = WakeCounter::new();
+    let mut wait = pin!(reader.wait_external_change(&local, ObservationVersion::EMPTY));
+    assert!(poll_once(wait.as_mut(), &task.waker()).is_pending());
+    drop(writer);
+    assert_eq!(task.count(), 1);
+    assert!(reader.shared.lock_state().locals.is_empty());
+    assert_eq!(poll_once(wait.as_mut(), &task.waker()), Poll::Ready(None));
 }

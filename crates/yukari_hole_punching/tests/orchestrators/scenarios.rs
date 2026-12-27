@@ -298,12 +298,13 @@ fn drive_case(connector: Connector) {
             server_conn.clone(),
             server_table.reader.clone(),
         )));
-        let entity_task = tokio::task::spawn_local(drive_entity_publisher(
+        let publisher = drive_entity_publisher(
             server_conn.clone(),
             server_table.reader.clone(),
             server_table.reader.clone(),
             core::time::Duration::from_secs(10),
-        ));
+        );
+        let entity_task = tokio::task::spawn_local(async move { publisher.await.unwrap() });
         let attempts = Rc::new(RefCell::new(Vec::<Instant>::new()));
         // The memory binding reaches any IPv4 peer. Loopback is filtered
         // out of address selection, so only the original local is eligible
@@ -706,6 +707,7 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 .unwrap();
             within("external entity publisher exits on Disabled", entity_task)
                 .await
+                .unwrap()
                 .unwrap();
             within(
                 "external client orchestrator exits on Disabled",
@@ -750,5 +752,55 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 within("task ended", task).await.unwrap();
             }
         }
+    });
+}
+
+#[test]
+fn entity_publisher_reports_generation_exhaustion() {
+    use super::client_prepayment::{ClientPrepaymentRig, DriverMode};
+    use nitori_driver::need::Cap;
+    use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
+    use yukari_connection::{
+        capabilities::{EntityMutationError, YukariEntityCap},
+        publish_table::PublishSlotError,
+    };
+
+    run(async {
+        let rig = ClientPrepaymentRig::start(
+            402,
+            addr("198.51.100.1:443"),
+            addr("192.0.2.1:50000"),
+            8,
+            20,
+            DriverMode::None,
+        )
+        .await;
+        type Entity = Cap<YukariEntityCap<BaseServerChoices, BaseParts>>;
+        rig.server_conn.lend_connection::<Entity, (), _>(|loan| {
+            let ConnectionLoan::Live(mut guard) = loan else {
+                panic!("server ended before publication");
+            };
+            guard.exhaust_publish_generations_for_test().unwrap();
+        });
+        let table = shared_address_table::<NoAddressLink>();
+        table.writer.set_relay_addresses([addr("203.0.113.7:443")]);
+        let result = within(
+            "publisher reports exhausted generations",
+            drive_entity_publisher(rig.server_conn.clone(), table.reader, (), Duration::ZERO),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(EntityMutationError::Publish {
+                source: PublishSlotError::GenerationExhausted,
+            })
+        );
+        rig.server_conn.lend_connection::<Entity, (), _>(|loan| {
+            let ConnectionLoan::Live(guard) = loan else {
+                panic!("publication failure closed the connection");
+            };
+            assert_eq!(guard.publish_table().unwrap().active_count(), 0);
+        });
+        rig.finish().await;
     });
 }

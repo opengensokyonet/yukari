@@ -1,6 +1,6 @@
 //! Connection-tree driver state for the Yukari extension.
 
-use core::{ops::Sub, task::Waker, time::Duration};
+use core::{ops::Sub, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nitori_driver::{
@@ -121,14 +121,13 @@ pub struct YukariState<I> {
     pub(crate) control_pending: bool,
     pub(crate) pairing_required_close: bool,
     observations: observation::Observations,
-    pub(crate) observer_wakers: Vec<Waker>,
     pub(crate) observer_epoch: u64,
 }
 
 mod entity_probe;
 mod paired_path;
 mod path_events;
-mod prepayment;
+pub(crate) mod prepayment;
 use entity_probe::PendingProbe;
 pub use entity_probe::{EntityProbe, EntityProbeObservation, EntityProbeOutcome, ProbeFailure};
 mod observation;
@@ -165,7 +164,6 @@ impl<I> YukariState<I> {
             control_pending: false,
             pairing_required_close: false,
             observations: observation::Observations::default(),
-            observer_wakers: Vec::new(),
             observer_epoch: 0,
         }
     }
@@ -284,18 +282,6 @@ impl<I> YukariState<I> {
         self.actor_waker = Some(waker);
     }
 
-    pub(crate) fn register_observer_waker(&mut self, waker: &Waker) {
-        if !self.has_observer_waker(waker) {
-            self.observer_wakers.push(waker.clone());
-        }
-    }
-
-    pub(crate) fn has_observer_waker(&self, waker: &Waker) -> bool {
-        self.observer_wakers
-            .iter()
-            .any(|existing| existing.will_wake(waker))
-    }
-
     pub(crate) fn fail_local_configuration(&mut self) {
         self.phase = MechanismPhase::Disabled;
         self.wake_observers();
@@ -308,9 +294,6 @@ impl<I> YukariState<I> {
     pub(crate) fn wake_observers(&mut self) {
         self.observer_epoch = self.observer_epoch.wrapping_add(1);
         self.observations.notify();
-        for waker in self.observer_wakers.drain(..) {
-            waker.wake();
-        }
     }
 
     pub(crate) fn prune_ended_entity_paths(

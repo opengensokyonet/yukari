@@ -8,6 +8,9 @@ use nitori_clock::MonotonicClock;
 use snafu::Snafu;
 use yukari_wire::reachability::Reachability;
 
+#[cfg(feature = "test-util")]
+pub use crate::driver_state::prepayment::test_util;
+
 /// Minimum QUIC datagram size in bytes (RFC 9000 §14.1).
 pub const MIN_DATAGRAM_SIZE: u64 = 1200;
 
@@ -296,44 +299,126 @@ impl ProbePrepayment {
     }
 }
 
-/// Probe quota could not satisfy a charge request.
+/// Connection balance and charge at the time of a refused probe.
 ///
-/// This error may reflect either the per-connection probe token bucket or the
-/// prepayment budget that the client and the entity each keep per unvalidated
-/// target (including when the tracked unvalidated-target table is full).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
-#[snafu(display("probe quota exhausted: {available} bytes available, {required} bytes required"))]
-pub struct QuotaExhaustedError {
+/// ```compile_fail
+/// use yukari_connection::quota::ConnectionShortfall;
+/// use std::time::Duration;
+/// let _ = ConnectionShortfall { available: 1, required: 0, retry_after: Duration::ZERO };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionShortfall {
     available: u64,
     required: u64,
     retry_after: Duration,
 }
 
+/// Unvalidated target allowance and prepayment at the time of refusal.
+///
+/// ```compile_fail
+/// use yukari_connection::quota::TargetShortfall;
+/// use std::time::Duration;
+/// let _ = TargetShortfall { available: 512, required: 512, retry_after: Duration::from_secs(1) };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetShortfall {
+    available: u64,
+    required: u64,
+    retry_after: Duration,
+}
+
+/// Prepayment and earliest slot release for an untracked target.
+///
+/// ```compile_fail
+/// use yukari_connection::quota::TargetTableWait;
+/// use std::time::Duration;
+/// let _ = TargetTableWait { required: 0, retry_after: Duration::from_secs(1) };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetTableWait {
+    required: u64,
+    retry_after: Duration,
+}
+
+/// The limit that refused a probe at admission time.
+///
+/// Measurements come from the rejecting limit. Inspect them with
+/// [`Self::available`], [`Self::required`] and [`Self::retry_after`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Snafu)]
+pub enum QuotaExhaustedError {
+    /// The connection bucket cannot pay while preserving its reserve.
+    #[snafu(display(
+        "connection probe quota exhausted: {} bytes available, {} bytes required",
+        shortfall.available, shortfall.required
+    ))]
+    Connection {
+        /// Balance, charge including any reserve, and time until refill.
+        shortfall: ConnectionShortfall,
+    },
+    /// The unvalidated target cannot accept another prepayment.
+    #[snafu(display(
+        "unvalidated target quota exhausted: {} bytes available, {} bytes required",
+        shortfall.available, shortfall.required
+    ))]
+    UnvalidatedTarget {
+        /// Allowance, prepayment, and time until target refill.
+        shortfall: TargetShortfall,
+    },
+    /// A new target needs a slot. Tracked targets can still be probed.
+    #[snafu(display("unvalidated target table full"))]
+    TargetTableFull {
+        /// Prepayment and expected wait for a slot.
+        wait: TargetTableWait,
+    },
+}
+
 impl QuotaExhaustedError {
-    pub(crate) const fn new(available: u64, required: u64, retry_after: Duration) -> Self {
-        Self {
-            available,
-            required,
-            retry_after,
+    pub(crate) fn unvalidated_target(available: u64, required: u64, retry_after: Duration) -> Self {
+        debug_assert!(available < required);
+        Self::UnvalidatedTarget {
+            shortfall: TargetShortfall {
+                available,
+                required,
+                retry_after,
+            },
         }
     }
 
-    /// Bytes currently available in the limiting bucket (connection-level or
-    /// per-unvalidated-target; `0` if rejected because the target table is
-    /// full) after time refill.
+    pub(crate) fn target_table_full(required: u64, retry_after: Duration) -> Self {
+        debug_assert!(required > 0);
+        Self::TargetTableFull {
+            wait: TargetTableWait {
+                required,
+                retry_after,
+            },
+        }
+    }
+
+    /// Bytes available in the limiting bucket, or zero without a target slot.
     pub const fn available(&self) -> u64 {
-        self.available
+        match self {
+            Self::Connection { shortfall } => shortfall.available,
+            Self::UnvalidatedTarget { shortfall } => shortfall.available,
+            Self::TargetTableFull { .. } => 0,
+        }
     }
 
-    /// Minimum bytes required to satisfy the probe charge (including any
-    /// client reserve).
+    /// Minimum bytes needed for this charge, including any client reserve.
     pub const fn required(&self) -> u64 {
-        self.required
+        match self {
+            Self::Connection { shortfall } => shortfall.required,
+            Self::UnvalidatedTarget { shortfall } => shortfall.required,
+            Self::TargetTableFull { wait } => wait.required,
+        }
     }
 
-    /// Suggested wait duration until the next discrete refill opportunity.
+    /// Suggested wait until the next refill or slot release.
     pub const fn retry_after(&self) -> Duration {
-        self.retry_after
+        match self {
+            Self::Connection { shortfall } => shortfall.retry_after,
+            Self::UnvalidatedTarget { shortfall } => shortfall.retry_after,
+            Self::TargetTableFull { wait } => wait.retry_after,
+        }
     }
 }
 
@@ -464,18 +549,13 @@ where
         let reserve = self.config.reserve().for_reachability(reachability);
         // invariant: `ProbeQuotaConfig::new` guarantees `reserve.punch() + prepaid_per_probe` fits in `u64`.
         let required = prepaid + reserve;
-        let Some(after_charge) = self.tokens.checked_sub(prepaid) else {
-            return Err(QuotaExhaustedError {
-                available: self.tokens,
-                required,
-                retry_after: self.next_refill_delay(now),
-            });
-        };
-        if after_charge < reserve {
-            return Err(QuotaExhaustedError {
-                available: self.tokens,
-                required,
-                retry_after: self.next_refill_delay(now),
+        if self.tokens < required {
+            return Err(QuotaExhaustedError::Connection {
+                shortfall: ConnectionShortfall {
+                    available: self.tokens,
+                    required,
+                    retry_after: self.next_refill_delay(now),
+                },
             });
         }
         Ok(prepaid)
@@ -518,10 +598,12 @@ where
         self.refill_with(now, checked_add);
         let required = self.config.prepaid_per_probe();
         if self.tokens < required {
-            return Err(QuotaExhaustedError {
-                available: self.tokens,
-                required,
-                retry_after: self.next_refill_delay(now),
+            return Err(QuotaExhaustedError::Connection {
+                shortfall: ConnectionShortfall {
+                    available: self.tokens,
+                    required,
+                    retry_after: self.next_refill_delay(now),
+                },
             });
         }
         Ok(required)

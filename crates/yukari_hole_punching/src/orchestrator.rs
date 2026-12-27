@@ -20,7 +20,7 @@ use yukari_connection::candidate_table::{CandidateEntry, CandidateTable};
 use yukari_connection::capabilities::{PairedPath, PathAbandonment, ProbeQuotaSnapshot};
 use yukari_connection::pairing::ClientPairingCore;
 use yukari_connection::policy::AddressFilterPolicy;
-use yukari_connection::quota::ProbeTokenBucket;
+use yukari_connection::quota::{ProbeTokenBucket, QuotaExhaustedError};
 
 mod backoff;
 mod refusals;
@@ -30,7 +30,7 @@ mod target_waits;
 use backoff::BackoffState;
 pub(crate) use refusals::AddressPair;
 use refusals::Refusals;
-use selection::{PairSelection, bytes_after_probe, orchestrator_priority};
+use selection::{PairSelection, orchestrator_priority};
 use target_waits::TargetWaits;
 
 /// Maximum number of unexpired retry backoff entries retained for addresses
@@ -65,21 +65,37 @@ impl LocalSocketInfo {
     }
 }
 
+/// The local end and the wire addresses selected for one pairing attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairAttempt {
+    /// Local socket address to probe from.
+    pub local: SocketAddr,
+    /// The entity candidate and the client address advertised to it.
+    pub addresses: PairAddresses,
+}
+
+impl PairAttempt {
+    pub(crate) fn address_pair(self) -> AddressPair {
+        AddressPair {
+            local: self.local,
+            entity: self.addresses.entity(),
+        }
+    }
+}
+
 /// Action emitted by [`ClientOrchestrator::poll_actions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientOrchestratorAction {
-    /// Start pairing toward `addresses` from `local` for candidate
+    /// Start pairing using `attempt` for candidate
     /// `(reachability, generation)`.
     ///
     /// The caller is responsible for allocating a `PathId`, calling
     /// [`ClientPairingCore::begin_pair`], and feeding back
-    /// [`ClientOrchestrator::on_pair_started`] or
-    /// [`ClientOrchestrator::on_pair_start_failed`].
+    /// [`ClientOrchestrator::on_pair_started`], [`ClientOrchestrator::on_quota_refused`]
+    /// or [`ClientOrchestrator::on_pair_start_failed`].
     StartPair {
-        /// Selected entity and client socket addresses.
-        addresses: PairAddresses,
-        /// Local socket address to probe from.
-        local: SocketAddr,
+        /// Pass this selection back when reporting the outcome.
+        attempt: PairAttempt,
         /// Advertised reachability of the candidate.
         reachability: Reachability,
         /// Observed candidate generation.
@@ -113,6 +129,20 @@ struct ActiveDirectPath<I> {
     pair: Option<AddressPair>,
     last_new_ack_at: I,
     last_ping_sent_at: Option<I>,
+}
+
+/// Take the host snapshot before any pending path action is committed.
+pub(crate) fn collect_target_waits(
+    candidates: &[CandidateEntry],
+    mut query: impl FnMut(SocketAddr) -> Option<Duration>,
+) -> BTreeMap<SocketAddr, Duration> {
+    candidates
+        .iter()
+        .filter_map(|entry| {
+            let wait = query(entry.address)?;
+            (!wait.is_zero()).then_some((entry.address, wait))
+        })
+        .collect()
 }
 
 pub(crate) enum PairBudget<I> {
@@ -179,29 +209,17 @@ where
 
     /// Records that pairing on `path_id` was started.
     ///
-    /// `local` is this client's own address and `entity_addr` the candidate of
-    /// the peer: `local` and `addresses.entity()` of the
-    /// [`StartPair`](ClientOrchestratorAction::StartPair). If the path fails,
-    /// the next attempt at this candidate is from the local end after `local`.
-    pub fn on_pair_started(
-        &mut self,
-        path_id: PathId,
-        local: SocketAddr,
-        entity_addr: SocketAddr,
-        _now: I,
-    ) {
-        self.started(path_id, local, entity_addr);
+    /// If the path fails, the next attempt at this candidate starts after
+    /// `attempt.local` in the host's list of local ends.
+    pub fn on_pair_started(&mut self, path_id: PathId, attempt: PairAttempt, _now: I) {
+        self.started(path_id, attempt);
     }
 
-    pub(crate) fn started(&mut self, path_id: PathId, local: SocketAddr, entity_addr: SocketAddr) {
-        // The connection no longer refuses this pair.
-        self.refusals.pair_started(local, entity_addr);
-        let pair = AddressPair {
-            entity: entity_addr,
-            local,
-        };
+    pub(crate) fn started(&mut self, path_id: PathId, attempt: PairAttempt) {
+        let pair = attempt.address_pair();
+        self.refusals.pair_started(pair);
         self.probing_paths.insert(path_id, pair);
-        if let Some(backoff) = self.backoffs.get_mut(&entity_addr) {
+        if let Some(backoff) = self.backoffs.get_mut(&pair.entity) {
             backoff.wait.deadline_armed = false;
         }
     }
@@ -220,20 +238,19 @@ where
         self.backoffs.remove(&entity_addr);
     }
 
-    /// Records that `entity_addr` is a preferred address, which the initial
-    /// path has to migrate to before another path uses it from `local`.
+    /// Records that `pair.entity` is a preferred address, which the initial
+    /// path has to migrate to before another path uses it from `pair.local`.
     ///
     /// Other local ends remain a choice at once. This one is retried after
     /// the exponential backoff, as the initial path can leave it meanwhile.
     pub(crate) fn on_migration_required_with(
         &mut self,
-        local: SocketAddr,
-        entity_addr: SocketAddr,
+        pair: AddressPair,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
         self.refusals
-            .refuse_pair(local, entity_addr, &self.config, now, checked_add);
+            .refuse_pair(pair, &self.config, now, checked_add);
     }
 
     /// Records that `path_id` completed validation, moving it into active
@@ -282,35 +299,22 @@ where
     /// created, escalating exponential retry backoff of the candidate so failed
     /// starts do not tight-loop.
     ///
-    /// `local` is this client's own address and `entity_addr` the candidate of
-    /// the peer: `local` and `addresses.entity()` of the
-    /// [`StartPair`](ClientOrchestratorAction::StartPair). The attempt after the
-    /// wait is from the next usable local end after `local` in the list given to
-    /// [`Self::poll_actions`], and from the first again after the last.
-    pub fn on_pair_start_failed<C>(
-        &mut self,
-        clock: &C,
-        local: SocketAddr,
-        entity_addr: SocketAddr,
-        now: I,
-    ) where
+    /// The next attempt starts after `attempt.local` in the list given to
+    /// [`Self::poll_actions`], wrapping around after the last local end.
+    pub fn on_pair_start_failed<C>(&mut self, clock: &C, attempt: PairAttempt, now: I)
+    where
         C: MonotonicClock<Instant = I>,
     {
-        self.on_pair_start_failed_with(local, entity_addr, now, |at, by| clock.checked_add(at, by));
+        self.on_pair_start_failed_with(attempt, now, |at, by| clock.checked_add(at, by));
     }
 
     pub(crate) fn on_pair_start_failed_with(
         &mut self,
-        local: SocketAddr,
-        entity_addr: SocketAddr,
+        attempt: PairAttempt,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let pair = AddressPair {
-            entity: entity_addr,
-            local,
-        };
-        self.record_backoff_with(pair, now, checked_add);
+        self.record_backoff_with(attempt.address_pair(), now, checked_add);
     }
 
     /// Records that executing a pair attempt was blocked by probe quota,
@@ -331,36 +335,44 @@ where
         wait: Duration,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        if let Some(deadline) = checked_add(now, wait) {
-            self.quota_wait_until = Some(match self.quota_wait_until {
-                Some(cur) => cur.min(deadline),
-                None => deadline,
-            });
+        self.arm_quota_wait(checked_add(now, wait));
+    }
+
+    fn arm_quota_wait(&mut self, deadline: Option<I>) {
+        if let Some(at) = deadline {
+            self.quota_wait_until = min_opt(self.quota_wait_until, at);
         }
     }
 
-    /// Records that the mechanism refused a pairing toward `entity_addr` for
-    /// lack of probe quota and asks to retry after `wait`. `quota` is read
-    /// after the refusal.
+    /// Reports the quota error returned when starting a pairing.
     ///
-    /// If the connection bucket can pay for the pairing, the limit on that one
-    /// target refused it. Only this candidate then waits, and selection stays
-    /// open for the others.
+    /// Only an individual target refusal puts the candidate on cooldown.
+    /// A bucket refill or a free table slot instead calls for a fresh selection:
+    /// cheaper probes and already tracked targets may still be eligible.
+    pub fn on_quota_refused<C>(
+        &mut self,
+        clock: &C,
+        entity: SocketAddr,
+        now: I,
+        error: QuotaExhaustedError,
+    ) where
+        C: MonotonicClock<Instant = I>,
+    {
+        self.on_quota_refused_with(entity, now, error, |at, by| clock.checked_add(at, by));
+    }
+
     pub(crate) fn on_quota_refused_with(
         &mut self,
-        entity_addr: SocketAddr,
-        reachability: Reachability,
-        wait: Duration,
-        quota: &ProbeQuotaSnapshot<I>,
+        entity: SocketAddr,
+        now: I,
+        error: QuotaExhaustedError,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let now = quota.observed_at;
-        if bytes_after_probe(quota.available_bytes, &quota.config, reachability).is_some() {
-            self.target_waits
-                .insert(entity_addr, checked_add(now, wait));
-        } else {
-            self.on_quota_blocked_with(now, wait, checked_add);
+        let deadline = checked_add(now, error.retry_after());
+        if let QuotaExhaustedError::UnvalidatedTarget { .. } = error {
+            self.target_waits.insert(entity, deadline);
         }
+        self.arm_quota_wait(deadline);
     }
 
     /// Whether a path to `entity_addr` is being probed or in use.
@@ -440,12 +452,13 @@ where
     /// deducts when executing [`ClientPairingCore::begin_pair`] and notifies
     /// [`Self::on_pair_started`].
     ///
-    /// `quota` covers the connection's bucket only. This method does not know
-    /// the limit on each unvalidated target, so it can return a `StartPair`
-    /// that the mechanism refuses. A host that drives the orchestrator itself
-    /// should skip an entity address while
+    /// `target_retry_after` reads the wait for each effective candidate before
+    /// committing path actions or reserving batch quota. Both `None` and
+    /// `Some(Duration::ZERO)` allow selection unless a previous refusal still
+    /// requires a wait. Use
     /// [`YukariClientGuard::target_probe_retry_after`](yukari_connection::capabilities::YukariClientGuard::target_probe_retry_after)
-    /// returns a wait for it.
+    /// or pass `|_| None` when only the connection bucket applies. The mechanism
+    /// checks the current limits again when starting the probe.
     ///
     /// `address_filter` is the mechanism's own policy
     /// ([`YukariArgs::address_filter`](yukari_connection::YukariArgs::address_filter)),
@@ -466,10 +479,17 @@ where
         quota: &mut ProbeTokenBucket<I>,
         address_filter: &AddressFilterPolicy,
         locals: &[LocalSocketInfo],
+        target_retry_after: impl FnMut(SocketAddr) -> Option<Duration>,
     ) -> Vec<ClientOrchestratorAction>
     where
         C: MonotonicClock<Instant = I>,
     {
+        let candidates = if self.debounce_until.is_some_and(|until| now < until) {
+            Vec::new()
+        } else {
+            candidates.effective_candidates()
+        };
+        let waits = collect_target_waits(&candidates, target_retry_after);
         if self.finish_network_change(now) {
             quota.refill_on_local_network_change(now);
         }
@@ -479,14 +499,13 @@ where
             config: *quota.config(),
             next_refill_at: quota.next_refill_at(clock),
         };
-        let no_target_cooldowns = BTreeMap::new();
         self.poll_actions_with(
-            || candidates.effective_candidates(),
+            candidates,
             pairing,
             PairBudget::Batch(budget),
             address_filter,
             locals,
-            &no_target_cooldowns,
+            &waits,
             |at, by| clock.checked_add(at, by),
         )
     }
@@ -550,7 +569,7 @@ where
     )]
     pub(crate) fn poll_actions_with(
         &mut self,
-        effective_candidates: impl FnOnce() -> Vec<CandidateEntry>,
+        mut sorted: Vec<CandidateEntry>,
         pairing: &ClientPairingCore,
         budget: PairBudget<I>,
         address_filter: &AddressFilterPolicy,
@@ -608,7 +627,6 @@ where
             return actions;
         }
 
-        let mut sorted = effective_candidates();
         let candidate_addrs: BTreeSet<SocketAddr> = sorted.iter().map(|e| e.address).collect();
         self.target_waits.retain_waiting(now, &candidate_addrs);
         self.backoffs.retain(|addr, backoff| {

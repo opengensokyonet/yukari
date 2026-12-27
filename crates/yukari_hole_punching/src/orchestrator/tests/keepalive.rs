@@ -9,8 +9,7 @@ fn keepalive_precedes_pair_selection_when_quota_refills_at_the_same_instant() {
     let path = PathId::new(1);
     orch.on_pair_started(
         path,
-        LOCAL,
-        "8.8.8.8:443".parse().unwrap(),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
         TestInstant::ZERO,
     );
     orch.on_path_validated(path, TestInstant::ZERO);
@@ -56,8 +55,7 @@ fn keepalive_10s_consent_30s_and_new_ack_reset() {
 
     orch.on_pair_started(
         pid,
-        LOCAL,
-        "8.8.8.8:443".parse().unwrap(),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
         TestInstant::ZERO,
     );
     orch.on_path_validated(pid, TestInstant::ZERO);
@@ -199,8 +197,7 @@ fn same_last_new_ack_at_in_keepalive_window_does_not_flood_pings() {
 
     orch.on_pair_started(
         pid,
-        LOCAL,
-        "8.8.8.8:443".parse().unwrap(),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
         TestInstant::ZERO,
     );
     orch.on_path_validated(pid, TestInstant::ZERO);
@@ -290,7 +287,7 @@ fn duplicate_on_path_validated_preserves_entity_addr() {
     let pairing = ClientPairingCore::new();
     let pid = PathId::new(1);
 
-    orch.on_pair_started(pid, LOCAL, entity, TestInstant::ZERO);
+    orch.on_pair_started(pid, attempt_for(LOCAL, entity), TestInstant::ZERO);
     orch.on_path_validated(pid, TestInstant::from_secs(1));
     // Redundant validation event for an already active path must preserve entity_addr.
     orch.on_path_validated(pid, TestInstant::from_secs(2));
@@ -330,4 +327,77 @@ fn duplicate_on_path_validated_preserves_entity_addr() {
         }]
     );
     assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(34)));
+}
+
+fn assert_path_action_survives_query_panic(now: TestInstant, expected: ClientOrchestratorAction) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let clock = TestClock::default();
+    let mut orch = ClientOrchestrator::new(OrchestratorConfig::standard());
+    let path = PathId::new(1);
+    orch.on_pair_started(
+        path,
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
+        TestInstant::ZERO,
+    );
+    orch.on_path_validated(path, TestInstant::ZERO);
+    let mut candidates = CandidateTable::new(max_candidates());
+    candidates
+        .apply_candidate(&cand_frame(Reachability::Open, 0, 1, "203.0.113.10:5000"))
+        .unwrap();
+    let pairing = ClientPairingCore::new();
+    let mut quota = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
+    let before = orch.clone();
+    let before_quota = quota.clone();
+    let mut queried = false;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        orch.poll_actions(
+            &clock,
+            now,
+            &candidates,
+            &pairing,
+            &mut quota,
+            &AddressFilterPolicy::default(),
+            &locals(),
+            |_| {
+                queried = true;
+                panic!("host query failed")
+            },
+        )
+    }));
+    assert!(queried && result.is_err());
+    assert_eq!(orch, before);
+    assert_eq!(quota, before_quota);
+
+    let actions = poll(&mut orch, &clock, now, &candidates, &pairing, &mut quota);
+    let [action, ClientOrchestratorAction::StartPair { .. }] = actions.as_slice() else {
+        panic!("missing path action or pairing after query panic: {actions:?}");
+    };
+    assert_eq!(*action, expected);
+    let repeated = poll(&mut orch, &clock, now, &candidates, &pairing, &mut quota);
+    assert!(matches!(
+        repeated.as_slice(),
+        [ClientOrchestratorAction::StartPair { .. }]
+    ));
+}
+
+#[test]
+fn query_panic_leaves_keepalive_due() {
+    assert_path_action_survives_query_panic(
+        TestInstant::from_secs(10),
+        ClientOrchestratorAction::PingPath {
+            path_id: PathId::new(1),
+        },
+    );
+}
+
+#[test]
+fn query_panic_leaves_consent_abandonment_due() {
+    assert_path_action_survives_query_panic(
+        TestInstant::from_secs(30),
+        ClientOrchestratorAction::AbandonPath {
+            path_id: PathId::new(1),
+            error: PATH_UNSTABLE_OR_POOR,
+        },
+    );
 }

@@ -18,7 +18,7 @@ impl Wake for Task {
     }
 }
 
-fn poll_waiting(wait: Pin<&mut impl Future<Output = ()>>, woke: &Arc<Notify>) -> Weak<Task> {
+fn poll_waiting(wait: Pin<&mut impl Future>, woke: &Arc<Notify>) -> Weak<Task> {
     let task = Arc::new(Task(Arc::clone(woke)));
     let weak = Arc::downgrade(&task);
     let waker = Waker::from(task);
@@ -32,7 +32,7 @@ fn poll_waiting(wait: Pin<&mut impl Future<Output = ()>>, woke: &Arc<Notify>) ->
 }
 
 // No other task runs between either poll and the release observations.
-fn assert_released(driver: impl Future<Output = ()>) {
+fn assert_released(driver: impl Future) {
     let mut driver = Box::pin(driver);
     let woke = Arc::new(Notify::new());
     let old = poll_waiting(driver.as_mut(), &woke);

@@ -48,13 +48,11 @@ impl<I: Ord + Copy> Refusals<I> {
 
     pub(super) fn refuse_pair(
         &mut self,
-        local: SocketAddr,
-        entity: SocketAddr,
+        pair: AddressPair,
         config: &OrchestratorConfig,
         now: I,
         checked_add: impl FnOnce(I, Duration) -> Option<I>,
     ) {
-        let pair = AddressPair { entity, local };
         let state = BackoffState::after_failure(self.pairs.get(&pair), config, now, checked_add);
         self.pairs.insert(pair, state);
     }
@@ -64,8 +62,8 @@ impl<I: Ord + Copy> Refusals<I> {
     }
 
     /// Whether the link request under way is for this pair.
-    pub(super) fn is_connecting(&self, local: SocketAddr, entity: SocketAddr) -> bool {
-        self.connecting == Some(AddressPair { entity, local })
+    pub(super) fn is_connecting(&self, pair: AddressPair) -> bool {
+        self.connecting == Some(pair)
     }
 
     /// The first usable choice of `locals` whose pair with `entity` does not
@@ -103,8 +101,8 @@ impl<I: Ord + Copy> Refusals<I> {
         Some(under_way.unwrap_or(first))
     }
 
-    pub(super) fn pair_started(&mut self, local: SocketAddr, entity: SocketAddr) {
-        self.pairs.remove(&AddressPair { entity, local });
+    pub(super) fn pair_started(&mut self, pair: AddressPair) {
+        self.pairs.remove(&pair);
     }
 
     pub(super) fn disarm_due(&mut self, now: I) {

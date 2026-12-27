@@ -34,7 +34,10 @@ use sakuya_endpoint_v1::{
 };
 use sakuya_test_support::network::{Impairments, MemoryBinding, MemoryNetwork};
 use sakuya_wire_multipath::path_id::PathId;
-use yukari_address::{external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges};
+use yukari_address::{
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
+    network_change::LocalNetworkChanges,
+};
 use yukari_connection::{
     capabilities::{YukariClientCap, YukariClientPairCap, YukariEntityCap},
     publish_table::PublishedCandidate,
@@ -68,21 +71,21 @@ impl LocalNetworkChanges for NoNetworkChanges {
 
 struct NoExternalObservations;
 impl ExternalAddressLookup<NoAddressLink> for NoExternalObservations {
-    type WaitChange<'a> = core::future::Pending<Option<u64>>;
-    fn observation_version(&self, _local: &SocketAddr) -> u64 {
-        0
+    type WaitChange<'a> = core::future::Pending<Option<ObservationVersion>>;
+    fn observation_version(&self, _local: &SocketAddr) -> ObservationVersion {
+        ObservationVersion::EMPTY
     }
     fn visit_external_addresses(
         &self,
         _local: &SocketAddr,
         _visit: impl FnMut(&SocketAddr),
-    ) -> u64 {
-        0
+    ) -> ObservationVersion {
+        ObservationVersion::EMPTY
     }
     fn wait_external_change<'a>(
         &'a self,
         _local: &'a SocketAddr,
-        _seen: u64,
+        _seen: ObservationVersion,
     ) -> Self::WaitChange<'a> {
         core::future::pending()
     }

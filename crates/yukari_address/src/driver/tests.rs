@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::*;
 use crate::{
     ExternalAddressChange, ExternalAddressSource,
-    external_lookup::ExternalAddressLookup,
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
     network_change::LocalNetworkChanges,
     published::{CandidateKind, PublishedCandidateAddresses},
     shared::{SharedAddressTable, shared_address_table},
@@ -157,7 +157,7 @@ fn dropping_driver_future_clears_all_observations_and_wakes_waiters() {
 
     let waker_a = WakeCounter::new();
     let waker_pub = WakeCounter::new();
-    let mut wait_a = pin!(reader.wait_external_change(&local_a, 1));
+    let mut wait_a;
     let mut wait_pub = pin!(reader.wait_published_change(2));
 
     {
@@ -170,6 +170,8 @@ fn dropping_driver_future_clears_all_observations_and_wakes_waiters() {
         assert_eq!(collect_external(&reader, &local_a), BTreeSet::from([ext_a]));
         assert_eq!(collect_external(&reader, &local_b), BTreeSet::from([ext_b]));
 
+        wait_a =
+            Box::pin(reader.wait_external_change(&local_a, reader.observation_version(&local_a)));
         assert_eq!(poll_once(wait_a.as_mut(), &waker_a.waker()), Poll::Pending);
         assert_eq!(
             poll_once(wait_pub.as_mut(), &waker_pub.waker()),
@@ -182,7 +184,7 @@ fn dropping_driver_future_clears_all_observations_and_wakes_waiters() {
     assert_eq!(waker_pub.count(), 1);
     assert_eq!(
         poll_once(wait_a.as_mut(), &waker_a.waker()),
-        Poll::Ready(Some(2))
+        Poll::Ready(Some(ObservationVersion::EMPTY))
     );
     assert_eq!(
         poll_once(wait_pub.as_mut(), &waker_pub.waker()),

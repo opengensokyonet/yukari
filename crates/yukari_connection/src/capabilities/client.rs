@@ -1,7 +1,7 @@
 //! Client-side symmetric capabilities for Yukari state, orchestration, and
 //! atomic path-pair probing.
 
-use core::{marker::PhantomData, net::SocketAddr, task::Waker, time::Duration};
+use core::{marker::PhantomData, net::SocketAddr, time::Duration};
 use std::collections::BTreeMap;
 
 use nitori_driver::{
@@ -265,20 +265,6 @@ where
     /// Dropping it cancels only this subscription.
     pub fn observer_changed(&mut self) -> super::ObserverChanged {
         self.with_state(|state, _, _| state.observer_changed())
-    }
-
-    /// Registers `waker` to be notified on future Yukari mechanism events or
-    /// connection close. This retains the task until notification. Prefer
-    /// [`Self::observer_changed`] for waits that can be moved or cancelled.
-    pub fn register_waker(&mut self, waker: &Waker) {
-        self.with_state(|state, _, _| state.register_observer_waker(waker));
-    }
-
-    /// Returns `true` if `waker` (or an equivalent waker) is currently
-    /// registered through [`Self::register_waker`]. Independent subscriptions
-    /// do not participate in this check.
-    pub fn is_waker_registered(&mut self, waker: &Waker) -> bool {
-        self.with_state(|state, _, _| state.has_observer_waker(waker))
     }
 
     /// Ask the first live entry at `local` for a link to `peer`, preserving

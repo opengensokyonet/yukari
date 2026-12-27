@@ -1,7 +1,9 @@
 use core::{
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
-    task::Waker,
+    task::{Context, Waker},
 };
 use std::{sync::Arc, task::Wake};
 
@@ -61,7 +63,13 @@ fn negotiation_transitions_publish_state_and_wake_observers() {
         AddressFilterPolicy::default(),
     ));
     let flag = Arc::new(TestWake::default());
-    disabled.register_observer_waker(&Waker::from(Arc::clone(&flag)));
+    let mut changed = disabled.observer_changed();
+    let waker = Waker::from(Arc::clone(&flag));
+    assert!(
+        Pin::new(&mut changed)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     disabled.finish_negotiation(Role::Server, NegotiationState::Disabled, TestInstant::ZERO);
     assert!(flag.0.load(Ordering::Relaxed));
     assert_eq!(
@@ -279,7 +287,13 @@ fn opening_candidates_exhausted_abandons_only_unvalidated_tracked_client_paths()
 
     // Unvalidated tracked path transitions to abandoned and wakes observers.
     let flag = Arc::new(TestWake::default());
-    client.register_observer_waker(&Waker::from(Arc::clone(&flag)));
+    let mut changed = client.observer_changed();
+    let waker = Waker::from(Arc::clone(&flag));
+    assert!(
+        Pin::new(&mut changed)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     assert!(client.on_opening_candidates_exhausted(p2, TestInstant::ZERO));
     assert!(flag.0.load(Ordering::Relaxed));
     assert!(!client.client().unwrap().tracked_paths.contains(&p2));

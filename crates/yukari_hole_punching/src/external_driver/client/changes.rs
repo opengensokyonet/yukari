@@ -7,7 +7,10 @@ use core::{
     task::Poll,
 };
 use sakuya_link::Link;
-use yukari_address::{external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges};
+use yukari_address::{
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
+    network_change::LocalNetworkChanges,
+};
 use yukari_connection::capabilities::ObserverChanged;
 
 /// Waits for any client orchestrator wakeup source: connection close/event/waker,
@@ -16,7 +19,7 @@ pub(super) async fn wait_client_triggers<AL, N, E, Sleep>(
     network_changes: &N,
     seen_epoch: u64,
     external_lookup: &E,
-    ext_versions: &[(SocketAddr, u64)],
+    ext_versions: &[(SocketAddr, ObservationVersion)],
     mut local_change: Pin<&mut impl Future<Output = ()>>,
     sleep: Option<Sleep>,
     mut observer: ObserverChanged,

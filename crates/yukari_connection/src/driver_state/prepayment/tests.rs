@@ -10,7 +10,7 @@ use yukari_wire::frame::pair_path::PairAddresses;
 
 use super::{MAX_TRACKED_UNVALIDATED_TARGETS, UnvalidatedPrepaymentTracker, UnvalidatedTargetKey};
 use crate::{
-    quota::{ProbeQuotaConfig, ProbeTokenBucket, ReachabilityReserve},
+    quota::{ProbeQuotaConfig, ProbeTokenBucket, QuotaExhaustedError, ReachabilityReserve},
     test_support::{TestClock, TestInstant},
 };
 
@@ -367,6 +367,7 @@ fn target_budget_caps_at_1024_refills_512_per_15s_and_clears_on_network_change()
     assert_eq!(err.available(), 0);
     assert_eq!(err.required(), 512);
     assert_eq!(err.retry_after(), Duration::from_secs(1));
+    assert!(matches!(err, QuotaExhaustedError::UnvalidatedTarget { .. }));
     assert!(
         tracker
             .check_target_charge(p4, 512, 512, TestInstant::from_secs(14), |a, d| clock
@@ -488,6 +489,7 @@ fn target_table_rejects_new_targets_when_full_instead_of_evicting_victim() {
     assert_eq!(err.available(), 0);
     assert_eq!(err.required(), 512);
     assert_eq!(err.retry_after(), Duration::from_secs(14));
+    assert!(matches!(err, QuotaExhaustedError::TargetTableFull { .. }));
     assert!(
         tracker
             .unvalidated_targets

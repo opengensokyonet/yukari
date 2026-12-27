@@ -20,8 +20,11 @@ use sakuya_link::Link;
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::path_id::PathId;
 use std::collections::BTreeMap;
-use yukari_address::{external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges};
-use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
+use yukari_address::{
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
+    network_change::LocalNetworkChanges,
+};
+use yukari_wire::reachability::Reachability;
 
 use yukari_connection::{
     capabilities::{LocalSocketAddr, ObserverChanged, YukariClientGuard, YukariClientPairCap},
@@ -29,7 +32,8 @@ use yukari_connection::{
 };
 
 use crate::orchestrator::{
-    AddressPair, ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairBudget,
+    AddressPair, ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairAttempt,
+    PairBudget, collect_target_waits,
 };
 use crate::policy::OrchestratorConfig;
 
@@ -44,8 +48,7 @@ enum Negotiation {
 // A link request may span observer changes, timer deadlines and a
 // replacement of a candidate by a new generation at the same address.
 struct PairLink<F, L> {
-    addresses: PairAddresses,
-    local: SocketAddr,
+    attempt: PairAttempt,
     reachability: Reachability,
     generation: VarInt,
     request: LinkRequest<F, L>,
@@ -59,16 +62,12 @@ enum LinkRequest<F, L> {
 
 impl<F, L> PairLink<F, L> {
     fn address_pair(&self) -> AddressPair {
-        AddressPair {
-            entity: self.addresses.entity(),
-            local: self.local,
-        }
+        self.attempt.address_pair()
     }
 
     fn action(&self) -> ClientOrchestratorAction {
         ClientOrchestratorAction::StartPair {
-            addresses: self.addresses,
-            local: self.local,
+            attempt: self.attempt,
             reachability: self.reachability,
             generation: self.generation,
         }
@@ -298,12 +297,8 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             }
             let candidates =
                 guard.with_candidates(|table| table.map(|t| t.effective_candidates()))?;
-            let mut target_retry_after = BTreeMap::new();
-            for entry in &candidates {
-                if let Some(wait) = guard.target_probe_retry_after(entry.address) {
-                    target_retry_after.insert(entry.address, wait);
-                }
-            }
+            let target_retry_after =
+                collect_target_waits(&candidates, |entity| guard.target_probe_retry_after(entity));
             Some(ClientFacts {
                 candidates,
                 pairing: guard.pairing()?,
@@ -322,7 +317,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 orchestrator.on_new_ack(id, at);
             }
             actions = orchestrator.poll_actions_with(
-                || facts.candidates,
+                facts.candidates,
                 &facts.pairing,
                 PairBudget::Sequential(facts.quota),
                 &facts.filter,
@@ -362,8 +357,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             if connecting.is_none() {
                 while let Some(action) = actions.pop() {
                     let ClientOrchestratorAction::StartPair {
-                        addresses,
-                        local,
+                        attempt,
                         reachability,
                         generation,
                     } = action
@@ -371,13 +365,12 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                         continue;
                     };
                     connecting = Some(PairLink {
-                        addresses,
-                        local,
+                        attempt,
                         reachability,
                         generation,
                         request: LinkRequest::Connecting(Box::pin(connect(
-                            local,
-                            addresses.entity(),
+                            attempt.local,
+                            attempt.addresses.entity(),
                         ))),
                     });
                     break;
@@ -437,12 +430,12 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 continue 'refresh;
             }
             let PairLink {
-                addresses,
-                local,
+                attempt,
                 reachability,
                 generation,
                 ..
             } = pair;
+            let PairAttempt { local, addresses } = attempt;
             let outcome = match pair.request {
                 LinkRequest::Connecting(mut request) => {
                     pair.request = match wait_for_client_work(request.as_mut(), changes).await {
@@ -474,22 +467,16 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
             match outcome {
                 PairOutcome::Closed => return,
                 PairOutcome::Started(path) => {
-                    orchestrator.started(path.path_id(), local, path.entity());
+                    orchestrator.started(path.path_id(), attempt);
                     paths.insert(path.path_id(), path);
                     continue 'refresh;
                 }
-                PairOutcome::QuotaBlocked(wait) => {
-                    // The limit on a target holds from every local end.
-                    let Some(Some(quota)) = lend_client_open(&handle, |guard| guard.probe_quota())
-                    else {
-                        return;
-                    };
-                    if !with_client_clock(&handle, |clock, _| {
+                PairOutcome::QuotaBlocked(error) => {
+                    if !with_client_clock(&handle, |clock, now| {
                         orchestrator.on_quota_refused_with(
                             addresses.entity(),
-                            reachability,
-                            wait,
-                            &quota,
+                            now,
+                            error,
                             |at, by| clock.checked_add(at, by),
                         );
                     }) {
@@ -507,8 +494,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 PairOutcome::MigrationRequired => {
                     if !with_client_clock(&handle, |clock, now| {
                         orchestrator.on_migration_required_with(
-                            local,
-                            addresses.entity(),
+                            attempt.address_pair(),
                             now,
                             |at, by| clock.checked_add(at, by),
                         );
@@ -518,12 +504,9 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                 }
                 PairOutcome::Failed => {
                     if !with_client_clock(&handle, |clock, now| {
-                        orchestrator.on_pair_start_failed_with(
-                            local,
-                            addresses.entity(),
-                            now,
-                            |at, by| clock.checked_add(at, by),
-                        );
+                        orchestrator.on_pair_start_failed_with(attempt, now, |at, by| {
+                            clock.checked_add(at, by)
+                        });
                     }) {
                         return;
                     }
@@ -562,7 +545,7 @@ struct ClientFacts<I> {
 /// Snapshot of per-local external address observations and their versions.
 struct CollectedExternalAddresses {
     locals: Vec<LocalSocketInfo>,
-    versions: Vec<(SocketAddr, u64)>,
+    versions: Vec<(SocketAddr, ObservationVersion)>,
 }
 
 /// Collects external observations and snapshot versions for each address in

@@ -41,7 +41,10 @@ use sakuya_wire_v1::{
 };
 use std::sync::{Mutex, atomic::AtomicU64};
 use tokio::task::JoinHandle;
-use yukari_address::{external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges};
+use yukari_address::{
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
+    network_change::LocalNetworkChanges,
+};
 use yukari_connection::{
     YukariArgs,
     capabilities::{YukariClientCap, YukariEntityCap},
@@ -55,18 +58,26 @@ use yukari_wire::reachability::Reachability;
 pub struct Observations([SocketAddr; 2]);
 
 impl ExternalAddressLookup<NoAddressLink> for Observations {
-    type WaitChange<'a> = Ready<Option<u64>>;
+    type WaitChange<'a> = Ready<Option<ObservationVersion>>;
 
-    fn observation_version(&self, _: &SocketAddr) -> u64 {
-        0
+    fn observation_version(&self, _: &SocketAddr) -> ObservationVersion {
+        ObservationVersion::from(core::num::NonZeroU64::MIN)
     }
 
-    fn visit_external_addresses(&self, _: &SocketAddr, visit: impl FnMut(&SocketAddr)) -> u64 {
+    fn visit_external_addresses(
+        &self,
+        _: &SocketAddr,
+        visit: impl FnMut(&SocketAddr),
+    ) -> ObservationVersion {
         self.0.iter().for_each(visit);
-        0
+        ObservationVersion::from(core::num::NonZeroU64::MIN)
     }
 
-    fn wait_external_change<'a>(&'a self, _: &'a SocketAddr, _: u64) -> Self::WaitChange<'a> {
+    fn wait_external_change<'a>(
+        &'a self,
+        _: &'a SocketAddr,
+        _: ObservationVersion,
+    ) -> Self::WaitChange<'a> {
         core::future::ready(None)
     }
 }

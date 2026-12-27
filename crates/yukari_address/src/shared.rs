@@ -18,7 +18,7 @@ use sakuya_link::Link;
 
 use crate::{
     ExternalAddressChange,
-    external_lookup::ExternalAddressLookup,
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
     network_change::LocalNetworkChanges,
     published::{CandidateAddressRef, CandidateKind, PublishedCandidateAddresses},
 };
@@ -138,9 +138,9 @@ impl<L: Link> SharedAddressTable<L> {
     /// Remaining [`SourceRegistration`] handles can still update external
     /// observations and published candidates until the last one is dropped.
     ///
-    /// At each layer, a wait returns the latest version if it is newer than
-    /// `seen`, even after that layer closes. It returns `None` only once the
-    /// layer has closed and the reader has caught up.
+    /// A wait returns a newer epoch or publication version, or an observation
+    /// version different from `seen`, even after that layer closes. It returns
+    /// `None` only once the layer has closed and the reader has caught up.
     pub fn new() -> Self {
         let shared = Arc::new(SharedAddressInner {
             state: Mutex::new(SharedAddressState {
@@ -151,6 +151,8 @@ impl<L: Link> SharedAddressTable<L> {
                 network_waiters: WaiterTable::default(),
                 next_source_id: 0,
                 sources: BTreeMap::new(),
+                last_observation: 0,
+                last_waiter: 0,
                 locals: HashMap::new(),
                 relay_addresses: Vec::new(),
                 open_addresses: Vec::new(),
@@ -183,9 +185,9 @@ impl<L: Link> Default for SharedAddressTable<L> {
 /// Remaining [`SourceRegistration`] handles can still update external
 /// observations and published candidates until the last one is dropped.
 ///
-/// At each layer, a wait returns the latest version if it is newer than
-/// `seen`, even after that layer closes. It returns `None` only once the
-/// layer has closed and the reader has caught up.
+/// A wait returns a newer epoch or publication version, or an observation
+/// version different from `seen`, even after that layer closes. It returns
+/// `None` only once the layer has closed and the reader has caught up.
 pub fn shared_address_table<L: Link>() -> SharedAddressTable<L> {
     SharedAddressTable::new()
 }
@@ -246,18 +248,18 @@ impl<L: Link> ExternalAddressLookup<L> for SharedAddressReader<L> {
     where
         Self: 'a;
 
-    fn observation_version(&self, local: &L::Local) -> u64 {
-        self.shared
-            .lock_state()
-            .locals
-            .get(local)
-            .map_or(0, |entry| entry.version)
+    fn observation_version(&self, local: &L::Local) -> ObservationVersion {
+        self.shared.lock_state().observation_version(local)
     }
 
-    fn visit_external_addresses(&self, local: &L::Local, mut visit: impl FnMut(&L::Peer)) -> u64 {
+    fn visit_external_addresses(
+        &self,
+        local: &L::Local,
+        mut visit: impl FnMut(&L::Peer),
+    ) -> ObservationVersion {
         let state = self.shared.lock_state();
         let Some(entry) = state.locals.get(local) else {
-            return 0;
+            return ObservationVersion::EMPTY;
         };
         for peer in &entry.addresses {
             visit(peer);
@@ -265,7 +267,11 @@ impl<L: Link> ExternalAddressLookup<L> for SharedAddressReader<L> {
         entry.version
     }
 
-    fn wait_external_change<'a>(&'a self, local: &'a L::Local, seen: u64) -> Self::WaitChange<'a> {
+    fn wait_external_change<'a>(
+        &'a self,
+        local: &'a L::Local,
+        seen: ObservationVersion,
+    ) -> Self::WaitChange<'a> {
         ExternalChangeWait {
             shared: &self.shared,
             local,
@@ -422,7 +428,7 @@ impl<L: Link> SourceRegistration<L> {
     ///
     /// Updates only this source's slot. Only local ends whose deduplicated
     /// external address set actually changes have their observation version
-    /// incremented and their Layer 2 waiters woken. Updates Layer 3 only if the
+    /// updated and their Layer 2 waiters woken. Updates Layer 3 only if the
     /// published candidate set changes. Never increments `network_epoch`.
     pub fn apply(&self, change: ExternalAddressChange<L>) {
         self.shared.update(|state, wakers| {
@@ -468,7 +474,12 @@ impl<L: Link> Future for NetworkChangeWait<'_, L> {
         let this = &mut *self;
         this.shared.poll_change(
             WaitTarget::Network,
-            this.seen,
+            |state| {
+                (
+                    (state.network_epoch > this.seen).then_some(state.network_epoch),
+                    state.writer_count == 0,
+                )
+            },
             &mut this.waiter_id,
             cx.waker(),
         )
@@ -488,18 +499,21 @@ impl<L: Link> Drop for NetworkChangeWait<'_, L> {
 pub struct ExternalChangeWait<'a, L: Link> {
     shared: &'a SharedAddressInner<L>,
     local: &'a L::Local,
-    seen: u64,
+    seen: ObservationVersion,
     waiter_id: Option<u64>,
 }
 
 impl<L: Link> Future for ExternalChangeWait<'_, L> {
-    type Output = Option<u64>;
+    type Output = Option<ObservationVersion>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         this.shared.poll_change(
             WaitTarget::External(this.local),
-            this.seen,
+            |state| {
+                let current = state.observation_version(this.local);
+                ((current != this.seen).then_some(current), state.closed)
+            },
             &mut this.waiter_id,
             cx.waker(),
         )
@@ -529,7 +543,12 @@ impl<L: Link> Future for PublishedChangeWait<'_, L> {
         let this = &mut *self;
         this.shared.poll_change(
             WaitTarget::Published,
-            this.seen,
+            |state| {
+                (
+                    (state.published_version > this.seen).then_some(state.published_version),
+                    state.closed,
+                )
+            },
             &mut this.waiter_id,
             cx.waker(),
         )
@@ -584,24 +603,28 @@ impl<L: Link> SharedAddressInner<L> {
         });
     }
 
-    fn poll_change(
+    fn poll_change<V>(
         &self,
         target: WaitTarget<'_, L>,
-        seen: u64,
+        change: impl FnOnce(&SharedAddressState<L>) -> (Option<V>, bool),
         id: &mut Option<u64>,
         waker: &Waker,
-    ) -> Poll<Option<u64>> {
+    ) -> Poll<Option<V>> {
         // Even clone and drop can call back into the table.
         let fresh = waker.clone();
         let mut state = self.lock_state();
-        let poll = state.change_since(&target, seen);
-        let retired = match poll {
-            Poll::Ready(_) => id.take().and_then(|id| state.remove_waiter(target, id)),
-            Poll::Pending => state.waiters(target).register_or_update(id, fresh),
-        };
+        let (changed, closed) = change(&state);
+        if changed.is_some() || closed {
+            let retired = id.take().and_then(|id| state.remove_waiter(target, id));
+            drop(state);
+            drop(retired);
+            return Poll::Ready(changed);
+        }
+        let key = *id.get_or_insert_with(|| allocate_id(&mut state.last_waiter).get());
+        let retired = state.waiters(target).waiters.insert(key, fresh);
         drop(state);
         drop(retired);
-        poll
+        Poll::Pending
     }
 
     fn cancel(&self, target: WaitTarget<'_, L>, id: u64) {
@@ -616,6 +639,20 @@ enum WaitTarget<'a, L: Link> {
     Published,
 }
 
+// Neither source destruction nor polling can report exhaustion. Stop before
+// reusing a snapshot identity or cancelling an unrelated registration.
+fn allocate_id(last: &mut u64) -> core::num::NonZeroU64 {
+    let Some(id) = next_id(*last) else {
+        std::process::abort();
+    };
+    *last = id.get();
+    id
+}
+
+fn next_id(last: u64) -> Option<core::num::NonZeroU64> {
+    last.checked_add(1).and_then(core::num::NonZeroU64::new)
+}
+
 struct SharedAddressState<L: Link> {
     writer_count: usize,
     source_count: usize,
@@ -624,6 +661,10 @@ struct SharedAddressState<L: Link> {
     network_waiters: WaiterTable,
     next_source_id: u64,
     sources: BTreeMap<SourceId, Vec<SourceEntry<L>>>,
+    last_observation: u64,
+    // A notified future can outlive the local entry that held its waker.
+    // Recreating that entry must never reuse the future's registration key.
+    last_waiter: u64,
     locals: HashMap<L::Local, LocalObservationState<L>>,
     relay_addresses: Vec<L::Peer>,
     open_addresses: Vec<OpenAddress<L>>,
@@ -634,22 +675,10 @@ struct SharedAddressState<L: Link> {
 }
 
 impl<L: Link> SharedAddressState<L> {
-    fn change_since(&self, target: &WaitTarget<'_, L>, seen: u64) -> Poll<Option<u64>> {
-        let (version, closed) = match *target {
-            WaitTarget::Network => (self.network_epoch, self.writer_count == 0),
-            WaitTarget::External(local) => (
-                self.locals.get(local).map_or(0, |entry| entry.version),
-                self.closed,
-            ),
-            WaitTarget::Published => (self.published_version, self.closed),
-        };
-        if version > seen {
-            Poll::Ready(Some(version))
-        } else if closed {
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
-        }
+    fn observation_version(&self, local: &L::Local) -> ObservationVersion {
+        self.locals
+            .get(local)
+            .map_or(ObservationVersion::EMPTY, |entry| entry.version)
     }
 
     fn waiters(&mut self, target: WaitTarget<'_, L>) -> &mut WaiterTable {
@@ -744,25 +773,17 @@ impl<L: Link> SharedAddressState<L> {
                 }
             }
         }
-        match self.locals.get_mut(local) {
-            Some(entry) => {
-                if entry.addresses != new_addresses {
-                    entry.addresses = new_addresses;
-                    entry.version += 1;
-                    entry.waiters.drain_into(wakers);
-                }
+        if new_addresses.is_empty() {
+            if let Some(mut entry) = self.locals.remove(local) {
+                entry.waiters.drain_into(wakers);
             }
-            None if !new_addresses.is_empty() => {
-                self.locals.insert(
-                    local.clone(),
-                    LocalObservationState {
-                        version: 1,
-                        addresses: new_addresses,
-                        waiters: WaiterTable::default(),
-                    },
-                );
-            }
-            None => {}
+            return;
+        }
+        let entry = self.locals.entry(local.clone()).or_default();
+        if entry.addresses != new_addresses {
+            entry.version = allocate_id(&mut self.last_observation).into();
+            entry.addresses = new_addresses;
+            entry.waiters.drain_into(wakers);
         }
     }
 
@@ -813,16 +834,17 @@ impl<L: Link> SharedAddressState<L> {
         if self.writer_count == 0 && self.source_count == 0 && !self.closed {
             self.closed = true;
             self.network_waiters.drain_into(wakers);
-            for entry in self.locals.values_mut() {
+            self.locals.retain(|_, entry| {
                 entry.waiters.drain_into(wakers);
-            }
+                !entry.can_prune()
+            });
             self.published_waiters.drain_into(wakers);
         }
     }
 }
 
 struct LocalObservationState<L: Link> {
-    version: u64,
+    version: ObservationVersion,
     addresses: HashSet<L::Peer>,
     waiters: WaiterTable,
 }
@@ -830,7 +852,7 @@ struct LocalObservationState<L: Link> {
 impl<L: Link> Default for LocalObservationState<L> {
     fn default() -> Self {
         Self {
-            version: 0,
+            version: ObservationVersion::EMPTY,
             addresses: HashSet::new(),
             waiters: WaiterTable::default(),
         }
@@ -839,7 +861,7 @@ impl<L: Link> Default for LocalObservationState<L> {
 
 impl<L: Link> LocalObservationState<L> {
     fn can_prune(&self) -> bool {
-        self.version == 0 && self.addresses.is_empty() && self.waiters.is_empty()
+        self.addresses.is_empty() && self.waiters.is_empty()
     }
 }
 
@@ -858,23 +880,10 @@ impl<L: Link> Eq for PublishedCandidate<L> {}
 
 #[derive(Default)]
 struct WaiterTable {
-    next_id: u64,
     waiters: HashMap<u64, Waker>,
 }
 
 impl WaiterTable {
-    fn register_or_update(&mut self, slot: &mut Option<u64>, waker: Waker) -> Option<Waker> {
-        if let Some(id) = *slot
-            && let Some(existing) = self.waiters.get_mut(&id)
-        {
-            return Some(core::mem::replace(existing, waker));
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        *slot = Some(id);
-        self.waiters.insert(id, waker)
-    }
-
     fn remove(&mut self, id: u64) -> Option<Waker> {
         self.waiters.remove(&id)
     }

@@ -102,3 +102,25 @@ impl MonotonicClock for TestClock {
         Duration::from_millis(1)
     }
 }
+
+/// A charge rejected by the connection bucket with its open-address reserve intact.
+pub(crate) fn connection_error() -> yukari_connection::quota::QuotaExhaustedError {
+    use yukari_connection::quota::{ProbeQuotaConfig, ProbeTokenBucket};
+    use yukari_wire::reachability::Reachability;
+
+    let clock = TestClock::default();
+    let mut bucket = ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO);
+    for _ in 0..14 {
+        bucket
+            .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
+            .unwrap();
+    }
+    bucket
+        .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
+        .unwrap_err()
+}
+
+pub(crate) fn target_error(wait: Duration) -> yukari_connection::quota::QuotaExhaustedError {
+    let elapsed = Duration::from_secs(15) - wait;
+    yukari_connection::quota::test_util::check_depleted_target(elapsed).unwrap_err()
+}

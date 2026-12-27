@@ -125,16 +125,13 @@ fn client_three_tier_reserves_protect_open_and_relay() {
     }
     assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 1024);
     assert!(!bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Open));
-    assert_eq!(
-        bucket
-            .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
-            .unwrap_err(),
-        QuotaExhaustedError {
-            available: 1024,
-            required: 1536,
-            retry_after: Duration::from_secs(5),
-        }
-    );
+    let error = bucket
+        .try_charge_client(&clock, TestInstant::ZERO, Reachability::Open)
+        .unwrap_err();
+    assert!(matches!(error, QuotaExhaustedError::Connection { .. }));
+    assert_eq!(error.available(), 1024);
+    assert_eq!(error.required(), 1536);
+    assert_eq!(error.retry_after(), Duration::from_secs(5));
 
     // Relay floor = 0 -> 2 more charges drop 1024 -> 0.
     for _ in 0..2 {
@@ -145,16 +142,13 @@ fn client_three_tier_reserves_protect_open_and_relay() {
     }
     assert_eq!(bucket.available_bytes(&clock, TestInstant::ZERO), 0);
     assert!(!bucket.can_charge_client(&clock, TestInstant::ZERO, Reachability::Relay));
-    assert_eq!(
-        bucket
-            .try_charge_client(&clock, TestInstant::ZERO, Reachability::Relay)
-            .unwrap_err(),
-        QuotaExhaustedError {
-            available: 0,
-            required: 512,
-            retry_after: Duration::from_secs(5),
-        }
-    );
+    let error = bucket
+        .try_charge_client(&clock, TestInstant::ZERO, Reachability::Relay)
+        .unwrap_err();
+    assert!(matches!(error, QuotaExhaustedError::Connection { .. }));
+    assert_eq!(error.available(), 0);
+    assert_eq!(error.required(), 512);
+    assert_eq!(error.retry_after(), Duration::from_secs(5));
 }
 
 #[test]

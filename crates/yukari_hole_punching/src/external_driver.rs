@@ -34,7 +34,10 @@ use sakuya_link::Link;
 use yukari_address::{network_change::LocalNetworkChanges, published::PublishedCandidateAddresses};
 use yukari_connection::{
     Part,
-    capabilities::{ObserverChanged, ProbeQuotaSnapshot, YukariEntityCap, YukariEntityGuard},
+    capabilities::{
+        EntityMutationError, ObserverChanged, ProbeQuotaSnapshot, YukariEntityCap,
+        YukariEntityGuard,
+    },
     negotiation::NegotiationState,
     publish_table::{PublishedCandidate, reachability_from_candidate_kind},
 };
@@ -139,6 +142,7 @@ enum NegotiationStep {
 }
 
 enum PublicationStep<Sleep> {
+    Failed(EntityMutationError),
     Stop,
     Reread,
     Wait {
@@ -240,13 +244,19 @@ async fn wait_for_change(
 /// with different candidates keep undoing each other's changes.
 ///
 /// Waits for Yukari to be enabled before reading either source. Stops when
-/// negotiation disables Yukari, the connection closes, or publication fails.
+/// negotiation disables Yukari or the connection closes, returning `Ok(())`.
+///
+/// # Errors
+///
+/// Returns the error from [`YukariEntityGuard::sync_desired`] if publication
+/// fails, including when a candidate generation is exhausted.
 pub async fn drive_entity_publisher<S, AL, P>(
     handle: ConnectionHandle<S>,
     published_addresses: P,
     network_changes: impl LocalNetworkChanges,
     withdrawal_delay: Duration,
-) where
+) -> Result<(), EntityMutationError>
+where
     S: SharedConnection<Composition: YukariEntityAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     P: PublishedCandidateAddresses<AL>,
@@ -262,7 +272,7 @@ pub async fn drive_entity_publisher<S, AL, P>(
             None => NegotiationStep::Wait(guard.observer_changed()),
         });
         let epoch = match step {
-            None | Some(NegotiationStep::Stop) => return,
+            None | Some(NegotiationStep::Stop) => return Ok(()),
             Some(NegotiationStep::Wait(wait)) => {
                 wait.await;
                 continue;
@@ -301,8 +311,8 @@ pub async fn drive_entity_publisher<S, AL, P>(
                 &mut desired,
                 |at, by| clock.checked_add(at, by),
             );
-            if guard.sync_desired(&desired).is_err() {
-                return PublicationStep::Stop;
+            if let Err(error) = guard.sync_desired(&desired) {
+                return PublicationStep::Failed(error);
             }
             PublicationStep::Wait {
                 observer: guard.observer_changed(),
@@ -311,7 +321,8 @@ pub async fn drive_entity_publisher<S, AL, P>(
         });
         drop(desired);
         match step {
-            None | Some(PublicationStep::Stop) => return,
+            None | Some(PublicationStep::Stop) => return Ok(()),
+            Some(PublicationStep::Failed(error)) => return Err(error),
             Some(PublicationStep::Reread) => continue,
             Some(PublicationStep::Wait { observer, sleep }) => {
                 wait_for_change(

@@ -287,12 +287,15 @@ impl ExternalRig {
             server_conn.clone(),
             server_table.reader.clone(),
         )));
-        tasks.push(tokio::task::spawn_local(drive_entity_publisher(
+        let publisher = drive_entity_publisher(
             server_conn.clone(),
             server_table.reader.clone(),
             server_table.reader.clone(),
             core::time::Duration::from_secs(10),
-        )));
+        );
+        tasks.push(tokio::task::spawn_local(
+            async move { publisher.await.unwrap() },
+        ));
         if use_binding {
             let connect_handle = Rc::clone(&client_handle);
             tasks.push(tokio::task::spawn_local(drive_client_orchestrator(

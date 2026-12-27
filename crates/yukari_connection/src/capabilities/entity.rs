@@ -1,7 +1,7 @@
 //! Entity-side (server) symmetric capability for Yukari candidate publishing,
 //! `REQUEST_PAIRING`, and `PAIRING_REQUIRED` connection closing.
 
-use core::{marker::PhantomData, task::Waker};
+use core::marker::PhantomData;
 
 use nitori_driver::{
     capability::Capability,
@@ -153,11 +153,21 @@ where
         self.state.observer_changed()
     }
 
-    /// Registers `waker` to be notified on future Yukari mechanism events or
-    /// connection close. This retains the task until notification. Prefer
-    /// [`Self::observer_changed`] for waits that can be moved or cancelled.
-    pub fn register_waker(&mut self, waker: &Waker) {
-        self.state.register_observer_waker(waker);
+    /// Exhausts the entity's generation space for a publication failure test.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntityMutationError::NotEnabled`] without a negotiated entity.
+    #[cfg(feature = "test-util")]
+    pub fn exhaust_publish_generations_for_test(&mut self) -> Result<(), EntityMutationError> {
+        let entity = self
+            .state
+            .entity_mut()
+            .ok_or(EntityMutationError::NotEnabled)?;
+        entity
+            .publish_table
+            .set_next_generation_for_test(VarInt::MAX.get() + 1);
+        Ok(())
     }
 
     /// Synchronizes the entity publish table toward `desired` and schedules

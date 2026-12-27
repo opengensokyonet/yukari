@@ -29,5 +29,5 @@ sakuya_var_int.workspace = true
 sakuya_wire.workspace = true
 sakuya_wire_v1.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
-yukari_connection.workspace = true
+yukari_connection = { workspace = true, features = ["test-util"] }
 yukari_wire.workspace = true

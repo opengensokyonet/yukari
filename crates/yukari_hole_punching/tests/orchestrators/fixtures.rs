@@ -18,7 +18,8 @@ use sakuya_endpoint_v1::endpoint::BindingHandle;
 use sakuya_test_support::network::MemoryBinding;
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_address::{
-    external_lookup::ExternalAddressLookup, network_change::LocalNetworkChanges,
+    external_lookup::{ExternalAddressLookup, ObservationVersion},
+    network_change::LocalNetworkChanges,
     published::PublishedCandidateAddresses,
 };
 use yukari_hole_punching::NoAddressLink;
@@ -84,27 +85,27 @@ impl LocalNetworkChanges for CountingAddressStub {
 }
 
 impl ExternalAddressLookup<NoAddressLink> for CountingAddressStub {
-    type WaitChange<'a> = core::future::Ready<Option<u64>>;
+    type WaitChange<'a> = core::future::Ready<Option<ObservationVersion>>;
 
-    fn observation_version(&self, _local: &SocketAddr) -> u64 {
+    fn observation_version(&self, _local: &SocketAddr) -> ObservationVersion {
         self.observation_version_calls
             .fetch_add(1, Ordering::SeqCst);
-        0
+        ObservationVersion::EMPTY
     }
 
     fn visit_external_addresses(
         &self,
         _local: &SocketAddr,
         _visit: impl FnMut(&SocketAddr),
-    ) -> u64 {
+    ) -> ObservationVersion {
         self.visit_external_calls.fetch_add(1, Ordering::SeqCst);
-        0
+        ObservationVersion::EMPTY
     }
 
     fn wait_external_change<'a>(
         &'a self,
         _local: &'a SocketAddr,
-        _seen: u64,
+        _seen: ObservationVersion,
     ) -> Self::WaitChange<'a> {
         self.wait_external_calls.fetch_add(1, Ordering::SeqCst);
         core::future::ready(None)

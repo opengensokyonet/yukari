@@ -13,7 +13,7 @@ use yukari_wire::reachability::Reachability;
 
 use crate::policy::select_pair_addresses;
 
-use super::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, min_opt};
+use super::{ClientOrchestrator, ClientOrchestratorAction, LocalSocketInfo, PairAttempt, min_opt};
 
 pub(super) struct PairSelection<'a> {
     pub(super) reserve_batch: bool,
@@ -85,16 +85,19 @@ where
                             &info.external_observations,
                             &filter,
                         )
-                        .map(|addresses| (addresses, info.local))
+                        .map(|addresses| PairAttempt {
+                            local: info.local,
+                            addresses,
+                        })
                     });
-            let Some((addresses, local)) = chosen else {
+            let Some(attempt) = chosen else {
                 continue;
             };
 
             // The target's allowance can also be spent by another driver or by
             // the host. The request under way goes on: the allowance may be
             // back when its link is, and the connection checks it then.
-            let under_way = self.refusals.is_connecting(local, entry.address);
+            let under_way = self.refusals.is_connecting(attempt.address_pair());
             let predicted = target_retry_after.get(&entry.address).copied();
             if !under_way && (predicted.is_some() || self.target_waits.contains(&entry.address)) {
                 let refused = self.target_waits.remaining(&entry.address, now);
@@ -117,8 +120,7 @@ where
                 virtual_tokens = after_virtual;
             }
             actions.push(ClientOrchestratorAction::StartPair {
-                addresses,
-                local,
+                attempt,
                 reachability: entry.reachability,
                 generation: entry.generation,
             });
@@ -133,7 +135,7 @@ where
 
 /// Bytes left in the connection bucket after one probe, or `None` if the probe
 /// would cut into the reserve for `reachability`.
-pub(super) fn bytes_after_probe(
+fn bytes_after_probe(
     available_bytes: u64,
     config: &ProbeQuotaConfig,
     reachability: Reachability,

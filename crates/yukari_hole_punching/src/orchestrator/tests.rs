@@ -58,6 +58,13 @@ fn locals() -> Vec<LocalSocketInfo> {
     )]
 }
 
+fn attempt_for(local: SocketAddr, entity: SocketAddr) -> super::PairAttempt {
+    let addresses =
+        crate::policy::select_pair_addresses(entity, local, &[], &AddressFilterPolicy::default())
+            .unwrap();
+    super::PairAttempt { local, addresses }
+}
+
 fn poll(
     orch: &mut ClientOrchestrator<TestInstant>,
     clock: &TestClock,
@@ -74,6 +81,7 @@ fn poll(
         quota,
         &AddressFilterPolicy::default(),
         &locals(),
+        |_| None,
     )
 }
 
@@ -101,15 +109,16 @@ fn public_only_skips_private_candidates_and_private_client_addresses() {
             LocalSocketInfo::new(private, vec![private]),
             LocalSocketInfo::new("10.0.0.3:4000".parse().unwrap(), vec![private, public]),
         ],
+        |_| None,
     );
-    let [ClientOrchestratorAction::StartPair { addresses, .. }] = actions.as_slice() else {
+    let [ClientOrchestratorAction::StartPair { attempt, .. }] = actions.as_slice() else {
         panic!("expected only the public pair, got {actions:?}");
     };
     assert_eq!(
-        addresses.entity(),
+        attempt.addresses.entity(),
         "198.51.100.1:443".parse::<SocketAddr>().unwrap()
     );
-    assert_eq!(addresses.client(), public);
+    assert_eq!(attempt.addresses.client(), public);
 }
 
 #[test]
@@ -144,10 +153,10 @@ fn priority_ordering_open_then_punch_then_relay_without_mutating_quota() {
         .iter()
         .map(|a| match a {
             ClientOrchestratorAction::StartPair {
-                addresses,
+                attempt,
                 reachability,
                 ..
-            } => (*reachability, addresses.entity()),
+            } => (*reachability, attempt.addresses.entity()),
             other => panic!("unexpected action {other:?}"),
         })
         .collect();
@@ -180,8 +189,7 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
     while quota.try_charge_entity(&clock, TestInstant::ZERO).is_ok() {}
     orch.on_pair_started(
         PathId::new(1),
-        LOCAL,
-        "8.8.8.8:443".parse().unwrap(),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
         TestInstant::ZERO,
     );
     orch.on_path_failed_or_abandoned(&clock, PathId::new(1), None, TestInstant::ZERO);
@@ -234,18 +242,18 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
     assert_eq!(actions.len(), 1);
     match actions[0] {
         ClientOrchestratorAction::StartPair {
-            addresses,
+            attempt,
             generation,
             ..
         } => {
             assert_eq!(
-                addresses.entity(),
+                attempt.addresses.entity(),
                 "8.8.8.8:443".parse::<SocketAddr>().unwrap()
             );
             pairing
                 .begin_pair(
                     PathId::new(2),
-                    addresses,
+                    attempt.addresses,
                     Reachability::Open,
                     generation,
                     &mut quota,
@@ -253,12 +261,7 @@ fn network_change_debounce_coalesces_refills_and_clears_backoffs() {
                     TestInstant::from_millis(450),
                 )
                 .unwrap();
-            orch.on_pair_started(
-                PathId::new(2),
-                LOCAL,
-                addresses.entity(),
-                TestInstant::from_millis(450),
-            );
+            orch.on_pair_started(PathId::new(2), attempt, TestInstant::from_millis(450));
         }
         other => panic!("unexpected action {other:?}"),
     }
@@ -286,7 +289,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
         let now = TestInstant::from_secs(now_secs);
         let actions = poll(&mut orch, &clock, now, &candidates, &pairing, &mut quota);
         assert_eq!(actions.len(), 1);
-        orch.on_pair_started(pid, LOCAL, entity, now);
+        orch.on_pair_started(pid, attempt_for(LOCAL, entity), now);
         orch.on_path_failed_or_abandoned(&clock, pid, None, now);
 
         // Next retry deadline must be now + delay.
@@ -316,10 +319,9 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
     let actions = poll(&mut orch, &clock, now, &candidates, &pairing, &mut quota);
     assert_eq!(actions.len(), 1);
     let ClientOrchestratorAction::StartPair {
-        addresses,
+        attempt,
         reachability,
         generation,
-        ..
     } = actions[0]
     else {
         panic!("expected StartPair");
@@ -327,7 +329,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
     pairing
         .begin_pair(
             pid,
-            addresses,
+            attempt.addresses,
             reachability,
             generation,
             &mut quota,
@@ -335,7 +337,7 @@ fn exponential_backoff_2_4_8_capped_at_60_and_withdrawn_skips_retries() {
             now,
         )
         .unwrap();
-    orch.on_pair_started(pid, LOCAL, entity, now);
+    orch.on_pair_started(pid, attempt, now);
     pairing.on_path_abandoned(pid, CANDIDATE_ADDRESS_WITHDRAWN);
     orch.on_path_failed_or_abandoned(&clock, pid, Some(CANDIDATE_ADDRESS_WITHDRAWN), now);
 
@@ -460,8 +462,7 @@ fn expired_backoffs_for_withdrawn_candidates_are_pruned_in_poll_actions() {
 
     orch.on_pair_started(
         PathId::new(1),
-        LOCAL,
-        "8.8.8.8:443".parse().unwrap(),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
         TestInstant::ZERO,
     );
     orch.on_path_failed_or_abandoned(&clock, PathId::new(1), None, TestInstant::ZERO);
@@ -512,12 +513,20 @@ fn checked_add_overflow_in_orchestrator_does_not_panic() {
     assert_eq!(orch.next_deadline(&clock), None);
 
     // Backoff overflow is ignored without panic.
-    orch.on_pair_started(PathId::new(1), LOCAL, "8.8.8.8:443".parse().unwrap(), now);
+    orch.on_pair_started(
+        PathId::new(1),
+        attempt_for(LOCAL, "8.8.8.8:443".parse().unwrap()),
+        now,
+    );
     orch.on_path_failed_or_abandoned(&clock, PathId::new(1), None, now);
     assert_eq!(orch.next_deadline(&clock), None);
 
     // Active path keepalive/consent overflow is ignored without panic.
-    orch.on_pair_started(PathId::new(2), LOCAL, "1.1.1.1:443".parse().unwrap(), now);
+    orch.on_pair_started(
+        PathId::new(2),
+        attempt_for(LOCAL, "1.1.1.1:443".parse().unwrap()),
+        now,
+    );
     orch.on_path_validated(PathId::new(2), now);
     assert_eq!(orch.next_deadline(&clock), None);
 
@@ -566,7 +575,7 @@ fn path_retirement_clears_probing_and_active_without_backoff() {
 
     // 1. Probing path retired directly -> clears probing_paths with no backoff.
     let p1 = PathId::new(1);
-    orch.on_pair_started(p1, LOCAL, entity, TestInstant::ZERO);
+    orch.on_pair_started(p1, attempt_for(LOCAL, entity), TestInstant::ZERO);
     let at = TestInstant::from_secs(1);
     let actions = step(&mut orch, p1, at, None, Some(PairedPathEnd::Retired { at }));
     assert!(orch.probing_paths.is_empty());
@@ -579,7 +588,7 @@ fn path_retirement_clears_probing_and_active_without_backoff() {
 
     // 2. Validated active path retired directly -> clears active_paths with no backoff.
     let p2 = PathId::new(2);
-    orch.on_pair_started(p2, LOCAL, entity, TestInstant::from_secs(1));
+    orch.on_pair_started(p2, attempt_for(LOCAL, entity), TestInstant::from_secs(1));
     let validated = TestInstant::from_secs(2);
     let actions = step(&mut orch, p2, validated, Some(validated), None);
     assert!(actions.is_empty());
@@ -619,7 +628,7 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
     let pairing = ClientPairingCore::new();
 
     // Start failure escalates backoff (2s then 4s) and suppresses immediate retries.
-    orch.on_pair_start_failed(&clock, LOCAL, entity, TestInstant::ZERO);
+    orch.on_pair_start_failed(&clock, attempt_for(LOCAL, entity), TestInstant::ZERO);
     assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(2)));
     assert!(
         poll(
@@ -645,7 +654,11 @@ fn pair_start_failed_arms_backoff_and_quota_blocked_arms_refill_deadline() {
         1
     );
 
-    orch.on_pair_start_failed(&clock, LOCAL, entity, TestInstant::from_secs(2));
+    orch.on_pair_start_failed(
+        &clock,
+        attempt_for(LOCAL, entity),
+        TestInstant::from_secs(2),
+    );
     assert_eq!(orch.next_deadline(&clock), Some(TestInstant::from_secs(6)));
 
     // Quota block arms and tightens quota_wait_until, ignoring overflow cleanly.
@@ -690,15 +703,18 @@ fn an_open_local_end_with_no_mapping_uses_the_advertised_generation() {
         &mut ProbeTokenBucket::new(ProbeQuotaConfig::standard(), TestInstant::ZERO),
         &AddressFilterPolicy::default(),
         &[LocalSocketInfo::new(local, vec![])],
+        |_| None,
     );
     assert_eq!(
         actions,
         [ClientOrchestratorAction::StartPair {
-            addresses: yukari_wire::frame::pair_path::PairAddresses::V4 {
-                entity: "198.51.100.1:443".parse().unwrap(),
-                client: "192.0.2.2:50001".parse().unwrap(),
+            attempt: super::PairAttempt {
+                addresses: yukari_wire::frame::pair_path::PairAddresses::V4 {
+                    entity: "198.51.100.1:443".parse().unwrap(),
+                    client: "192.0.2.2:50001".parse().unwrap(),
+                },
+                local,
             },
-            local,
             reachability: Reachability::Punch,
             generation: VarInt::from(1u8),
         }]
@@ -715,8 +731,8 @@ fn delayed_validation_and_abandonment_use_their_own_times_once() {
     let mut orch = ClientOrchestrator::new(config);
     let id = PathId::new(1);
     let entity: SocketAddr = "198.51.100.1:443".parse().unwrap();
-    orch.on_pair_start_failed(&clock, LOCAL, entity, TestInstant::ZERO);
-    orch.started(id, LOCAL, entity);
+    orch.on_pair_start_failed(&clock, attempt_for(LOCAL, entity), TestInstant::ZERO);
+    orch.started(id, attempt_for(LOCAL, entity));
     let observed = PairedPathSnapshot {
         validated_at: Some(TestInstant::from_secs(5)),
         abandoned: None,
@@ -748,8 +764,8 @@ fn delayed_validation_and_abandonment_use_their_own_times_once() {
 
     // Consuming both facts together also clears the earlier failure streak.
     let mut slow = ClientOrchestrator::new(config);
-    slow.on_pair_start_failed(&clock, LOCAL, entity, TestInstant::ZERO);
-    slow.started(id, LOCAL, entity);
+    slow.on_pair_start_failed(&clock, attempt_for(LOCAL, entity), TestInstant::ZERO);
+    slow.started(id, attempt_for(LOCAL, entity));
     assert!(!slow.refresh_path(id, failed, add));
     assert_eq!(slow.next_deadline(&clock), orch.next_deadline(&clock));
 }
@@ -775,28 +791,29 @@ fn sequential_choices_share_one_charge_and_skip_unrepresentable_retries() {
         config,
         next_refill_at: None,
     };
-    let no_target_cooldowns = std::collections::BTreeMap::new();
     let select = |orch: &mut ClientOrchestrator<_>, budget| {
         orch.poll_actions_with(
-            || candidates.effective_candidates(),
+            candidates.effective_candidates(),
             &ClientPairingCore::new(),
             budget,
             &AddressFilterPolicy::default(),
             &locals(),
-            &no_target_cooldowns,
+            &std::collections::BTreeMap::new(),
             |_, _| None,
         )
     };
     assert_eq!(select(&mut orch, PairBudget::Batch(snapshot)).len(), 1);
     let sequential = || PairBudget::Sequential(snapshot);
     assert_eq!(select(&mut orch, sequential()).len(), 2);
-    orch.on_pair_start_failed_with(LOCAL, first.parse().unwrap(), now, |_, _| None);
+    orch.on_pair_start_failed_with(attempt_for(LOCAL, first.parse().unwrap()), now, |_, _| None);
     assert!(matches!(
         select(&mut orch, sequential()).as_slice(),
-        [ClientOrchestratorAction::StartPair { addresses, .. }]
-            if addresses.entity() == second.parse().unwrap()
+        [ClientOrchestratorAction::StartPair { attempt, .. }]
+            if attempt.addresses.entity() == second.parse().unwrap()
     ));
-    orch.on_pair_start_failed_with(LOCAL, second.parse().unwrap(), now, |_, _| None);
+    orch.on_pair_start_failed_with(attempt_for(LOCAL, second.parse().unwrap()), now, |_, _| {
+        None
+    });
     assert!(select(&mut orch, sequential()).is_empty());
     assert_eq!(orch.next_deadline_with(|_, _| None), None);
 }

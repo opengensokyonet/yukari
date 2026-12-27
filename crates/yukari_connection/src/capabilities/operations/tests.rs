@@ -23,7 +23,7 @@ use crate::{
     driver_state::YukariState,
     negotiation::NegotiationState,
     policy::AddressFilterPolicy,
-    quota::ProbeQuotaConfig,
+    quota::{ProbeQuotaConfig, QuotaExhaustedError},
     test_support::{TestClock, TestInstant},
 };
 
@@ -189,6 +189,10 @@ fn client_precheck_dedups_same_tuple_caps_per_target_atomically_and_lifts_on_val
     .unwrap_err();
     match err {
         BeginPairAndProbeError::QuotaExhausted { source } => {
+            assert!(matches!(
+                source,
+                QuotaExhaustedError::UnvalidatedTarget { .. }
+            ));
             assert_eq!(source.available(), 0);
             assert_eq!(source.required(), 512);
             assert_eq!(source.retry_after(), Duration::from_secs(14));
