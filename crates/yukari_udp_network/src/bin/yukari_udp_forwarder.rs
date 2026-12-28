@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Runs a [`Forwarder`] on one UDP socket, for tests only.
 
 use std::{
@@ -193,8 +195,10 @@ fn main() -> ExitCode {
     let address = match parse(env::args_os().skip(1)) {
         Ok(Command::Listen(address)) => address,
         Ok(Command::Help) => {
-            // A reader that closed early has what it wanted.
-            let _ = io::stdout().write_all(help().as_bytes());
+            if let Err(error) = io::stdout().write_all(help().as_bytes()) {
+                log(format_args!("could not write help: {error}"));
+                return ExitCode::FAILURE;
+            }
             return ExitCode::SUCCESS;
         }
         Err(error) => return usage_failure(error),

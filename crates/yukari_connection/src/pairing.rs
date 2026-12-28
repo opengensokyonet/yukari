@@ -318,14 +318,20 @@ impl EntityPairingCore {
         )
     }
 
+    pub(crate) fn received_pair_ids(&self) -> Vec<PathId> {
+        self.seen_pairs.keys().copied().collect()
+    }
+
     /// Returns the recorded addresses for `path_id`, if already seen.
     pub(crate) fn seen_addresses(&self, path_id: PathId) -> Option<PairAddresses> {
         self.seen_pairs.get(&path_id).copied()
     }
 
     /// Retains only tracked `seen_pairs` entries satisfying `keep`.
-    pub(crate) fn retain_paths(&mut self, mut keep: impl FnMut(&PathId) -> bool) {
+    pub(crate) fn retain_paths(&mut self, mut keep: impl FnMut(&PathId) -> bool) -> bool {
+        let before = self.seen_pairs.len();
         self.seen_pairs.retain(|path_id, _| keep(path_id));
+        self.seen_pairs.len() != before
     }
 
     fn validate_and_record_pair<'p>(

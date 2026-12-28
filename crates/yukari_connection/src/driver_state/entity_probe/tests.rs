@@ -511,3 +511,133 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
         }
     }
 }
+
+#[test]
+fn deferred_and_passive_receipt_wake_once_and_pruning_wakes_on_removal() {
+    use sakuya_connection_multipath::paths::PathIdStatus;
+    for status in [
+        EntityPathStatus::UnusedOrPrepared,
+        EntityPathStatus::OpenedByClientPacket,
+    ] {
+        let mut state = queued();
+        let id = PathId::new(2);
+        let frame = PairPathFrame::new(VarIntField::shortest(id), read(&state).addresses());
+        let receive = |state: &mut YukariState<TestInstant>| {
+            let mut wakes = ObserverWakes::default();
+            state
+                .receive_entity_pair(
+                    &frame,
+                    status,
+                    TestInstant::ZERO,
+                    |at, by| Some(at + by),
+                    &mut wakes,
+                )
+                .unwrap()
+        };
+        let task = Arc::new(Task::default());
+        let mut wait = state.observer_changed();
+        register(&mut wait, &task);
+        let action = receive(&mut state);
+        if status == EntityPathStatus::OpenedByClientPacket {
+            assert!(matches!(
+                action,
+                EntityPairAction::AcceptWithoutActiveProbe { .. }
+            ));
+        }
+        assert!(
+            state
+                .entity()
+                .unwrap()
+                .pairing
+                .received_pair_ids()
+                .contains(&id)
+        );
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        let mut next = state.observer_changed();
+        register(&mut next, &task);
+        assert!(matches!(receive(&mut state), EntityPairAction::Ignore));
+        state.prune_ended_entity_paths(TestInstant(1), |path| {
+            if path == id {
+                PathIdStatus::Held
+            } else {
+                PathIdStatus::Unused
+            }
+        });
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert!(
+            state
+                .entity()
+                .unwrap()
+                .pairing
+                .received_pair_ids()
+                .contains(&id)
+        );
+        state.prune_ended_entity_paths(TestInstant(2), |path| {
+            if path == id {
+                PathIdStatus::Ended
+            } else {
+                PathIdStatus::Unused
+            }
+        });
+        assert_eq!(task.0.load(Ordering::Relaxed), 2);
+        assert!(
+            !state
+                .entity()
+                .unwrap()
+                .pairing
+                .received_pair_ids()
+                .contains(&id)
+        );
+        let mut again = state.observer_changed();
+        register(&mut again, &task);
+        state.on_path_entry_ended(id, TestInstant(3));
+        assert_eq!(task.0.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn first_packet_write_per_generation_wakes_but_retransmission_does_not() {
+    let mut state = queued();
+    let task = Arc::new(Task::default());
+    let index = VarInt::ZERO;
+    for (generation, count) in [(1u8, 1), (2, 3)] {
+        let generation = VarInt::from(generation);
+        let mut first = state.observer_changed();
+        register(&mut first, &task);
+        state.publication_written(index, generation);
+        assert!(
+            state
+                .entity()
+                .unwrap()
+                .publish_table
+                .packet_written(index, generation)
+        );
+        assert_eq!(task.0.load(Ordering::Relaxed), count);
+        let mut next = state.observer_changed();
+        register(&mut next, &task);
+        state
+            .entity_mut()
+            .unwrap()
+            .publish_table
+            .on_frame_lost(index, generation);
+        state.publication_written(index, generation);
+        assert_eq!(task.0.load(Ordering::Relaxed), count);
+        if count == 1 {
+            state
+                .entity_mut()
+                .unwrap()
+                .publish_table
+                .withdraw_slot(index)
+                .unwrap();
+            drop(state.publication_changed());
+            assert_eq!(task.0.load(Ordering::Relaxed), 2);
+            assert!(
+                !state
+                    .entity()
+                    .unwrap()
+                    .publish_table
+                    .packet_written(index, generation)
+            );
+        }
+    }
+}

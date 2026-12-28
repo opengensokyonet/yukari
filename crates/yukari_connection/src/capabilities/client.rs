@@ -184,6 +184,12 @@ where
         self.with_state(|state, _, _| state.client().map(|c| c.request_pairing))
     }
 
+    /// All committed client pairings still retained, including abandoned
+    /// paths awaiting retirement. IDs need not be consecutive.
+    pub fn client_paths(&mut self) -> Vec<PairedPath<InstantOf<T>>> {
+        self.with_state(|state, _, _| state.client_paths())
+    }
+
     /// Returns the results of an accepted pairing until its logical path
     /// retires. A retained record stays readable after retirement or close.
     /// Unpaired paths, including the initial path, have no record.

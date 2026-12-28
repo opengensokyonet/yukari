@@ -69,10 +69,37 @@ enum SlotTransmission {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum SlotContent {
+    Published(PublishedCandidate),
+    Withdrawn(WithdrawnCandidate),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PublishedSlot {
+    content: SlotContent,
     generation: VarInt,
-    candidate: Option<PublishedCandidate>,
     transmission: SlotTransmission,
+    packet_written: bool,
+}
+
+impl PublishedSlot {
+    fn candidate(&self) -> Option<&PublishedCandidate> {
+        match &self.content {
+            SlotContent::Published(candidate) => Some(candidate),
+            SlotContent::Withdrawn(_) => None,
+        }
+    }
+}
+
+/// The candidate immediately preceding a withdrawal in one slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WithdrawnCandidate {
+    /// The former candidate address.
+    pub address: SocketAddr,
+    /// Generation of the advertisement, before the withdrawal.
+    pub generation: VarInt,
+    /// Whether the frame source wrote the advertisement into a packet.
+    pub packet_written: bool,
 }
 
 /// Entity-side sparse table tracking published candidate slots and per-slot
@@ -161,7 +188,7 @@ impl PublishTable {
     ) -> Result<(), PublishSlotError> {
         let idx = self.check_index(index)?;
         candidate.address = wire_address(candidate.address);
-        if self.slots.get(&idx).and_then(|s| s.candidate.as_ref()) == Some(&candidate) {
+        if self.slots.get(&idx).and_then(PublishedSlot::candidate) == Some(&candidate) {
             return Ok(());
         }
         let generation = self.allocate_generation()?;
@@ -169,8 +196,9 @@ impl PublishTable {
             idx,
             PublishedSlot {
                 generation,
-                candidate: Some(candidate),
+                content: SlotContent::Published(candidate),
                 transmission: SlotTransmission::PendingSend,
+                packet_written: false,
             },
         );
         Ok(())
@@ -190,16 +218,24 @@ impl PublishTable {
         let Some(existing) = self.slots.get(&idx) else {
             return Ok(());
         };
-        if existing.candidate.is_none() {
+        let Some(candidate) = existing.candidate() else {
             return Ok(());
-        }
+        };
+        // Keep one predecessor only while the withdrawal occupies this slot.
+        // Fixed cost per slot is size_of::<SlotContent>() bytes.
+        let withdrawn = WithdrawnCandidate {
+            address: candidate.address,
+            generation: existing.generation,
+            packet_written: existing.packet_written,
+        };
         let generation = self.allocate_generation()?;
         self.slots.insert(
             idx,
             PublishedSlot {
                 generation,
-                candidate: None,
+                content: SlotContent::Withdrawn(withdrawn),
                 transmission: SlotTransmission::PendingSend,
+                packet_written: false,
             },
         );
         Ok(())
@@ -249,7 +285,7 @@ impl PublishTable {
             let currently_published: BTreeSet<SocketAddr> = self
                 .slots
                 .values()
-                .filter_map(|slot| slot.candidate.as_ref().map(|c| c.address))
+                .filter_map(|slot| slot.candidate().map(|c| c.address))
                 .collect();
             // Stable sorting keeps input order as the final tie breaker.
             deduped.sort_by_key(|item| {
@@ -274,7 +310,7 @@ impl PublishTable {
         for (&idx, slot) in &self.slots {
             // Every slot was checked against the peer limit on insertion.
             let index = VarInt::new(idx).expect("existing slot index fits VarInt");
-            let Some(current) = &slot.candidate else {
+            let Some(current) = slot.candidate() else {
                 empty.push(index);
                 continue;
             };
@@ -334,7 +370,7 @@ impl PublishTable {
         let index_var = VarInt::new(idx).ok()?;
         let index_field = VarIntField::shortest(index_var);
         let gen_field = VarIntField::shortest(slot.generation);
-        Some(match &slot.candidate {
+        Some(match slot.candidate() {
             Some(candidate) => OutboundCandidateFrame::Candidate(CandidateAddressFrame::new(
                 candidate.reachability,
                 index_field,
@@ -346,6 +382,34 @@ impl PublishTable {
                 gen_field,
             )),
         })
+    }
+
+    /// Advertisement replaced by the current withdrawal, until slot reuse.
+    pub fn withdrawn_candidate(&self, index: VarInt) -> Option<WithdrawnCandidate> {
+        match &self.slots.get(&index.get())?.content {
+            SlotContent::Published(_) => None,
+            SlotContent::Withdrawn(old) => Some(*old),
+        }
+    }
+
+    /// Latest generation of each populated slot, including withdrawals,
+    /// independent of whether a frame is queued, in flight or acknowledged.
+    pub fn current_frames(&self) -> impl Iterator<Item = OutboundCandidateFrame> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|(&index, slot)| Self::build_pending_frame(index, slot))
+    }
+
+    /// Whether the connection frame source has written this generation
+    /// into a packet. Retained across loss until superseded. Taking a frame
+    /// manually does not establish a packet write, nor does a write establish
+    /// UDP transmission or receipt by the peer. On a live entity connection
+    /// the first write and generation replacement notify observers. Loss,
+    /// retransmission and ACK alone do not change this evidence.
+    pub fn packet_written(&self, index: VarInt, generation: VarInt) -> bool {
+        self.slots
+            .get(&index.get())
+            .is_some_and(|slot| slot.generation == generation && slot.packet_written)
     }
 
     /// Peeks at the lowest-index pending candidate or withdraw frame without
@@ -404,6 +468,7 @@ impl PublishTable {
         };
         if slot.transmission == SlotTransmission::PendingSend && slot.generation == generation {
             slot.transmission = SlotTransmission::InFlight { generation };
+            slot.packet_written = true;
             true
         } else {
             false
@@ -450,7 +515,7 @@ impl PublishTable {
         let address = wire_address(address);
         let mut best: Option<&PublishedCandidate> = None;
         for slot in self.slots.values() {
-            let Some(candidate) = slot.candidate.as_ref() else {
+            let Some(candidate) = slot.candidate() else {
                 continue;
             };
             if candidate.address == address {
@@ -477,7 +542,7 @@ impl PublishTable {
     pub fn active_count(&self) -> usize {
         self.slots
             .values()
-            .filter(|slot| slot.candidate.is_some())
+            .filter(|slot| slot.candidate().is_some())
             .count()
     }
 }

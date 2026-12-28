@@ -311,6 +311,50 @@ impl<I> EntityMechanismState<I> {
 }
 
 impl<I> YukariState<I> {
+    // Collect only after the decision and its associated queues are committed.
+    // Duplicate frames still pass through the protocol conflict check.
+    pub(crate) fn receive_entity_pair(
+        &mut self,
+        frame: &PairPathFrame,
+        status: EntityPathStatus,
+        now: I,
+        checked_add: impl FnMut(I, Duration) -> Option<I>,
+        wakes: &mut ObserverWakes,
+    ) -> Result<EntityPairAction, PairPathProtocolError>
+    where
+        I: Ord + Copy + Sub<Output = Duration>,
+    {
+        let id = frame.path_id().get();
+        let entity = self
+            .entity_mut()
+            .expect("entity frame role already checked");
+        if id == PathId::ZERO || status == EntityPathStatus::ExceedsLocalLimit {
+            return entity.pairing.record_pair_without_active_probe(
+                frame,
+                status,
+                &entity.publish_table,
+            );
+        }
+        if let Some(seen) = entity.pairing.seen_addresses(id) {
+            if seen != frame.addresses() {
+                return Err(PairPathProtocolError::ConflictingPairPath { path_id: id });
+            }
+            return Ok(EntityPairAction::Ignore);
+        }
+        let action = if status == EntityPathStatus::UnusedOrPrepared
+            && !entity.started_paths.contains(&id)
+        {
+            entity.defer_pair(frame, now, checked_add)?;
+            EntityPairAction::Ignore
+        } else {
+            entity.pair_on_ready_path(frame, status, now, checked_add)?
+        };
+        if entity.pairing.seen_addresses(id).is_some() {
+            self.collect_observers(wakes);
+        }
+        Ok(action)
+    }
+
     pub(crate) fn publication_changed(&mut self) -> ObserverWakes {
         let mut wakes = ObserverWakes::default();
         let Some(entity) = self.entity_mut() else {

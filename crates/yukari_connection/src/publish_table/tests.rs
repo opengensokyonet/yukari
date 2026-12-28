@@ -319,7 +319,40 @@ fn sync_updates_then_replaces_then_fills_empty_before_unused_indices() {
         (1, open(9), 9),
     ] {
         let slot = &table.slots[&index];
-        assert_eq!(slot.candidate.as_ref(), Some(&candidate));
+        assert_eq!(slot.candidate(), Some(&candidate));
         assert_eq!(slot.generation, VarInt::from(generation));
     }
+}
+
+#[test]
+fn withdrawal_before_packet_write_does_not_imply_delivery() {
+    let mut table = PublishTable::new(limit(1));
+    let index = VarInt::from(0u8);
+    table
+        .set_slot(index, cand("1.1.1.1:443", Reachability::Punch))
+        .unwrap();
+    let Some(OutboundCandidateFrame::Candidate(frame)) = table.current_frames().next() else {
+        panic!()
+    };
+    assert!(!table.packet_written(index, frame.generation().get()));
+    table.withdraw_slot(index).unwrap();
+    let Some(OutboundCandidateFrame::Withdraw(withdraw)) = table.current_frames().next() else {
+        panic!()
+    };
+    let prior = table.withdrawn_candidate(index).unwrap();
+    assert_eq!(prior.address, frame.address());
+    assert_eq!(prior.generation, frame.generation().get());
+    assert!(!prior.packet_written);
+    let generation = withdraw.generation().get();
+    assert!(generation > frame.generation().get());
+    assert!(!table.mark_frame_in_flight(index, frame.generation().get()));
+    assert!(!table.packet_written(index, generation));
+    assert!(table.mark_frame_in_flight(index, generation));
+    table.on_frame_lost(index, generation);
+    assert!(table.packet_written(index, generation));
+    assert!(!table.packet_written(index, frame.generation().get()));
+    table
+        .set_slot(index, cand("1.1.1.2:443", Reachability::Open))
+        .unwrap();
+    assert_eq!(table.withdrawn_candidate(index), None);
 }

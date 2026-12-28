@@ -228,6 +228,14 @@ impl<I> YukariState<I> {
         wakes
     }
 
+    pub(crate) fn client_paths(&self) -> Vec<PairedPath<I>>
+    where
+        I: Copy,
+    {
+        self.client()
+            .map_or_else(Vec::new, |client| client.paths.values().cloned().collect())
+    }
+
     pub(crate) fn client_path(&self, path_id: PathId) -> Option<PairedPath<I>>
     where
         I: Copy,

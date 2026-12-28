@@ -122,6 +122,16 @@ where
         })
     }
 
+    /// IDs with a recorded PAIR_PATH, including paths opened by a packet
+    /// before the frame arrived. This includes retired logical paths while
+    /// their ID is Held for conflict checks, until the path entry ends.
+    /// Membership does not establish that a logical path is still active.
+    pub fn received_pair_ids(&self) -> Vec<PathId> {
+        self.state
+            .entity()
+            .map_or_else(Vec::new, |entity| entity.pairing.received_pair_ids())
+    }
+
     /// A submitted entity probe's logical path, retained until retirement.
     pub fn probe_path(&self, id: PathId) -> Option<PairedPath<InstantOf<T>>> {
         self.state.entity()?.probe_paths.get(&id).cloned()
@@ -146,7 +156,11 @@ where
     }
 
     /// Subscribes to the next observer notification, including connection
-    /// close. Check that the connection is still open, inspect the state and
+    /// close, first receipt or removal of a recorded pair (also deferred
+    /// and passive pairs), publication changes and the first packet write
+    /// per slot generation. Notifications may coalesce. Repeated frames
+    /// and rewrites alone do not trigger another notification.
+    /// Check that the connection is still open, inspect the state and
     /// subscribe in the same loan. Poll the returned future outside the loan.
     /// Dropping it cancels only this subscription.
     pub fn observer_changed(&mut self) -> super::ObserverChanged {

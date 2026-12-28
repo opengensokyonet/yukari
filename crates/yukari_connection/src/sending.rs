@@ -241,8 +241,26 @@ struct YukariControlSource<'a, I> {
     state: &'a mut crate::driver_state::YukariState<I>,
 }
 
-fn supply_publish_frame<W, Position, Idx>(
-    publish_table: &mut crate::publish_table::PublishTable,
+impl<I> crate::driver_state::YukariState<I> {
+    pub(crate) fn publication_written(&mut self, index: VarInt, generation: VarInt) {
+        let table = &mut self
+            .entity_mut()
+            .expect("prechecked entity publication")
+            .publish_table;
+        let first = !table.packet_written(index, generation);
+        let marked = table.mark_frame_in_flight(index, generation);
+        debug_assert!(
+            marked,
+            "prechecked pending publish frame must mark in flight"
+        );
+        if first && marked {
+            self.wake_observers();
+        }
+    }
+}
+
+fn supply_publish_frame<I, W, Position, Idx>(
+    state: &mut crate::driver_state::YukariState<I>,
     expected: OutboundCandidateFrame,
     packet: &mut OpenPacket<W, InFlightClass, Position>,
     summary: YukariControlSummary,
@@ -263,7 +281,8 @@ fn supply_publish_frame<W, Position, Idx>(
             frame.generation().get(),
         ),
     };
-    if !publish_table.has_pending_frame(expected) || encoded_len > packet.remaining() {
+    let Some(entity) = state.entity() else { return };
+    if !entity.publish_table.has_pending_frame(expected) || encoded_len > packet.remaining() {
         return;
     }
     let summary = <SummaryOf<W>>::inject_summary(summary);
@@ -272,11 +291,7 @@ fn supply_publish_frame<W, Position, Idx>(
         OutboundCandidateFrame::Withdraw(frame) => packet.write_frame(frame, summary).is_ok(),
     };
     if wrote {
-        let marked = publish_table.mark_frame_in_flight(index, generation);
-        debug_assert!(
-            marked,
-            "prechecked pending publish frame must mark in flight"
-        );
+        state.publication_written(index, generation);
     }
 }
 
@@ -299,24 +314,20 @@ impl<I> FrameSource for YukariControlSource<'_, I> {
         let summary = || <SummaryOf<W>>::inject_summary(raw_summary);
         match *item {
             YukariControlIntent::CandidateAddress(expected) => {
-                if let Some(entity) = self.state.entity_mut() {
-                    supply_publish_frame(
-                        &mut entity.publish_table,
-                        OutboundCandidateFrame::Candidate(expected),
-                        &mut packet,
-                        raw_summary,
-                    );
-                }
+                supply_publish_frame(
+                    self.state,
+                    OutboundCandidateFrame::Candidate(expected),
+                    &mut packet,
+                    raw_summary,
+                );
             }
             YukariControlIntent::WithdrawCandidateAddress(expected) => {
-                if let Some(entity) = self.state.entity_mut() {
-                    supply_publish_frame(
-                        &mut entity.publish_table,
-                        OutboundCandidateFrame::Withdraw(expected),
-                        &mut packet,
-                        raw_summary,
-                    );
-                }
+                supply_publish_frame(
+                    self.state,
+                    OutboundCandidateFrame::Withdraw(expected),
+                    &mut packet,
+                    raw_summary,
+                );
             }
             YukariControlIntent::RequestPairing(expected) => {
                 if let Some(entity) = self.state.entity_mut()

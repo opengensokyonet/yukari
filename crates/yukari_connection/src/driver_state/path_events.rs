@@ -297,12 +297,15 @@ impl<I> YukariState<I> {
                 // ends (`on_path_entry_ended` / `prune_ended_entity_paths`) so
                 // conflicting PAIR_PATH frames arriving during PathIdStatus::Held
                 // are still rejected with PROTOCOL_VIOLATION.
-                entity.clear_path(path_id, &mut wakes);
+                let mut changed = entity.clear_path(path_id, &mut wakes);
                 entity.prepayments.on_path_ended(path_id);
                 if let Some(path) = entity.probe_paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at }, &mut wakes);
+                    changed = true;
                 }
-                self.collect_observers(&mut wakes);
+                if changed {
+                    self.collect_observers(&mut wakes);
+                }
             }
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }
@@ -322,13 +325,18 @@ impl<I> YukariState<I> {
                 }
             }
             MechanismPhase::Entity(entity) => {
+                let removed_pair = entity.pairing.seen_addresses(path_id).is_some();
                 entity.pairing.on_path_retired(path_id);
-                entity.clear_path(path_id, &mut wakes);
+                let changed = entity.clear_path(path_id, &mut wakes)
+                    || removed_pair
+                    || entity.probe_paths.contains_key(&path_id);
                 entity.prepayments.on_path_ended(path_id);
                 if let Some(path) = entity.probe_paths.remove(&path_id) {
                     path.end(PairedPathEnd::Retired { at }, &mut wakes);
                 }
-                self.collect_observers(&mut wakes);
+                if changed {
+                    self.collect_observers(&mut wakes);
+                }
             }
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }

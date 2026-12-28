@@ -34,7 +34,7 @@ use crate::{
     candidate_table::TableUpdate,
     driver_state::{YukariStateOf, entity_path_status},
     error::ConnectionError,
-    pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
+    pairing::EntityPairAction,
 };
 
 type Facts<T, P> = DispatchFacts<InstantOf<T>, LinkPathIdentifierOf<T, P>>;
@@ -178,59 +178,31 @@ where
                 let mut wakes = state.prune_ended_entity_paths(clock.now(), |id| paths.target(id));
                 let path_id = f.path_id().get();
                 let path_status = entity_path_status(paths, path_id);
-                let entity = state
-                    .entity_mut()
-                    .expect("entity frame role already checked");
-                let map_protocol_err =
-                    |source| inject(ConnectionError::PairPathProtocol { frame_type, source });
-                if path_id == PathId::ZERO || path_status == EntityPathStatus::ExceedsLocalLimit {
-                    entity
-                        .pairing
-                        .record_pair_without_active_probe(&f, path_status, &entity.publish_table)
-                        .map_err(map_protocol_err)?;
-                    return Ok(());
-                }
-                if let Some(seen) = entity.pairing.seen_addresses(path_id) {
-                    if seen != f.addresses() {
-                        return Err(map_protocol_err(
-                            PairPathProtocolError::ConflictingPairPath { path_id },
+                let action = state
+                    .receive_entity_pair(
+                        &f,
+                        path_status,
+                        packet.at(),
+                        |at, by| clock.checked_add(at, by),
+                        &mut wakes,
+                    )
+                    .map_err(|source| {
+                        inject(ConnectionError::PairPathProtocol { frame_type, source })
+                    })?;
+                if let EntityPairAction::AbandonPath { path_id, error } = action {
+                    let entity = state
+                        .entity_mut()
+                        .expect("entity frame role already checked");
+                    if entity.started_paths.contains(&path_id) {
+                        requests.push(NodeRequest::new(
+                            KeyAddress::here(),
+                            ConnectionRequest::AbandonPath {
+                                path: path_id,
+                                error,
+                            },
                         ));
-                    }
-                    return Ok(());
-                }
-                if path_status == EntityPathStatus::UnusedOrPrepared
-                    && !entity.started_paths.contains(&path_id)
-                {
-                    entity
-                        .defer_pair(&f, packet.at(), |at, by| clock.checked_add(at, by))
-                        .map_err(map_protocol_err)?;
-                    return Ok(());
-                }
-
-                let action = entity
-                    .pair_on_ready_path(&f, path_status, packet.at(), |at, by| {
-                        clock.checked_add(at, by)
-                    })
-                    .map_err(map_protocol_err)?;
-
-                match action {
-                    EntityPairAction::Ignore
-                    | EntityPairAction::AcceptWithoutActiveProbe { .. } => {}
-                    EntityPairAction::AbandonPath { path_id, error } => {
-                        if entity.started_paths.contains(&path_id) {
-                            requests.push(NodeRequest::new(
-                                KeyAddress::here(),
-                                ConnectionRequest::AbandonPath {
-                                    path: path_id,
-                                    error,
-                                },
-                            ));
-                        } else {
-                            entity.insert_pending_abandon(path_id, error);
-                        }
-                    }
-                    EntityPairAction::ActiveProbe { .. } => {
-                        state.collect_observers(&mut wakes);
+                    } else {
+                        entity.insert_pending_abandon(path_id, error);
                     }
                 }
             }

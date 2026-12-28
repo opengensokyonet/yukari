@@ -56,3 +56,39 @@ fn a_panicking_observer_cannot_skip_request_pairing_transmission() {
         h.shut_down().await;
     });
 }
+
+#[test]
+fn first_packet_write_notifies_the_entity_without_polling_the_table() {
+    use sakuya_var_int::VarInt;
+    use yukari_connection::publish_table::{OutboundCandidateFrame, PublishedCandidate};
+    use yukari_wire::reachability::Reachability;
+
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let (generation, changed) = h.lend_entity(|guard| {
+            guard
+                .set_slot(
+                    VarInt::ZERO,
+                    PublishedCandidate {
+                        address: h.server_addr,
+                        reachability: Reachability::Punch,
+                    },
+                )
+                .unwrap();
+            let Some(OutboundCandidateFrame::Candidate(frame)) =
+                guard.publish_table().unwrap().peek_pending_frame()
+            else {
+                panic!("expected an advertisement")
+            };
+            (frame.generation().get(), guard.observer_changed())
+        });
+        within("first packet write", changed).await;
+        assert!(h.lend_entity(|guard| {
+            guard
+                .publish_table()
+                .unwrap()
+                .packet_written(VarInt::ZERO, generation)
+        }));
+        h.shut_down().await;
+    });
+}

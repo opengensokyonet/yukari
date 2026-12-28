@@ -98,11 +98,12 @@ impl<I> EntityMechanismState<I> {
         self.pending_abandons.insert(path_id, error);
     }
 
-    fn clear_path(&mut self, path_id: PathId, wakes: &mut ObserverWakes) {
-        self.started_paths.remove(&path_id);
-        self.pending_abandons.remove(&path_id);
-        self.pending_ready_pairs.remove(&path_id);
-        self.cancel_probe(path_id, EntityProbeOutcome::PathEnded, wakes);
+    fn clear_path(&mut self, path_id: PathId, wakes: &mut ObserverWakes) -> bool {
+        let started = self.started_paths.remove(&path_id);
+        let abandoned = self.pending_abandons.remove(&path_id).is_some();
+        let deferred = self.pending_ready_pairs.remove(&path_id);
+        let cancelled = self.cancel_probe(path_id, EntityProbeOutcome::PathEnded, wakes);
+        started || abandoned || deferred || cancelled
     }
 }
 
@@ -325,7 +326,7 @@ impl<I> YukariState<I> {
         let Some(entity) = self.entity_mut() else {
             return wakes;
         };
-        entity
+        let removed_pair = entity
             .pairing
             .retain_paths(|&path_id| status_of(path_id) != PathIdStatus::Ended);
         entity
@@ -334,6 +335,7 @@ impl<I> YukariState<I> {
         entity
             .prepayments
             .retain_paths(|&path_id| status_of(path_id) != PathIdStatus::Ended);
+        let probes = entity.probe_paths.len();
         entity.probe_paths.retain(|&path_id, path| {
             if status_of(path_id) == PathIdStatus::Ended {
                 path.end(PairedPathEnd::Retired { at }, &mut wakes);
@@ -358,7 +360,10 @@ impl<I> YukariState<I> {
             }
             true
         });
-        if entity.pending_probes.len() != before {
+        if removed_pair
+            || entity.probe_paths.len() != probes
+            || entity.pending_probes.len() != before
+        {
             self.collect_observers(&mut wakes);
         }
         wakes

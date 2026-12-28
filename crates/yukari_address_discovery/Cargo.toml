@@ -1,0 +1,19 @@
+[package]
+name = "yukari_address_discovery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "External address observations from a QUIC address discovery connection"
+
+[dependencies]
+nitori_hetero.workspace = true
+sakuya_connection_address_discovery.workspace = true
+sakuya_link.workspace = true
+sakuya_stream_v1.workspace = true
+snafu.workspace = true
+yukari_address.workspace = true
+
+[dev-dependencies]
+sakuya_connection.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
