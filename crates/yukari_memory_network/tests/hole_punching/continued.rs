@@ -9,7 +9,7 @@ use std::{
     task::Poll,
 };
 
-use nitori_io::PollWriteExt as _;
+use nitori_io::{PollReadExt as _, PollWriteExt as _};
 use sakuya_connection::{
     connection_driver::ConnectionDriver,
     prelude::*,
@@ -138,18 +138,17 @@ macro_rules! endpoint {
             async fn read(app: &App, reader: HeldReader<$choices, BaseParts>) -> Vec<u8> {
                 let mut bytes = Vec::new();
                 loop {
-                    let count = poll_fn(|cx| {
+                    let segment = poll_fn(|cx| {
                         app.with_stream_access(|access| {
-                            access
-                                .reader(&reader)
-                                .expect("this layer owns the reader")
-                                .poll_read_into(cx, &mut bytes)
+                            let mut reader =
+                                access.reader(&reader).expect("this layer owns the reader");
+                            Pin::new(&mut reader).poll_read(cx, &mut bytes)
                         })
                         .expect("the stream set is live")
                     })
                     .await
                     .expect("stream read");
-                    if count == 0 {
+                    if segment.is_none() {
                         return bytes;
                     }
                 }

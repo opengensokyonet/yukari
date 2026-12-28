@@ -332,7 +332,7 @@ where
             if !tracked {
                 return false;
             }
-            ping.ping::<Part>(YUKARI_AUTH, path);
+            ping.ping(path);
             true
         })
     }
