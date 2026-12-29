@@ -174,6 +174,7 @@ impl<C: MonotonicClock> Network<C> {
             let index = u32::try_from(state.gateways.len()).expect("fewer than 2^32 gateways");
             let gateway = GatewayState::new(state.seed, index, inner, outer, external_ip, behavior);
             state.gateways.push(gateway);
+            state.notify_watchers();
             Ok(GatewayId(index))
         })
     }

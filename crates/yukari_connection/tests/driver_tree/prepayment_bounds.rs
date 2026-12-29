@@ -6,6 +6,7 @@ use core::{
     time::Duration,
 };
 use std::{cell::RefCell, rc::Rc};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::need::Cap;
@@ -190,7 +191,7 @@ impl PairRig {
         })
         .await;
 
-        server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+        server_conn.lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
             let ConnectionLoan::Live(mut g) = l else {
                 panic!("server ended");
             };
@@ -246,7 +247,7 @@ impl PairRig {
             });
         let link = within("connect probe link", attempt).await.unwrap();
         self.server_conn
-            .lend_connection::<Cap<YukariEntityProbeCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityProbeCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("server ended");
                 };
@@ -488,7 +489,7 @@ fn two_entity_addresses_on_one_socket_do_not_stack_on_one_link() {
         let rig = PairRig::start(903, server, addr("192.0.2.1:50000"), 8).await;
 
         rig.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };

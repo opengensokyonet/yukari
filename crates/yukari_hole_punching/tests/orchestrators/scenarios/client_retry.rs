@@ -45,6 +45,7 @@ use yukari_address::{
     external_lookup::{ExternalAddressLookup, ObservationVersion},
     network_change::LocalNetworkChanges,
 };
+use yukari_connection::capabilities::YukariConnectionExt as _;
 use yukari_connection::{
     YukariArgs,
     capabilities::{YukariClientCap, YukariEntityCap},
@@ -447,7 +448,7 @@ impl Watching {
             })
             .collect();
         self.server_conn
-            .lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };

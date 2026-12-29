@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::rc::Rc;
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::{
@@ -194,11 +195,10 @@ impl ExternalRig {
         op: impl for<'a> FnOnce(&mut YukariEntityGuard<'a, BaseServerChoices, BaseParts>) -> R,
     ) -> R {
         self.server_conn
-            .lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(|loan| {
-                match loan {
-                    ConnectionLoan::Live(mut guard) => op(&mut guard),
-                    ConnectionLoan::Ended(_) => panic!("server connection already ended"),
-                }
+            .lend_yukari::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, _>(|loan| match loan
+            {
+                ConnectionLoan::Live(mut guard) => op(&mut guard),
+                ConnectionLoan::Ended(_) => panic!("server connection already ended"),
             })
     }
 }

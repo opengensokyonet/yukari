@@ -4,6 +4,7 @@ use core::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::need::Cap;
 use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
@@ -378,7 +379,7 @@ fn normal_client_two_ports_succeed_and_validation_clears_target_limit() {
         let link_p1 = outgoing_p1.link().clone();
         let path1 = rig
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -473,7 +474,7 @@ fn forged_validation_from_attacker_ip_does_not_clear_victim_target_limit() {
         let link_a1 = outgoing_a1.link().clone();
         let path1 = rig
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -619,7 +620,7 @@ fn local_network_change_clears_target_prepayment_limit_immediately() {
 
         // Entity observes a verified local network change -> clears target limits.
         rig.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };

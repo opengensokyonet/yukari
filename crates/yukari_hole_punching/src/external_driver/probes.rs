@@ -28,6 +28,7 @@ use sakuya_connection_multipath::{
 use sakuya_link::Link;
 use sakuya_wire_multipath::path_id::PathId;
 use yukari_address::published::{CandidateKind, PublishedCandidateAddresses};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 use yukari_connection::{
     capabilities::{EntityProbe, LocalSocketAddr, YukariEntityProbeCap},
     negotiation::NegotiationState,
@@ -266,7 +267,7 @@ async fn drive<S, AL, K, F, E>(
                         .as_socket_addr()
                         .is_some_and(|peer| same_wire_address(peer, request.addresses().client()))
                 {
-                    handle.lend_connection::<ProbeCap<S>, (), _>(|loan| {
+                    handle.lend_yukari::<ProbeCap<S>, _>(|loan| {
                         if let ConnectionLoan::Live(guard) = loan {
                             let _ = guard.submit(&request, link);
                         }

@@ -8,6 +8,7 @@ use core::{
     task::Poll,
     time::Duration,
 };
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::need::{Cap, Clock};
 use nitori_hetero::sum::Sum;
@@ -124,18 +125,16 @@ fn lend_client_open<S, R>(
 where
     S: SharedConnection<Composition: YukariClientAccess>,
 {
-    handle.lend_connection::<ClientCheckNeeds<ChoicesOf<S>, ProtocolOf<S>>, (), _>(
-        |loan| match loan {
-            ConnectionLoan::Ended(_) => None,
-            ConnectionLoan::Live(steps) => {
-                let (closed, next) = steps.next(|closing| closing.is_written());
-                if closed {
-                    return None;
-                }
-                next.next(|mut guard| Some(op(&mut guard))).0
+    handle.lend_yukari::<ClientCheckNeeds<ChoicesOf<S>, ProtocolOf<S>>, _>(|loan| match loan {
+        ConnectionLoan::Ended(_) => None,
+        ConnectionLoan::Live(steps) => {
+            let (closed, next) = steps.next(|closing| closing.is_written());
+            if closed {
+                return None;
             }
-        },
-    )
+            next.next(|mut guard| Some(op(&mut guard))).0
+        }
+    })
 }
 
 /// Run the default client using the first connection link at each selected
@@ -449,7 +448,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
                     continue 'refresh;
                 }
                 LinkRequest::Connected(link) if link.id().local.as_socket_addr() == Some(local) => {
-                    handle.lend_connection::<PairNeeds<S>, (), _>(|loan| match loan {
+                    handle.lend_yukari::<PairNeeds<S>, _>(|loan| match loan {
                         ConnectionLoan::Ended(_) => PairOutcome::Closed,
                         ConnectionLoan::Live(guard) => DriverOf::<S>::begin_pair_and_track(
                             guard,

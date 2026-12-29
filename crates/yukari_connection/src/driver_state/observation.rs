@@ -1,6 +1,7 @@
 //! One independent task registration per observation.
 
 use core::{
+    cell::RefCell,
     mem,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -36,6 +37,11 @@ impl Slot {
 /// the first poll makes that poll ready. Polling with another task replaces
 /// the previous registration. Dropping this future releases its task unless
 /// a concurrent notification has already taken the task to wake it.
+///
+/// [`lend_yukari`](crate::capabilities::YukariConnectionExt::lend_yukari)
+/// delivers wakes after the application loan. Driver reactions and direct
+/// `lend_connection` calls can wake under the connection borrow. Their
+/// wakers must schedule work without synchronously reentering the connection.
 #[must_use = "dropping the future cancels this observation"]
 pub struct ObserverChanged {
     slot: Arc<Slot>,
@@ -71,6 +77,33 @@ impl Drop for ObserverChanged {
 // connection change it causes can contribute to the same batch.
 #[derive(Default)]
 pub(crate) struct ObserverWakes(Vec<Waker>);
+
+// Guards can be assembled deep inside a composite capability. The loan is
+// synchronous, so all batches selected during it share this thread's scope.
+thread_local! {
+    static PENDING: RefCell<Option<ObserverWakes>> = const { RefCell::new(None) };
+}
+
+impl ObserverWakes {
+    pub(crate) fn after_loan<R>(loan: impl FnOnce() -> R) -> R {
+        struct Outermost;
+        impl Drop for Outermost {
+            fn drop(&mut self) {
+                // Detach before calling out so reentry starts a fresh batch.
+                drop(PENDING.take());
+            }
+        }
+
+        let _outermost = PENDING.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(Self::default());
+            Some(Outermost)
+        });
+        loan()
+    }
+}
 
 impl Drop for ObserverWakes {
     fn drop(&mut self) {
@@ -108,13 +141,19 @@ impl Observations {
     }
 
     pub(super) fn finish_into(&mut self, wakes: &mut ObserverWakes) {
-        for weak in self.0.drain(..) {
-            if let Some(slot) = weak.upgrade()
-                && let Some(task) = slot.finish()
-            {
-                wakes.0.push(task);
-            }
+        if self.0.is_empty() {
+            return;
         }
+        PENDING.with_borrow_mut(|pending| {
+            let wakes = pending.as_mut().unwrap_or(wakes);
+            for weak in self.0.drain(..) {
+                if let Some(slot) = weak.upgrade()
+                    && let Some(task) = slot.finish()
+                {
+                    wakes.0.push(task);
+                }
+            }
+        });
     }
 }
 
@@ -153,6 +192,31 @@ mod tests {
 
     fn poll(wait: &mut ObserverChanged, waker: &Waker) -> Poll<()> {
         Pin::new(wait).poll(&mut Context::from_waker(waker))
+    }
+
+    #[test]
+    fn unwinding_a_loan_releases_committed_wakes_and_clears_the_scope() {
+        let mut state = state();
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(task.clone());
+        let mut wait = state.observer_changed();
+        assert!(poll(&mut wait, &waker).is_pending());
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            ObserverWakes::after_loan(|| {
+                state.wake_observers();
+                assert_eq!(task.0.load(Ordering::Relaxed), 0);
+                panic!("loan");
+            });
+        }));
+        assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"loan"));
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut wait, &waker).is_ready());
+
+        let mut next = state.observer_changed();
+        assert!(poll(&mut next, &waker).is_pending());
+        state.wake_observers();
+        assert_eq!(task.0.load(Ordering::Relaxed), 2);
     }
 
     #[test]

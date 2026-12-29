@@ -71,7 +71,8 @@ impl Forwarder {
     }
 
     /// Forwards the datagrams that arrive on `socket`, which must be in
-    /// blocking mode with no read timeout, until receiving fails.
+    /// blocking mode with no read timeout. Interrupts and connection resets
+    /// are retried. Other receive errors end the run.
     ///
     /// `observe` is told what was made of each datagram, before it is sent
     /// on, and of each datagram that could not be sent. A failure to send
@@ -89,8 +90,12 @@ impl Forwarder {
         loop {
             let (len, source) = match socket.recv_from(&mut buffer) {
                 Ok(received) => received,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context(ReceiveSnafu),
+                // Windows can report an unreachable port from a previous
+                // send on the next receive. Other destinations remain usable.
+                Err(error) => match error.kind() {
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset => continue,
+                    _ => return Err(error).context(ReceiveSnafu),
+                },
             };
             let datagram = &buffer[..len];
             let disposition = self.receive(source, datagram);

@@ -7,6 +7,7 @@ use core::{
     time::Duration,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::need::Cap;
 use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
@@ -301,14 +302,12 @@ fn client_validation_from_another_ip_keeps_the_probed_targets_cap() {
         let probe = pending_probes().remove(0);
         let path_id = probe.path_id();
         rig.server_conn
-            .lend_connection::<Cap<YukariEntityProbeCap<BaseServerChoices, BaseParts>>, (), _>(
-                |l| {
-                    let ConnectionLoan::Live(g) = l else {
-                        panic!("server ended");
-                    };
-                    assert!(g.submit(&probe, own_link).is_ok());
-                },
-            );
+            .lend_yukari::<Cap<YukariEntityProbeCap<BaseServerChoices, BaseParts>>, _>(|l| {
+                let ConnectionLoan::Live(g) = l else {
+                    panic!("server ended");
+                };
+                assert!(g.submit(&probe, own_link).is_ok());
+            });
         wait_until("path opens from the entity's own address", || {
             path_state(&rig.client_state, path_id) == Some(PathState::Open)
         })
@@ -370,7 +369,7 @@ fn client_network_change_lifts_per_target_cap_immediately() {
         assert!(rig.client_target_retry_after(targets[2]).is_some());
 
         rig.client_conn
-            .lend_connection::<Cap<YukariClientCap<BaseClientChoices, BaseParts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientCap<BaseClientChoices, BaseParts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("client ended");
                 };

@@ -1,5 +1,8 @@
 use super::{
-    fixtures::{run, within},
+    fixtures::{
+        ClientChoices, ClientComposition, Handle, Parts, ServerChoices, ServerComposition, run,
+        within,
+    },
     support::Harness,
 };
 use core::{
@@ -7,10 +10,121 @@ use core::{
     task::{Context, Waker},
 };
 use std::{
+    cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::Wake,
 };
+
+use nitori_driver::need::Cap;
+use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
+use yukari_connection::capabilities::{ObserverChanged, YukariClientCap, YukariEntityCap};
+
+enum Target {
+    Client(Handle<ClientComposition>),
+    Entity(Handle<ServerComposition>),
+}
+
+// The real handles use Rc<RefCell<_>>. Keep them on the harness thread.
+thread_local! {
+    static TARGET: Cell<Option<Target>> = const { Cell::new(None) };
+}
+
+#[derive(Default)]
+struct Reenter(AtomicUsize);
+
+impl Wake for Reenter {
+    fn wake(self: Arc<Self>) {
+        match TARGET.take().expect("one synchronous wake") {
+            Target::Client(handle) => handle
+                .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|loan| {
+                    assert!(matches!(loan, ConnectionLoan::Live(_)));
+                }),
+            Target::Entity(handle) => handle
+                .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|loan| {
+                    assert!(matches!(loan, ConnectionLoan::Live(_)));
+                }),
+        }
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Probe {
+    changed: ObserverChanged,
+    task: Arc<Reenter>,
+}
+
+impl Probe {
+    fn register(mut changed: ObserverChanged, target: Target) -> Self {
+        let task = Arc::new(Reenter::default());
+        let waker = Waker::from(task.clone());
+        assert!(TARGET.replace(Some(target)).is_none());
+        assert!(
+            Pin::new(&mut changed)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        Self { changed, task }
+    }
+
+    pub(super) fn client(h: &Harness) -> Self {
+        Self::register(
+            h.lend_client(|g| g.observer_changed()),
+            Target::Client(h.client_conn.clone()),
+        )
+    }
+
+    pub(super) fn entity(handle: &Handle<ServerComposition>, changed: ObserverChanged) -> Self {
+        Self::register(changed, Target::Entity(handle.clone()))
+    }
+
+    pub(super) fn assert_woken(mut self) {
+        assert_eq!(self.task.0.load(Ordering::Relaxed), 1);
+        assert!(
+            Pin::new(&mut self.changed)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+    }
+}
+
+#[test]
+fn entity_observers_reenter_after_the_outermost_application_loan() {
+    use yukari_connection::publish_table::PublishedCandidate;
+    use yukari_wire::reachability::Reachability;
+
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let observe = || Probe::entity(&h.server_conn, h.lend_entity(|g| g.observer_changed()));
+        let request = observe();
+        h.lend_entity(|g| g.request_pairing(true)).unwrap();
+        request.assert_woken();
+
+        let publication = observe();
+        h.lend_client(|_| {
+            h.lend_entity(|g| {
+                g.sync_desired(&[PublishedCandidate {
+                    address: h.server_addr,
+                    reachability: Reachability::Punch,
+                }])
+            })
+            .unwrap();
+            assert_eq!(publication.task.0.load(Ordering::Relaxed), 0);
+        });
+        publication.assert_woken();
+
+        let refill = observe();
+        h.lend_entity(|g| g.refill_quota_on_network_change());
+        refill.assert_woken();
+        let refill = Probe::client(&h);
+        h.lend_client(|g| g.refill_quota_on_network_change());
+        refill.assert_woken();
+        h.shut_down().await;
+    });
+}
 
 struct Panics;
 
@@ -32,13 +146,12 @@ fn a_panicking_observer_cannot_skip_request_pairing_transmission() {
                 .is_pending()
         );
 
-        h.lend_entity(|g| {
-            // Keep the connection live by catching inside the same loan.
-            let result = catch_unwind(AssertUnwindSafe(|| g.request_pairing(true)));
-            let panic = result.unwrap_err();
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"pairing observer"));
-            assert!(g.request_pairing_state().unwrap().is_required());
-        });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            h.lend_entity(|g| g.request_pairing(true))
+        }));
+        let panic = result.unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"pairing observer"));
+        assert!(h.lend_entity(|g| g.request_pairing_state().unwrap().is_required()));
         // No retry, ping or other control traffic to restart the sender.
         within(
             "client receives required REQUEST_PAIRING after observer panic",

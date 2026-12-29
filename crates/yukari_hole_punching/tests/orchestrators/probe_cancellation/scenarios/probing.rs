@@ -7,6 +7,7 @@ use sakuya_connection_multipath::{
     paths::budget::{OnePathAtATime, PathBudget},
 };
 use sakuya_wire_v1::transport_parameters::disable_active_migration::DisableActiveMigration;
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 const fn v4(ip: Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(ip), port)
@@ -230,7 +231,7 @@ async fn publish_punch(server_conn: &EntityConnection, client_conn: &ClientConne
         address: SERVER_ADDR,
         reachability: Reachability::Punch,
     };
-    server_conn.lend_connection::<Cap<YukariEntityCap<PendingServerChoices, Parts>>, (), _>(|l| {
+    server_conn.lend_yukari::<Cap<YukariEntityCap<PendingServerChoices, Parts>>, _>(|l| {
         let ConnectionLoan::Live(mut g) = l else {
             panic!("server ended");
         };
@@ -399,7 +400,7 @@ impl Probing {
 
     pub(super) fn begin_pairing(&self, link: LinkOf<InMemory>, client_addr: SocketAddr) -> PathId {
         self.client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };

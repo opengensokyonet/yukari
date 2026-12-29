@@ -6,6 +6,9 @@
 //! inside the connection tree and from outside via
 //! [`ConnectionHandle::lend_connection`](sakuya_connection::v1::application_handles::connection::ConnectionHandle::lend_connection).
 //!
+//! Use [`YukariConnectionExt::lend_yukari`] for application mutations to
+//! deliver observer notifications after the connection loan.
+//!
 //! External callers cannot bypass [`YukariAuth`](crate::YukariAuth) by lending
 //! `Mut<YukariStateOf<T>>` directly:
 //!
@@ -56,6 +59,7 @@
 
 mod client;
 mod entity;
+mod loan;
 pub(crate) mod operations;
 mod probe;
 
@@ -72,6 +76,7 @@ pub use client::{
 };
 pub use entity::{EntityMutationError, YukariEntityCap, YukariEntityGuard};
 
+pub use loan::YukariConnectionExt;
 pub use probe::{
     StartEntityProbeError, YukariEntityProbeCap, YukariEntityProbeGuard, YukariEntityProbeNeeds,
 };

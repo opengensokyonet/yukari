@@ -116,6 +116,7 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
             assert!(budget.next_refill_at.is_none());
             budget
         });
+        let observer = super::pairing_notification::Probe::client(&h);
         let path = h
             .lend_client_pair(|g| {
                 g.begin_pair_and_track(
@@ -126,6 +127,7 @@ fn negotiation_candidates_pair_probe_active_probe_and_ping() {
                 )
             })
             .unwrap();
+        observer.assert_woken();
         let path_id = path.path_id();
         assert_eq!(path_id, PathId::new(1));
         assert_eq!(path.entity(), h.server_addr);
@@ -410,6 +412,7 @@ fn one_rtt_frame_loss_automatically_retransmits() {
 
         let initial_to_server_fates = h.net.fates(Direction::ToServer).len();
         h.net.set_path_mtu(Direction::ToServer, Some(16));
+        let observer = super::pairing_notification::Probe::client(&h);
         let path_id = h
             .lend_client_pair(|g| {
                 g.begin_pair_and_probe(
@@ -420,6 +423,7 @@ fn one_rtt_frame_loss_automatically_retransmits() {
                 )
             })
             .unwrap();
+        observer.assert_woken();
         assert_eq!(path_id, PathId::new(1));
 
         wait_until("PAIR_PATH packet dropped on ToServer", || {

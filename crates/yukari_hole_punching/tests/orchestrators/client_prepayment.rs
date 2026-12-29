@@ -7,6 +7,7 @@ use core::{
     time::Duration,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::need::Cap;
@@ -321,7 +322,7 @@ impl ClientPrepaymentRig {
 
     pub(super) fn publish(&self, desired: &[PublishedCandidate]) {
         self.server_conn
-            .lend_connection::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<BaseServerChoices, BaseParts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
@@ -673,14 +674,12 @@ fn client_direct_pair_cap_deduplicates_same_unvalidated_four_tuple() {
             let link = within("connect_beside victim", connect).await.unwrap();
             let res = rig
                 .client_conn
-                .lend_connection::<Cap<YukariClientPairCap<BaseClientChoices, BaseParts>>, (), _>(
-                    |l| {
-                        let ConnectionLoan::Live(g) = l else {
-                            panic!("client ended");
-                        };
-                        g.begin_pair_and_probe(link, pairs, Reachability::Relay, generation)
-                    },
-                );
+                .lend_yukari::<Cap<YukariClientPairCap<BaseClientChoices, BaseParts>>, _>(|l| {
+                    let ConnectionLoan::Live(g) = l else {
+                        panic!("client ended");
+                    };
+                    g.begin_pair_and_probe(link, pairs, Reachability::Relay, generation)
+                });
             assert!(res.is_ok(), "same-tuple submit failed: {res:?}");
         }
 

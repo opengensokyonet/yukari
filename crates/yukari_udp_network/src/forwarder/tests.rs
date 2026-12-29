@@ -164,13 +164,15 @@ impl DatagramSocket for &mut Script {
 }
 
 #[test]
-fn the_run_outlives_interrupts_and_failed_sends() {
+fn the_run_outlives_interrupts_resets_and_failed_sends() {
     let mut script = Script {
         received: VecDeque::from([
             Ok((registration(), address(1))),
             Err(io::ErrorKind::Interrupted.into()),
             Ok((b"lost".to_vec(), address(2))),
             Ok((b"retried".to_vec(), address(2))),
+            // A previous destination closed its port after we sent to it.
+            Err(io::ErrorKind::ConnectionReset.into()),
             Ok((WRONG_REGISTRATION.to_vec(), address(3))),
             Ok((b"down".to_vec(), address(1))),
         ]),

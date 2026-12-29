@@ -4,6 +4,7 @@
 //! - honest retry of the same 4-tuple after the entity abandons its first path.
 
 use core::{net::SocketAddr, time::Duration};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::need::Cap;
 use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
@@ -184,7 +185,7 @@ fn validation_from_another_port_of_the_same_ip_lifts_the_limit() {
         let link = outgoing.link().clone();
         let path = rig
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };

@@ -111,7 +111,11 @@ impl State {
 
     fn schedule(&mut self, at: Duration, flight: Flight, hop: Hop) {
         let order = self.next_event;
-        self.next_event += 1;
+        // A repeated order can replace another event at the same instant.
+        self.next_event = self
+            .next_event
+            .checked_add(1)
+            .unwrap_or_else(|| std::process::abort());
         self.events.insert((at, order), Event { flight, hop });
     }
 

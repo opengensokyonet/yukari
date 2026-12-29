@@ -370,7 +370,7 @@ impl<L: Link> SharedAddressWriter<L> {
     /// versions, and never wakes Layer 2 or Layer 3 waiters.
     pub fn notify_network_change(&self) -> u64 {
         self.shared.update(|state, wakers| {
-            state.network_epoch += 1;
+            allocate_id(&mut state.network_epoch);
             state.network_waiters.drain_into(wakers);
             state.network_epoch
         })
@@ -381,7 +381,7 @@ impl<L: Link> SharedAddressWriter<L> {
         let id = {
             let mut state = self.shared.lock_state();
             let id = SourceId(state.next_source_id);
-            state.next_source_id += 1;
+            allocate_id(&mut state.next_source_id);
             state.source_count += 1;
             state.sources.insert(id, Vec::new());
             id
@@ -648,8 +648,8 @@ enum WaitTarget<'a, L: Link> {
     Published,
 }
 
-// Neither source destruction nor polling can report exhaustion. Stop before
-// reusing a snapshot identity or cancelling an unrelated registration.
+// These operations cannot report exhaustion. Stop before reusing a source,
+// snapshot or waiter identity.
 fn allocate_id(last: &mut u64) -> core::num::NonZeroU64 {
     let Some(id) = next_id(*last) else {
         std::process::abort();
@@ -834,7 +834,7 @@ impl<L: Link> SharedAddressState<L> {
         }
         if new_published != self.published {
             self.published = new_published;
-            self.published_version += 1;
+            allocate_id(&mut self.published_version);
             self.published_waiters.drain_into(wakers);
         }
     }

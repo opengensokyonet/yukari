@@ -157,7 +157,11 @@ impl State {
             local
         };
         let id = self.next_port_id;
-        self.next_port_id += 1;
+        // A stale socket must never own a later listener at this address.
+        self.next_port_id = self
+            .next_port_id
+            .checked_add(1)
+            .unwrap_or_else(|| std::process::abort());
         self.ports
             .insert((realm, local), PortEntry { id, host, owner });
         Ok((local, id))

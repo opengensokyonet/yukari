@@ -1,6 +1,7 @@
 //! Hostile-peer security audit regression tests.
 
 use core::num::{NonZeroU32, NonZeroU64};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::need::Cap;
@@ -186,7 +187,7 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
         })
         .await;
 
-        server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+        server_conn.lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
             let ConnectionLoan::Live(mut g) = l else {
                 panic!("server ended");
             };

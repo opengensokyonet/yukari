@@ -473,6 +473,45 @@ impl Wake for SourceWake {
 }
 
 #[tokio::test(start_paused = true)]
+async fn adding_a_firewall_wakes_a_source_outside_the_observers_realm() {
+    let lab = Lab::new(1);
+    let inside = lab.net.add_realm(IpVersion::V4);
+    let server = link_binding(&lab, lab.internet, "198.51.100.1:1000");
+    let observer = lab.socket(inside, "192.168.1.10:40000");
+    let mut source = server
+        .external_address_source(observer.local_addr())
+        .unwrap();
+    let mut change = pin!(source.next_change());
+    let flag = Arc::new(SourceWake::default());
+    let waker = Waker::from(flag.clone());
+    assert!(
+        change
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    lab.net
+        .add_gateway(
+            inside,
+            lab.internet,
+            ip("203.0.113.1"),
+            firewall(FilteringBehavior::AddressAndPortDependent),
+        )
+        .unwrap();
+
+    assert!(flag.0.load(Ordering::Acquire));
+    assert_eq!(
+        now_or_never(change),
+        Some(Ok(Change::Observed {
+            local: server.local,
+            external: server.local,
+        }))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn ending_wakes_the_source_and_invalidates_even_an_unreported_observation() {
     let lab = Lab::new(1);
     let host = lab.host(lab.internet, "198.51.100.1");

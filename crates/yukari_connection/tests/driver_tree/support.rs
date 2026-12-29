@@ -1,6 +1,7 @@
 //! End-to-end connection driver-tree harness and state inspection helpers.
 
 use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::{
@@ -232,8 +233,7 @@ impl Harness {
         op: impl for<'a> FnOnce(&mut YukariClientGuard<'a, ClientChoices, Parts, ClientYukariPos>) -> R,
     ) -> R {
         self.client_conn
-            .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|loan| match loan
-            {
+            .lend_yukari::<Cap<YukariClientCap<ClientChoices, Parts>>, _>(|loan| match loan {
                 ConnectionLoan::Live(mut guard) => op(&mut guard),
                 ConnectionLoan::Ended(_) => panic!("client connection already ended"),
             })
@@ -244,11 +244,9 @@ impl Harness {
         op: impl for<'a> FnOnce(YukariClientPairGuard<'a, ClientChoices, Parts, ClientPairPos>) -> R,
     ) -> R {
         self.client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|loan| {
-                match loan {
-                    ConnectionLoan::Live(guard) => op(guard),
-                    ConnectionLoan::Ended(_) => panic!("client connection already ended"),
-                }
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|loan| match loan {
+                ConnectionLoan::Live(guard) => op(guard),
+                ConnectionLoan::Ended(_) => panic!("client connection already ended"),
             })
     }
 
@@ -257,8 +255,7 @@ impl Harness {
         op: impl for<'a> FnOnce(&mut YukariEntityGuard<'a, ServerChoices, Parts>) -> R,
     ) -> R {
         self.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|loan| match loan
-            {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|loan| match loan {
                 ConnectionLoan::Live(mut guard) => op(&mut guard),
                 ConnectionLoan::Ended(_) => panic!("server connection already ended"),
             })
@@ -756,26 +753,27 @@ pub async fn submit_entity_probe(
     });
     let link = within("probe link", attempt).await.unwrap();
     let submit = |request: &_, link| {
-        connection.lend_connection::<Submit, (), _>(|loan| {
+        connection.lend_yukari::<Submit, _>(|loan| {
             let ConnectionLoan::Live(guard) = loan else {
                 panic!("server ended")
             };
             guard.submit(request, link)
         })
     };
+    let observer = super::pairing_notification::Probe::entity(connection, changed);
     let path = submit(&probe, link.clone()).unwrap();
+    observer.assert_woken();
     assert!(matches!(
         submit(&other, link),
         Err(StartEntityProbeError::Stale)
     ));
-    assert!(!connection.lend_connection::<Submit, (), _>(|loan| {
+    assert!(!connection.lend_yukari::<Submit, _>(|loan| {
         let ConnectionLoan::Live(guard) = loan else {
             panic!("server ended")
         };
         guard.skip(&other, ProbeFailure::Unavailable)
     }));
     assert!(read().is_none());
-    within("probe observer notified", changed).await;
     let EntityProbeObservation::Decided(EntityProbeOutcome::Started { path: observed, .. }) =
         other.observe()
     else {

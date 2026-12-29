@@ -7,6 +7,7 @@ use core::{
     task::Poll,
     time::Duration,
 };
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::{
     driver::Lend,
@@ -101,17 +102,15 @@ fn with_open_entity<S, R>(
 where
     S: SharedConnection<Composition: YukariEntityAccess>,
 {
-    handle.lend_connection::<PublisherNeeds<ChoicesOf<S>, ProtocolOf<S>>, (), _>(
-        |loan| match loan {
-            ConnectionLoan::Ended(_) => None,
-            ConnectionLoan::Live(list_pat![closing, mut guard, clock]) => {
-                if closing.is_written() {
-                    return None;
-                }
-                Some(op(&mut guard, clock))
+    handle.lend_yukari::<PublisherNeeds<ChoicesOf<S>, ProtocolOf<S>>, _>(|loan| match loan {
+        ConnectionLoan::Ended(_) => None,
+        ConnectionLoan::Live(list_pat![closing, mut guard, clock]) => {
+            if closing.is_written() {
+                return None;
             }
-        },
-    )
+            Some(op(&mut guard, clock))
+        }
+    })
 }
 
 struct PublishedSnapshot {

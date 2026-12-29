@@ -1,4 +1,5 @@
 use core::time::Duration;
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::{driver::ViewField, need::Cap};
 use sakuya_connection::{
@@ -80,7 +81,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             reachability: Reachability::Punch,
         };
         c.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
@@ -122,7 +123,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
 
         let pair_call = |link, addresses, reachability, generation| {
             c.client_conn
-                .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+                .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                     let ConnectionLoan::Live(g) = l else {
                         panic!("client ended");
                     };
@@ -255,7 +256,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             reachability: Reachability::Punch,
         };
         c.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
@@ -280,7 +281,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
         // while PATH_ABANDON(CANDIDATE_ADDRESS_WITHDRAWN) arrives first.
         c.net.set_path_mtu(Direction::ToClient, Some(16));
         c.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
@@ -305,7 +306,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             .link()
             .clone();
         c.client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -362,7 +363,7 @@ fn a_h3_confused_deputy_gates_reject_invalid_ping_and_pair_inputs() {
             .clone();
         let err = c
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -482,7 +483,7 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
         )
         .await;
         c.wait_handshakes_and_yukari().await;
-        c.server_conn.lend_connection::<Inspect, (), _>(|loan| {
+        c.server_conn.lend_yukari::<Inspect, _>(|loan| {
             let ConnectionLoan::Live(mut g) = loan else {
                 panic!("server ended")
             };
@@ -525,7 +526,7 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
                 .clone();
             let path = c
                 .client_conn
-                .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|loan| {
+                .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|loan| {
                     let ConnectionLoan::Live(g) = loan else {
                         panic!("client ended")
                     };
@@ -595,7 +596,7 @@ fn entity_charges_only_the_first_accepted_link_when_two_requests_share_one_charg
         };
         let before = quota_epoch();
         let submit = |request: &_, link| {
-            c.server_conn.lend_connection::<Submit, (), _>(|loan| {
+            c.server_conn.lend_yukari::<Submit, _>(|loan| {
                 let ConnectionLoan::Live(g) = loan else {
                     panic!("server ended")
                 };

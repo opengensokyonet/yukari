@@ -5,6 +5,7 @@ use core::{
     time::Duration,
 };
 use std::cell::RefCell;
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use bytes::Bytes;
 use nitori_clock_tokio::TokioClock;
@@ -329,7 +330,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             address: server_addr,
             reachability: Reachability::Open,
         };
-        server_conn.lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+        server_conn.lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
             let ConnectionLoan::Live(mut g) = l else {
                 panic!("server ended");
             };
@@ -445,7 +446,7 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             .link()
             .clone();
         let blocked_res = client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -607,7 +608,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             reachability: Reachability::Punch,
         };
         c.server_conn
-            .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(mut g) = l else {
                     panic!("server ended");
                 };
@@ -649,7 +650,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
 
         let path = c
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };
@@ -730,7 +731,7 @@ fn a_h2_entity_active_probe_failure_sends_path_abandon_unstable_or_poor() {
             .link()
             .clone();
         c.client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|l| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|l| {
                 let ConnectionLoan::Live(g) = l else {
                     panic!("client ended");
                 };

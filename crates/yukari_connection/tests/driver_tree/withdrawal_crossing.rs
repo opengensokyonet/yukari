@@ -7,6 +7,7 @@ use core::{
     task::{Context, Waker},
     time::Duration,
 };
+use yukari_connection::capabilities::YukariConnectionExt as _;
 
 use nitori_driver::need::Cap;
 use sakuya_connection::v1::application_handles::entry::ConnectionLoan;
@@ -16,6 +17,14 @@ use sakuya_recovery_v1::loss::{LossThresholds, PacketThreshold, RECOMMENDED_TIME
 use sakuya_test_support::network::{Direction, DirectionImpairments, Impairments};
 use sakuya_var_int::VarInt;
 use sakuya_wire_multipath::{error::PATH_UNSTABLE_OR_POOR, path_id::PathId};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::Wake,
+};
+use tokio::sync::Notify;
 use yukari_connection::{
     capabilities::{
         PathAbandonment, YukariClientCap, YukariClientGuard, YukariClientPairCap, YukariEntityCap,
@@ -27,11 +36,24 @@ use yukari_wire::reachability::Reachability;
 
 use super::{
     fixtures::{
-        ClientChoices, Parts, ServerChoices, addr, run, spawn_binding_driver,
+        ClientChoices, DEADLINE, Parts, ServerChoices, addr, run, spawn_binding_driver,
         standard_client_yukari, standard_entity_yukari, thresholds, wait_until, within,
     },
     support::{ClientYukariPos, CustomEndpoints, pair_addrs},
 };
+
+#[derive(Default)]
+struct ObserverTask {
+    wakes: AtomicUsize,
+    notified: Notify,
+}
+
+impl Wake for ObserverTask {
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::Relaxed);
+        self.notified.notify_one();
+    }
+}
 
 fn lend_client<R>(
     c: &CustomEndpoints,
@@ -49,7 +71,7 @@ fn lend_entity<R>(
     op: impl for<'a> FnOnce(&mut YukariEntityGuard<'a, ServerChoices, Parts>) -> R,
 ) -> R {
     c.server_conn
-        .lend_connection::<Cap<YukariEntityCap<ServerChoices, Parts>>, (), _>(|loan| match loan {
+        .lend_yukari::<Cap<YukariEntityCap<ServerChoices, Parts>>, _>(|loan| match loan {
             ConnectionLoan::Live(mut guard) => op(&mut guard),
             ConnectionLoan::Ended(_) => panic!("server connection already ended"),
         })
@@ -135,7 +157,7 @@ fn withdrawal_crossing_a_local_abandonment_wakes_client_observers() {
 
         let paired = c
             .client_conn
-            .lend_connection::<Cap<YukariClientPairCap<ClientChoices, Parts>>, (), _>(|loan| {
+            .lend_yukari::<Cap<YukariClientPairCap<ClientChoices, Parts>>, _>(|loan| {
                 let ConnectionLoan::Live(guard) = loan else {
                     panic!("client connection already ended");
                 };
@@ -183,23 +205,20 @@ fn withdrawal_crossing_a_local_abandonment_wakes_client_observers() {
         assert!(!blocked(generation));
 
         let mut changed = lend_client(&c, |g| g.observer_changed());
-        let mut context = Context::from_waker(Waker::noop());
+        let task = Arc::new(ObserverTask::default());
+        let waker = Waker::from(task.clone());
+        let mut context = Context::from_waker(&waker);
         assert!(Pin::new(&mut changed).poll(&mut context).is_pending());
-        within("the client handles the entity's abandonment", async {
-            loop {
-                let is_blocked = blocked(generation);
-                let is_woken = Pin::new(&mut changed).poll(&mut context).is_ready();
-                assert_eq!(
-                    is_woken, is_blocked,
-                    "observers must wake exactly when the generation becomes blocked"
-                );
-                if is_blocked {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
+        assert_eq!(task.wakes.load(Ordering::Relaxed), 0);
+        let notified = tokio::time::timeout(DEADLINE, task.notified.notified()).await;
+        let wakes = task.wakes.load(Ordering::Relaxed);
+        let is_blocked = blocked(generation);
+        assert!(
+            notified.is_ok() && wakes == 1 && is_blocked,
+            "withdrawal of {:?} generation {generation:?} within {DEADLINE:?}: blocked={is_blocked}, wakes={wakes}",
+            c.server_addr,
+        );
+        assert!(Pin::new(&mut changed).poll(&mut context).is_ready());
 
         assert!(!blocked(VarInt::from(2u8)));
         assert_eq!(retained.snapshot().abandoned, first);
