@@ -70,7 +70,7 @@ The in-memory test runs both peers behind independent NATs. To also run the real
 
 Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-12-22` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. The checks need Python 3.11 or later. Packages remain unpublished (`publish = false`). `nitori_crypto_aws_lc` also needs a C compiler and CMake.
 
-SNAFU is pinned to commit `03cb8d2e52a3b0b33a39cc3d4ce8a7075fa4ab58` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The kasen, nitori and sakuya packages are Git dependencies pinned to a commit. Cargo fetches them automatically; no sibling checkout is needed.
+SNAFU is pinned to commit `e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The kasen, nitori and sakuya packages are Git dependencies pinned to a commit. Cargo fetches them automatically; no sibling checkout is needed.
 
 From the repository root:
 

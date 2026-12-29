@@ -27,6 +27,8 @@ use sakuya_connection::{
     },
 };
 use sakuya_connection_handshake::connection_io::{HandshakeIo, SharedHandshakeIo};
+use sakuya_stream_v1::{receive::peer::PeerEnd, send::ConfirmedEnd};
+use sakuya_var_int::VarInt;
 use sakuya_wire_v1::stream_id::Directionality;
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -116,6 +118,7 @@ macro_rules! endpoint {
             }
 
             async fn send(app: &App, writer: HeldWriter<$choices, BaseParts>, mut bytes: &[u8]) {
+                let size = VarInt::try_from(bytes.len()).unwrap();
                 while !bytes.is_empty() {
                     let before = bytes.len();
                     poll_fn(|cx| {
@@ -133,6 +136,18 @@ macro_rules! endpoint {
                 app.with_stream_access(|access| access.writer(&writer).unwrap().close())
                     .unwrap()
                     .expect("stream FIN");
+
+                // The held half keeps the acknowledgement wait across short loans.
+                let confirmed = poll_fn(|cx| {
+                    app.with_stream_access(|access| {
+                        access.writer(&writer).unwrap().poll_confirmed(cx)
+                    })
+                    .expect("the stream set is live")
+                })
+                .await
+                .expect("stream delivery");
+                assert_eq!(confirmed.final_size, size);
+                assert_eq!(confirmed.end, ConfirmedEnd::Fin);
             }
 
             async fn read(app: &App, reader: HeldReader<$choices, BaseParts>) -> Vec<u8> {
@@ -142,7 +157,19 @@ macro_rules! endpoint {
                         app.with_stream_access(|access| {
                             let mut reader =
                                 access.reader(&reader).expect("this layer owns the reader");
-                            Pin::new(&mut reader).poll_read(cx, &mut bytes)
+                            let segment = Pin::new(&mut reader).poll_read(cx, &mut bytes);
+                            if matches!(segment, Poll::Ready(Ok(None))) {
+                                // At EOF both peer and local progress must already be final.
+                                let size = VarInt::try_from(bytes.len()).unwrap();
+                                assert!(reader.reading_ended().unwrap());
+                                assert_eq!(reader.delivered_end().unwrap(), size);
+                                assert_eq!(reader.accounted_end().unwrap(), size);
+                                assert!(matches!(
+                                    reader.poll_peer_end(cx),
+                                    Poll::Ready(Ok(PeerEnd::Fin { final_size })) if final_size == size
+                                ));
+                            }
+                            segment
                         })
                         .expect("the stream set is live")
                     })
