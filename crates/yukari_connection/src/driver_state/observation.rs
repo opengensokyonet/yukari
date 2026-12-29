@@ -89,18 +89,24 @@ impl ObserverWakes {
         struct Outermost;
         impl Drop for Outermost {
             fn drop(&mut self) {
-                // Detach before calling out so reentry starts a fresh batch.
-                drop(PENDING.take());
+                // Detach before calling out so reentry starts a fresh batch,
+                // and drop outside `try_with` / `RefCell` borrows.
+                let wakes = PENDING.try_with(|slot| slot.take()).ok().flatten();
+                drop(wakes);
             }
         }
 
-        let _outermost = PENDING.with_borrow_mut(|slot| {
-            if slot.is_some() {
-                return None;
-            }
-            *slot = Some(Self::default());
-            Some(Outermost)
-        });
+        let _outermost = PENDING
+            .try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(Self::default());
+                Some(Outermost)
+            })
+            .ok()
+            .flatten();
         loan()
     }
 }
@@ -144,16 +150,25 @@ impl Observations {
         if self.0.is_empty() {
             return;
         }
-        PENDING.with_borrow_mut(|pending| {
-            let wakes = pending.as_mut().unwrap_or(wakes);
+        let mut drain_into = |target: &mut ObserverWakes| {
             for weak in self.0.drain(..) {
                 if let Some(slot) = weak.upgrade()
                     && let Some(task) = slot.finish()
                 {
-                    wakes.0.push(task);
+                    target.0.push(task);
                 }
             }
-        });
+        };
+        if PENDING
+            .try_with(|pending| {
+                let mut pending = pending.borrow_mut();
+                let target = pending.as_mut().unwrap_or(wakes);
+                drain_into(target);
+            })
+            .is_err()
+        {
+            drain_into(wakes);
+        }
     }
 }
 
@@ -405,5 +420,42 @@ mod tests {
                 assert!(poll(wait, Waker::noop()).is_ready());
             }
         }
+    }
+
+    #[test]
+    fn dropping_state_during_tls_teardown_still_wakes_cross_thread_observer() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        thread_local! {
+            static HELD_STATE: RefCell<Option<YukariState<TestInstant>>> = const { RefCell::new(None) };
+        }
+
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            // Initialize HELD_STATE before PENDING so thread exit destroys
+            // PENDING first, then drops YukariState while PENDING is gone.
+            let mut held = state();
+            let observed = held.observer_changed();
+            HELD_STATE.with(|slot| {
+                *slot.borrow_mut() = Some(held);
+            });
+            ObserverWakes::after_loan(|| {});
+            tx.send(observed).unwrap();
+            done_rx.recv().unwrap();
+        });
+
+        let mut observed = rx.recv().unwrap();
+        assert!(poll(&mut observed, &waker).is_pending());
+        done_tx.send(()).unwrap();
+        worker
+            .join()
+            .expect("thread exit must not panic when PENDING is already destroyed");
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut observed, Waker::noop()).is_ready());
     }
 }
