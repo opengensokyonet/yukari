@@ -15,7 +15,7 @@ use sakuya_connection::{
     clock::InstantOf,
     kind,
     share::LogicalPathKeys,
-    shared::SharedConnection,
+    shared::{ConnectionState, SharedState},
     v1::{
         Choices,
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
@@ -109,7 +109,7 @@ type ProbeCap<S> = Cap<YukariEntityProbeCap<ChoicesOf<S>, ProtocolOf<S>>>;
 /// selection is unchanged. Other drivers can still submit the request.
 pub async fn drive_entity_probes<S, AL, P>(handle: ConnectionHandle<S>, published_addresses: P)
 where
-    S: SharedConnection<Composition: YukariEntityProbeAccess>,
+    S: SharedState + ConnectionState<Composition: YukariEntityProbeAccess>,
     <LinkOf<S> as Link>::Peer: Sum + 'static,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     P: PublishedCandidateAddresses<AL>,
@@ -145,7 +145,7 @@ pub async fn drive_entity_probes_with<S, AL, P, C, F, E>(
     published_addresses: P,
     mut connect: C,
 ) where
-    S: SharedConnection<Composition: YukariEntityProbeAccess>,
+    S: SharedState + ConnectionState<Composition: YukariEntityProbeAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     P: PublishedCandidateAddresses<AL>,
     C: FnMut(SocketAddr, SocketAddr) -> F,
@@ -160,7 +160,7 @@ pub async fn drive_entity_probes_with<S, AL, P, C, F, E>(
     .await;
 }
 
-struct Attempt<S: SharedConnection, K, F> {
+struct Attempt<S: ConnectionState, K, F> {
     request: Request<S>,
     local: SocketAddr,
     source: K,
@@ -193,7 +193,7 @@ async fn drive<S, AL, K, F, E>(
     mut select_source: impl FnMut(&Request<S>, SocketAddr) -> Option<K>,
     mut connect: impl FnMut(&Request<S>, SocketAddr, &K) -> Option<F>,
 ) where
-    S: SharedConnection<Composition: YukariEntityProbeAccess>,
+    S: SharedState + ConnectionState<Composition: YukariEntityProbeAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     K: Eq,
     F: Future<Output = Result<LinkOf<S>, E>>,

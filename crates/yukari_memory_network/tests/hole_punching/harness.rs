@@ -14,7 +14,7 @@ use nitori_driver::{
 };
 use sakuya_connection::{
     clock::LinkIdOf,
-    connection_driver::{ConnectionComposition, ConnectionDriver},
+    connection_driver::{Connection, ConnectionComposition},
     kind::{self, Open},
     role::ActiveLinkPath,
     share::LogicalPathKeys,
@@ -264,7 +264,7 @@ macro_rules! spawn_side {
 
 // ---- Connection inspection helpers ----
 
-pub fn path_state<C>(state: &Rc<RefCell<ConnectionDriver<C>>>, path: PathId) -> Option<PathState>
+pub fn path_state<C>(state: &Rc<RefCell<Connection<C>>>, path: PathId) -> Option<PathState>
 where
     C: ConnectionComposition<Choices: v1::Choices<Host: MultipathChoices>>,
     C::Protocol: LogicalPathKeys<Key = PathId>,
@@ -283,10 +283,7 @@ where
         .flatten()
 }
 
-pub fn active_peer_addr<C>(
-    state: &Rc<RefCell<ConnectionDriver<C>>>,
-    path: PathId,
-) -> Option<SocketAddr>
+pub fn active_peer_addr<C>(state: &Rc<RefCell<Connection<C>>>, path: PathId) -> Option<SocketAddr>
 where
     C: ConnectionComposition<Choices: v1::Choices<Link: Link<Peer: LocalSocketAddr>>>,
     C::Protocol: LogicalPathKeys<Key = PathId> + 'static,
@@ -345,7 +342,7 @@ impl RigConfig {
     }
 }
 
-pub type Handle<C> = ConnectionHandle<Rc<RefCell<ConnectionDriver<C>>>>;
+pub type Handle<C> = ConnectionHandle<Rc<RefCell<Connection<C>>>>;
 
 pub struct PunchRig<SC, CC>
 where
@@ -356,8 +353,8 @@ where
     pub client_endpoint: Endpoint<InMemory>,
     pub server_table: SharedAddressTable<SocketLink<TokioClock>>,
     pub client_table: SharedAddressTable<SocketLink<TokioClock>>,
-    pub server_state: Rc<RefCell<ConnectionDriver<SC>>>,
-    pub client_state: Rc<RefCell<ConnectionDriver<CC>>>,
+    pub server_state: Rc<RefCell<Connection<SC>>>,
+    pub client_state: Rc<RefCell<Connection<CC>>>,
     pub server_conn: Handle<SC>,
     pub client_conn: Handle<CC>,
     pub server: Side,
@@ -426,8 +423,8 @@ where
         client_endpoint: Endpoint<InMemory>,
         server_table: SharedAddressTable<SocketLink<TokioClock>>,
         client_table: SharedAddressTable<SocketLink<TokioClock>>,
-        server_state: Rc<RefCell<ConnectionDriver<SC>>>,
-        client_state: Rc<RefCell<ConnectionDriver<CC>>>,
+        server_state: Rc<RefCell<Connection<SC>>>,
+        client_state: Rc<RefCell<Connection<CC>>>,
         server_conn: Handle<SC>,
         client_conn: Handle<CC>,
         (server, client): (Side, Side),

@@ -256,7 +256,8 @@ async fn a_socket_binds_to_an_address_of_its_host_and_a_free_port() {
         Err(BindError::AddressNotOfHost { .. })
     ));
     drop(first);
-    lab.net
+    let _rebound = lab
+        .net
         .bind(host, at(&lab, "198.51.100.1"), 1000)
         .expect("free again");
 }

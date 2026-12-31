@@ -56,6 +56,7 @@ impl ForwarderState {
 
 /// A forwarder at one socket address of a host; its sockets are gone when
 /// it is dropped.
+#[must_use = "dropping the forwarder releases its bound port"]
 pub struct Forwarder<C: MonotonicClock> {
     pub(crate) shared: Arc<Shared<C>>,
     pub(crate) realm: RealmId,

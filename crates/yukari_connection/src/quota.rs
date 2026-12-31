@@ -301,7 +301,7 @@ impl ProbePrepayment {
 
 /// Connection balance and charge at the time of a refused probe.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use yukari_connection::quota::ConnectionShortfall;
 /// use std::time::Duration;
 /// let _ = ConnectionShortfall { available: 1, required: 0, retry_after: Duration::ZERO };
@@ -315,7 +315,7 @@ pub struct ConnectionShortfall {
 
 /// Unvalidated target allowance and prepayment at the time of refusal.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use yukari_connection::quota::TargetShortfall;
 /// use std::time::Duration;
 /// let _ = TargetShortfall { available: 512, required: 512, retry_after: Duration::from_secs(1) };
@@ -329,7 +329,7 @@ pub struct TargetShortfall {
 
 /// Prepayment and earliest slot release for an untracked target.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use yukari_connection::quota::TargetTableWait;
 /// use std::time::Duration;
 /// let _ = TargetTableWait { required: 0, retry_after: Duration::from_secs(1) };

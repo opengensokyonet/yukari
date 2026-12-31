@@ -5,12 +5,12 @@
 #   git sources     cargo fetch --locked; every git dependency declared in Cargo.toml is locked
 #                   at exactly its declared rev (scripts/check_git_sources.py)
 #   fmt             cargo fmt --all --check
-#   clippy          workspace, all targets, -D warnings
-#   test            workspace --all-targets (includes the end-to-end target `quic`)
-#   doctest         workspace --doc
-#   documentation   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+#   clippy          workspace, all features and targets, -D warnings
+#   test            workspace --all-features --all-targets (includes the end-to-end target `quic`)
+#   doctest         workspace --all-features --doc
+#   documentation   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 #
-# No package declares no_std or a Cargo feature, so there are no no_std or --all-features items.
+# All packages require std. Include yukari_connection/test-util in every build below.
 #
 # Environment (read by cargo, not set here): CARGO_NET_OFFLINE, CARGO_BUILD_JOBS,
 # RUST_TEST_THREADS, CARGO_TARGET_DIR, RUSTFLAGS.
@@ -44,14 +44,15 @@ git_sources() {
 }
 
 documentation() {
-  RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 }
 
 run "git sources" git_sources
 run "fmt" cargo fmt --all --check
-run "clippy" cargo clippy --locked --workspace --all-targets -- -D warnings
-run "test" cargo test --locked --workspace --all-targets
-run "doctest" cargo test --locked --workspace --doc
+run "clippy" cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+run "clippy yukari_connection default features" cargo clippy --locked -p yukari_connection --lib -- -D warnings
+run "test" cargo test --locked --workspace --all-features --all-targets
+run "doctest" cargo test --locked --workspace --all-features --doc
 run "documentation" documentation
 
 echo

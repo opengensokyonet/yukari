@@ -95,9 +95,7 @@ fn seq_nat(mapping: MappingBehavior, filtering: FilteringBehavior) -> GatewayBeh
 }
 
 fn client_handshake_confirmed(
-    state: &Rc<
-        RefCell<sakuya_connection::connection_driver::ConnectionDriver<CeilingClientComposition>>,
-    >,
+    state: &Rc<RefCell<sakuya_connection::connection_driver::Connection<CeilingClientComposition>>>,
 ) -> HandshakeConfirmation {
     state
         .borrow_mut()
@@ -110,9 +108,7 @@ fn client_handshake_confirmed(
 }
 
 fn client_local_limit(
-    state: &Rc<
-        RefCell<sakuya_connection::connection_driver::ConnectionDriver<CeilingClientComposition>>,
-    >,
+    state: &Rc<RefCell<sakuya_connection::connection_driver::Connection<CeilingClientComposition>>>,
 ) -> Option<PathId> {
     state
         .borrow_mut()
@@ -275,7 +271,8 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             outgoing.start().unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
@@ -286,7 +283,8 @@ fn ceiling_policy_initial_zero_raises_limit_after_handshake_confirmed() {
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         tasks.push(tokio::task::spawn_local(drive_entity_probes(

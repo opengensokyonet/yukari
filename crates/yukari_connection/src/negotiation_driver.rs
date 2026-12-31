@@ -4,7 +4,9 @@ use core::marker::PhantomData;
 use std::sync::Arc;
 
 use nitori_driver::{
-    need::{Cap, Clock, Defer, Members, Mut, Pos, Ref, SequentialNeeds, Under, View},
+    need::{
+        Cap, Clock, Defer, Members, Mut, Pos, Ref, SequentialNeeds, Under, View, WakerOf, Wakes,
+    },
     nitori_hetero::{List, list_pat},
     react::{Deferred, NodeStarted, Reaction, ReactionPoint},
 };
@@ -41,6 +43,7 @@ use crate::{
     driver_state::YukariStateOf,
     error::ConnectionError,
     negotiation::{NegotiationError, NegotiationInput, negotiate},
+    retention_driver::YukariCloseActor,
 };
 
 fn close_with_negotiation_error<T, P>(
@@ -67,49 +70,30 @@ fn close_with_negotiation_error<T, P>(
 
 /// Validates at `Open` startup that a server has not been misconfigured with a
 /// local `max_candidate_addresses` transport parameter, stripping it before any
-/// parameter can be serialized on the wire and closing with `INTERNAL_ERROR`.
+/// parameter can be serialized on the wire and scheduling an immediate
+/// `INTERNAL_ERROR` close on the first driver poll.
 pub struct ValidateLocalYukariOffer<T, P>(PhantomData<fn() -> (T, P)>);
 
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeStarted<kind::Open<T, P>>> for ValidateLocalYukariOffer<T, P>
 where
     T: Choices<Clock: 'static>,
-    P: LogicalPathKeys
-        + PartStarts<T, P>
-        + ConnectionErrorsOf
-        + ConnectionErrorPosition<Part>
-        + 'static,
-    P::ConnectionErrors: Alternative<ConnectionError, <P as ConnectionErrorPosition<Part>>::Index>,
+    P: LogicalPathKeys + PartStarts<T, P> + ConnectionErrorsOf + 'static,
 {
-    type Needs = SequentialNeeds<
-        List![
-            List![
-                Mut<YukariStateOf<T>>,
-                Mut<LocalTransportParameters<yukari_connection::Part>>,
-            ],
-            Cap<CloseFromAnyNode<T, P>>,
-        ],
-    >;
+    type Needs = List![
+        Mut<YukariStateOf<T>>,
+        Mut<LocalTransportParameters<yukari_connection::Part>>,
+        WakerOf<YukariCloseActor>,
+        Wakes<kind::ConnectionPriority>,
+    ];
 
-    fn run<I: Pos>(steps: View<'_, Self::Needs, I>, (): ()) {
-        let (invalid, next) = steps.next(|list_pat![state, local]| {
-            if <T::Side as CommonSide>::ROLE == Role::Server
-                && local.configured().is_some_and(|slots| slots.0.is_some())
-            {
-                *local = LocalTransportParameters::Configured(sakuya_wire::parts::list![None]);
-                state.fail_local_configuration();
-                true
-            } else {
-                false
-            }
-        });
-        if invalid {
-            next.next(|closing| {
-                close_with_negotiation_error::<T, P>(
-                    closing,
-                    NegotiationError::UnexpectedLocalParameter,
-                );
-            });
+    fn run<I: Pos>(list_pat![state, local, actor, wakes]: View<'_, Self::Needs, I>, (): ()) {
+        if <T::Side as CommonSide>::ROLE == Role::Server
+            && local.configured().is_some_and(|slots| slots.0.is_some())
+        {
+            *local = LocalTransportParameters::Configured(sakuya_wire::parts::list![None]);
+            state.fail_local_configuration();
+            wakes.wake(&actor, kind::ConnectionPriority::StartOrClose);
         }
     }
 }

@@ -352,7 +352,8 @@ fn closing_a_real_provider_connection_clears_the_registration() {
                 outgoing.start().unwrap(),
                 host::client_handshake(host::client_tickets()),
             );
-            let handle = ConnectionHandle::new(shared.connection);
+            let handle =
+                ConnectionHandle::new(shared.connection).expect("shared driver already claimed");
             let source = QadAddressSource::new(&handle);
             let table = SharedAddressTable::<LinkOf<super::Network>>::new();
             let local = Sum1::V0(local);

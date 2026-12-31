@@ -6,14 +6,14 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     rc::Rc,
-    task::Poll,
+    task::{Context, Poll},
 };
 
 use nitori_io::{PollReadExt as _, PollWriteExt as _};
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::{Connection, ConnectionDriver},
     prelude::*,
-    shared::SharedConnectionDriver,
+    shared::DeferredWakes,
     v1::{
         application_handles::{connection::ConnectionHandle, stream::StreamWriter},
         continuation::{ApplicationHandle, ApplicationSlot, Running, Selection, UseStreams},
@@ -50,20 +50,36 @@ macro_rules! endpoint {
         pub(super) mod $name {
             use super::*;
 
-            type State = Rc<RefCell<ConnectionDriver<$composition>>>;
+            type State = Rc<RefCell<Connection<$composition>>>;
             type Selected = SelectedStreams<$choices, BaseParts, OwnedStreamSetFamily>;
-            type Live = Running<SharedConnectionDriver<State>, Selected>;
-            pub(in crate::hole_punching) type App =
-                ApplicationHandle<Rc<RefCell<ApplicationSlot<Live>>>>;
+            type Live = Running<State, Selected>;
+            #[derive(Clone)]
+            pub(in crate::hole_punching) struct App {
+                streams: ApplicationHandle<Rc<RefCell<ApplicationSlot<Live>>>>,
+                delivery: DeferredWakes,
+            }
+
+            impl App {
+                // Borrowed halves may clone or release a task under the
+                // application loan. Only lend them the connection's proxy.
+                async fn poll_stream<R>(&self, mut op: impl FnMut(&mut Context<'_>) -> Poll<R>) -> R {
+                    poll_fn(|cx| {
+                        let proxy = self.delivery.wrap(cx.waker().clone());
+                        op(&mut Context::from_waker(&proxy))
+                    }).await
+                }
+            }
 
             pub(in crate::hole_punching) fn start(
                 started: Started<$composition>,
                 handshake: $handshake,
                 tasks: &mut Vec<JoinHandle<()>>,
             ) -> (State, oneshot::Receiver<App>) {
-                let state = Rc::new(RefCell::new(started.driver));
-                let handle = ConnectionHandle::new(state.clone());
-                let mut running = Running::new(SharedConnectionDriver::new(state.clone()));
+                let state = Rc::new(RefCell::new(started.connection));
+                let driver = ConnectionDriver::new(state.clone()).unwrap();
+                let handle = ConnectionHandle::new(state.clone()).expect("shared driver already claimed");
+                let delivery = handle.deferred_wakes();
+                let mut running = Running::new(driver);
                 let io = SharedHandshakeIo::new(HandshakeIo::new(started.handshake), handle);
                 let mut tls = Some(Box::pin(kasen_handshake::$name::handshake(io, handshake)));
                 let (ready, app) = oneshot::channel();
@@ -105,7 +121,7 @@ macro_rules! endpoint {
                     let mut shared = selected
                         .share_established(|slot| Rc::new(RefCell::new(slot)))
                         .unwrap();
-                    assert!(ready.send(shared.handle).is_ok());
+                    assert!(ready.send(App { streams: shared.handle, delivery }).is_ok());
                     // Continue servicing CRYPTO for the same driver, including
                     // client tickets. Do not poll TLS after transport shutdown.
                     let _ = poll_fn(|cx| match Pin::new(&mut shared.driver).poll(cx) {
@@ -121,8 +137,8 @@ macro_rules! endpoint {
                 let size = VarInt::try_from(bytes.len()).unwrap();
                 while !bytes.is_empty() {
                     let before = bytes.len();
-                    poll_fn(|cx| {
-                        app.with_stream_access(|access| {
+                    app.poll_stream(|cx| {
+                        app.streams.with_stream_access(|access| {
                             let writer =
                                 access.writer(&writer).expect("this layer owns the writer");
                             Pin::new(&mut StreamWriter::new(writer)).poll_write(cx, &mut bytes, &())
@@ -133,13 +149,13 @@ macro_rules! endpoint {
                     .expect("stream write");
                     assert!(bytes.len() < before);
                 }
-                app.with_stream_access(|access| access.writer(&writer).unwrap().close())
+                app.streams.with_stream_access(|access| access.writer(&writer).unwrap().close())
                     .unwrap()
                     .expect("stream FIN");
 
                 // The held half keeps the acknowledgement wait across short loans.
-                let confirmed = poll_fn(|cx| {
-                    app.with_stream_access(|access| {
+                let confirmed = app.poll_stream(|cx| {
+                    app.streams.with_stream_access(|access| {
                         access.writer(&writer).unwrap().poll_confirmed(cx)
                     })
                     .expect("the stream set is live")
@@ -153,8 +169,8 @@ macro_rules! endpoint {
             async fn read(app: &App, reader: HeldReader<$choices, BaseParts>) -> Vec<u8> {
                 let mut bytes = Vec::new();
                 loop {
-                    let segment = poll_fn(|cx| {
-                        app.with_stream_access(|access| {
+                    let segment = app.poll_stream(|cx| {
+                        app.streams.with_stream_access(|access| {
                             let mut reader =
                                 access.reader(&reader).expect("this layer owns the reader");
                             let segment = Pin::new(&mut reader).poll_read(cx, &mut bytes);
@@ -182,7 +198,7 @@ macro_rules! endpoint {
             }
 
             pub(super) async fn request(app: &App, request: &[u8]) -> Vec<u8> {
-                let HeldStream::Bidirectional { writer, reader } = app
+                let HeldStream::Bidirectional { writer, reader } = app.streams
                     .with_stream_access(|access| {
                         access.open_held(Directionality::Bidirectional, None)
                     })
@@ -197,8 +213,8 @@ macro_rules! endpoint {
 
             pub(super) async fn echo(app: &App) {
                 let mut waiting = None;
-                let HeldStream::Bidirectional { writer, reader } = poll_fn(|cx| {
-                    app.with_stream_access(|access| {
+                let HeldStream::Bidirectional { writer, reader } = app.poll_stream(|cx| {
+                    app.streams.with_stream_access(|access| {
                         access.poll_accept_held(
                             Directionality::Bidirectional,
                             StreamWaiter::new(&mut waiting, cx.waker()),

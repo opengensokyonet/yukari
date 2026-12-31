@@ -133,7 +133,8 @@ macro_rules! finish_rig_connect {
             crate::host::client_handshake(crate::host::client_tickets()),
             $tasks
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
 
         let Some(input) = within("incoming connection", $incoming.recv()).await else {
             panic!("server stopped accepting");
@@ -141,7 +142,8 @@ macro_rules! finish_rig_connect {
         let started = input.start::<BaseServer>($server_cfg).unwrap();
         let (server_state, server_ready) =
             start_transport!(server, started, crate::host::server_handshake(), $tasks);
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
 
         (
             $incoming,

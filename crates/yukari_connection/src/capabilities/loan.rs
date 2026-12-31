@@ -6,7 +6,7 @@ use nitori_driver::{
 };
 use sakuya_connection::{
     connection_driver::ConnectionComposition,
-    shared::SharedConnection,
+    shared::{ConnectionState, SharedState},
     v1::application_handles::{
         connection::{ConnectionAccess, ConnectionHandle},
         entry::ConnectionLoan,
@@ -34,7 +34,7 @@ pub trait YukariConnectionExt<C: ConnectionAccess> {
 
 impl<S> YukariConnectionExt<S::Composition> for ConnectionHandle<S>
 where
-    S: SharedConnection<Composition: ConnectionAccess>,
+    S: SharedState + ConnectionState<Composition: ConnectionAccess>,
 {
     fn lend_yukari<N, R>(
         &self,

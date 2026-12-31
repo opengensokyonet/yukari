@@ -14,7 +14,7 @@ use nitori_driver::{driver::ViewField, need::Cap};
 use nitori_hetero::list::list;
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection as ConnectionState,
     feedback::{FeedbackSummaryOf, InjectSummary as _},
     kind::{Connection, LogicalPath, Open},
     prelude::*,
@@ -85,8 +85,8 @@ use super::{
 };
 
 fn seal_and_send_on_path_zero(
-    client_state: &RefCell<ConnectionDriver<ClientComposition>>,
-    server_state: &RefCell<ConnectionDriver<ServerComposition>>,
+    client_state: &RefCell<ConnectionState<ClientComposition>>,
+    server_state: &RefCell<ConnectionState<ServerComposition>>,
     link_0: &<ClientChoices as ConnectionChoices>::Link,
     write_payload: impl FnOnce(&mut bytes::BytesMut),
 ) -> PacketNumber {
@@ -291,7 +291,8 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             outgoing.start().unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
@@ -302,7 +303,8 @@ fn a_h1_entity_unused_pair_path_then_abandon_cleans_state_and_reclaims_budget() 
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         within("client handshake", client_conn.handshake_completed())

@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
-    need::{Cap, Clock, LentClock, Mut, Pos, View},
+    need::{Cap, Clock, ComponentWaker, LentClock, Mut, Pos, View, WakerOf},
     nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
@@ -30,6 +30,7 @@ use crate::{
     negotiation::NegotiationState,
     pairing::RequestPairingSender,
     publish_table::{PublishSlotError, PublishTable, PublishedCandidate},
+    retention_driver::YukariCloseActor,
 };
 
 /// Errors returned when mutating entity-side Yukari state.
@@ -58,6 +59,7 @@ pub struct YukariEntityGuard<
 > {
     state: &'a mut YukariStateOf<T>,
     clock: &'a LentClock<T::Clock>,
+    actor: ComponentWaker,
     wake: WakeNormal<'a, T, P>,
 }
 
@@ -67,10 +69,9 @@ where
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
     fn wake_if_pending(&mut self) {
-        if self.state.has_pending_control()
-            && let Some(waker) = self.state.mark_control_pending()
-        {
-            self.wake.wake::<Part>(YUKARI_AUTH, &waker);
+        if self.state.has_pending_control() {
+            self.state.mark_control_pending();
+            self.wake.wake::<Part>(YUKARI_AUTH, &self.actor);
         }
     }
 
@@ -272,9 +273,8 @@ where
     /// Requests closing the connection with QUIC transport error code
     /// `PAIRING_REQUIRED`.
     pub fn close_pairing_required(&mut self) {
-        if let Some(waker) = self.state.request_pairing_required_close() {
-            self.wake.wake::<Part>(YUKARI_AUTH, &waker);
-        }
+        self.state.request_pairing_required_close();
+        self.wake.wake::<Part>(YUKARI_AUTH, &self.actor);
     }
 }
 
@@ -285,15 +285,21 @@ where
 {
     type Needs = List![
         Mut<YukariStateOf<T>>,
+        WakerOf<YukariCloseActor>,
         Cap<WakeNormalCap<T, P>>,
         Clock<<T as ConnectionChoices>::Clock>
     ];
     type Object<'a, I: Pos> = YukariEntityGuard<'a, T, P>;
 
     fn assemble<'a, I: Pos>(
-        list_pat![state, wake, clock]: View<'a, Self::Needs, I>,
+        list_pat![state, actor, wake, clock]: View<'a, Self::Needs, I>,
     ) -> Self::Object<'a, I> {
-        YukariEntityGuard { state, wake, clock }
+        YukariEntityGuard {
+            state,
+            actor,
+            wake,
+            clock,
+        }
     }
 }
 
@@ -302,7 +308,9 @@ where
     T: Choices<Side: ServerSide, Clock: 'static>,
     P: LogicalPathKeys + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
-    fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
-        list![YUKARI_AUTH, (), ()]
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as AuthorizedNeed>::Proof {
+        list![YUKARI_AUTH, (), (), ()]
     }
 }

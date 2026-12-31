@@ -11,7 +11,9 @@ use std::{
 };
 
 use nitori_clock_tokio::TokioClock;
-use sakuya_link::{AcceptingLinkBinding, ConnectingLinkBinding, Link, LinkBinding};
+use sakuya_link::{
+    AcceptingLinkBinding, ConnectingLinkBinding, EcnMarking, Link, LinkBinding, OutgoingDatagram,
+};
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 
 use super::{BindingShared, LinkShared, SocketLink, SocketLinkBinding, lock};
@@ -149,6 +151,85 @@ impl Drop for Probe {
 
 fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_binding_drop_releases_backlog_and_preserves_delivered_links() {
+    let Lab {
+        net,
+        binding,
+        link,
+        peer,
+    } = Lab::new().await;
+    let local = link.id().local;
+    let another = |port| {
+        net.bind(
+            peer.host(),
+            RealmAddress {
+                realm: peer.realm(),
+                ip: peer.local_addr().ip(),
+            },
+            port,
+        )
+        .unwrap()
+    };
+    let accepted_peer = another(1001);
+    let waiting_peer = another(1002);
+    let shared = binding.shared();
+    let last = binding.clone();
+    drop(binding);
+
+    accepted_peer.send_to(b"accepted", local).unwrap();
+    let Poll::Ready(Ok(accepted)) = poll(pin!(last.accept()), Waker::noop()) else {
+        panic!("remaining clone must accept");
+    };
+    waiting_peer.send_to(b"queued", local).unwrap();
+    assert!(poll(pin!(link.recv()), Waker::noop()).is_pending());
+    let queued = lock(&shared.state).links[&waiting_peer.local_addr()].clone();
+    assert!(queued.upgrade().is_some());
+
+    drop(last);
+    assert!(queued.upgrade().is_none());
+    assert!(lock(&shared.state).unaccepted.is_empty());
+
+    let receive = |link: &SocketLink<TokioClock>| {
+        let Poll::Ready(Ok(datagram)) = poll(pin!(link.recv()), Waker::noop()) else {
+            panic!("expected immediate delivery on the live link");
+        };
+        datagram.payload()[..].to_vec()
+    };
+    // Pump both unknown and known traffic with no binding handle left.
+    waiting_peer.send_to(b"ignored", local).unwrap();
+    peer.send_to(b"connected", local).unwrap();
+    assert_eq!(receive(&link), b"connected");
+    assert!(lock(&shared.state).unaccepted.is_empty());
+    assert!(
+        !lock(&shared.state)
+            .links
+            .contains_key(&waiting_peer.local_addr())
+    );
+    assert_eq!(receive(&accepted), b"accepted");
+    accepted_peer.send_to(b"still live", local).unwrap();
+    assert_eq!(receive(&accepted), b"still live");
+    accepted
+        .send(&[OutgoingDatagram {
+            payload: b"reply",
+            ecn: EcnMarking::NotEct,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        &accepted_peer.try_recv_from().unwrap().unwrap().payload[..],
+        b"reply"
+    );
+    assert!(poll(pin!(link.ended()), Waker::noop()).is_pending());
+
+    let beside = link
+        .connect_beside(waiting_peer.local_addr())
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(poll(pin!(beside.recv()), Waker::noop()).is_pending());
 }
 
 #[tokio::test(start_paused = true)]

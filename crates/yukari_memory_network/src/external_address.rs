@@ -64,6 +64,7 @@ pub enum ExternalAddressWatchError {
 /// What it sees is what the gateways hold at the moment it looks, so when
 /// a mapping expires and a datagram of the socket makes a new one at the
 /// same address before it looks, nothing is reported.
+#[must_use = "keep this source to observe address changes and retain the socket"]
 pub struct SocketExternalAddressSource<C: MonotonicClock + 'static> {
     binding: Arc<BindingShared<C>>,
     observer: SocketAddr,
@@ -138,6 +139,7 @@ impl<C: MonotonicClock + 'static> ExternalAddressSource<SocketLink<C>>
 /// what the gateways hold differs from what was reported, waiting for the
 /// network to change, for the next hop of a datagram on its way and for the
 /// first mapping on the way to expire.
+#[must_use = "await this future to observe the next external address change"]
 pub struct NextExternalAddressChange<'a, C: MonotonicClock + 'static> {
     source: &'a mut SocketExternalAddressSource<C>,
     wait: Wait<C>,

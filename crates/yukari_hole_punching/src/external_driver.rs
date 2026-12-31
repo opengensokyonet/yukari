@@ -20,7 +20,7 @@ use sakuya_connection::{
     error::ConnectionErrorsOf,
     kind,
     share::LogicalPathKeys,
-    shared::SharedConnection,
+    shared::{ConnectionState, SharedState},
     start::PartStarts,
     v1::{
         Choices, CloseCauseOf, ServerSide,
@@ -44,8 +44,8 @@ use yukari_connection::{
 };
 use yukari_wire::reachability::Reachability;
 
-type ChoicesOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Choices;
-type ProtocolOf<S> = <<S as SharedConnection>::Composition as ConnectionComposition>::Protocol;
+type ChoicesOf<S> = <<S as ConnectionState>::Composition as ConnectionComposition>::Choices;
+type ProtocolOf<S> = <<S as ConnectionState>::Composition as ConnectionComposition>::Protocol;
 
 type PublisherNeeds<T, P> = List![
     Ref<CloseReasonRecord<CloseCauseOf<T, P>>>,
@@ -100,7 +100,7 @@ fn with_open_entity<S, R>(
     ) -> R,
 ) -> Option<R>
 where
-    S: SharedConnection<Composition: YukariEntityAccess>,
+    S: SharedState + ConnectionState<Composition: YukariEntityAccess>,
 {
     handle.lend_yukari::<PublisherNeeds<ChoicesOf<S>, ProtocolOf<S>>, _>(|loan| match loan {
         ConnectionLoan::Ended(_) => None,
@@ -256,7 +256,7 @@ pub async fn drive_entity_publisher<S, AL, P>(
     withdrawal_delay: Duration,
 ) -> Result<(), EntityMutationError>
 where
-    S: SharedConnection<Composition: YukariEntityAccess>,
+    S: SharedState + ConnectionState<Composition: YukariEntityAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     P: PublishedCandidateAddresses<AL>,
 {

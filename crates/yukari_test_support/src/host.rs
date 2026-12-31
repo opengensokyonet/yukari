@@ -29,7 +29,7 @@ use nitori_crypto::NamedGroup;
 use nitori_crypto_aws_lc::{AwsLcBackend, Ed25519SigningKey};
 use nitori_sync::MutexSynchronization;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     v1::handshake::{HandshakeConnection, Started},
 };
 use sakuya_endpoint_v1::{
@@ -156,8 +156,10 @@ pub fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
 pub fn share<C: HandshakeConnection>(
     started: Started<C>,
     handshake: impl TestHandshake<C>,
-) -> SharedStart<Rc<RefCell<ConnectionDriver<C>>>> {
-    driving::share(started, handshake, |driver| Rc::new(RefCell::new(driver)))
+) -> SharedStart<Rc<RefCell<Connection<C>>>> {
+    driving::share(started, handshake, |connection| {
+        Rc::new(RefCell::new(connection))
+    })
 }
 
 pub fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {

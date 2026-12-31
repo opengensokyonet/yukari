@@ -120,6 +120,7 @@ impl YukariArgs {
 
     /// Overrides the maximum number of retained `CANDIDATE_ADDRESS_WITHDRAWN`
     /// block entries on the client. Has no effect on entity arguments.
+    #[must_use = "use the returned arguments to apply the withdrawal limit"]
     pub const fn with_max_withdrawn_blocks(mut self, max_withdrawn_blocks: usize) -> Self {
         if let RoleArgs::Client {
             max_withdrawn_blocks: current,

@@ -757,12 +757,15 @@ fn discarding_a_panicked_tree_allows_observers_to_reenter_the_connection() {
         let failed = catch_unwind(AssertUnwindSafe(|| {
             h.lend_entity(|_| panic!("abort loan"));
         }));
-        assert!(failed.is_err());
-        // The next loan gives up the failed tree. Both wake and the last
-        // task drop must run after the connection's RefMut has gone away.
+        assert_eq!(
+            failed.unwrap_err().downcast_ref::<&str>(),
+            Some(&"abort loan")
+        );
+        // The failed transaction publishes the end and releases the tree
+        // outside the RefMut before returning the panic to the caller.
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         h.server_conn.lend_connection::<Entity, (), _>(|loan| {
             assert!(matches!(loan, ConnectionLoan::Ended(_)));
-            assert_eq!(calls.load(Ordering::Relaxed), 0);
         });
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         HANDLE.set(None);

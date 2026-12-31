@@ -13,7 +13,7 @@ use nitori_clock_tokio::TokioClock;
 use nitori_driver::need::Cap;
 use nitori_hetero::list::list;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     prelude::*,
     v1::{
         application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
@@ -92,10 +92,8 @@ impl ExternalAddressLookup<NoAddressLink> for NoExternalObservations {
     }
 }
 
-pub(super) type ClientHandle =
-    ConnectionHandle<Rc<RefCell<ConnectionDriver<BaseClientComposition>>>>;
-pub(super) type ServerHandle =
-    ConnectionHandle<Rc<RefCell<ConnectionDriver<BaseServerComposition>>>>;
+pub(super) type ClientHandle = ConnectionHandle<Rc<RefCell<Connection<BaseClientComposition>>>>;
+pub(super) type ServerHandle = ConnectionHandle<Rc<RefCell<Connection<BaseServerComposition>>>>;
 pub(super) type ConnectCounts = Rc<RefCell<BTreeMap<SocketAddr, usize>>>;
 
 pub(super) enum DriverMode {
@@ -111,7 +109,7 @@ pub(super) struct ClientPrepaymentRig {
     pub(super) client_endpoint: Endpoint<InMemory>,
     _client_binding: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
     _incoming: crate::host::Incoming<InMemory>,
-    pub(super) client_state: Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    pub(super) client_state: Rc<RefCell<Connection<BaseClientComposition>>>,
     pub(super) client_conn: ClientHandle,
     pub(super) server_conn: ServerHandle,
     pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -209,7 +207,8 @@ impl ClientPrepaymentRig {
                 .unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let input = within("incoming", incoming.recv()).await.unwrap();
@@ -218,7 +217,8 @@ impl ClientPrepaymentRig {
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state);
+        let server_conn =
+            ConnectionHandle::new(server_state).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         within("client hs", client_conn.handshake_completed())

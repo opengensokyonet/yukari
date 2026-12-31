@@ -16,14 +16,14 @@
 //! use nitori_driver::{call::RootOf, driver::Lend, need::Mut};
 //! use sakuya_connection::{
 //!     connection_driver::ConnectionComposition,
-//!     shared::SharedConnection,
+//!     shared::{ConnectionState, SharedState},
 //!     v1::application_handles::connection::{ConnectionAccess, ConnectionHandle},
 //! };
 //! use yukari_connection::driver_declarations::YukariState;
 //!
 //! fn bypass_yukari_auth<S>(handle: &ConnectionHandle<S>)
 //! where
-//!     S: SharedConnection<Composition: ConnectionAccess>,
+//!     S: SharedState + ConnectionState<Composition: ConnectionAccess>,
 //!     <S::Composition as ConnectionComposition>::Driver: Lend<
 //!             RootOf<<S::Composition as ConnectionComposition>::Driver>,
 //!             Mut<YukariState<()>>,
@@ -40,14 +40,14 @@
 //! use nitori_driver::{call::RootOf, driver::Lend, need::Mut};
 //! use sakuya_connection::{
 //!     connection_driver::ConnectionComposition,
-//!     shared::SharedConnection,
+//!     shared::{ConnectionState, SharedState},
 //!     v1::application_handles::connection::{ConnectionAccess, ConnectionHandle},
 //! };
 //! use yukari_connection::driver_declarations::YukariState;
 //!
 //! fn forge_yukari_auth<S>(handle: &ConnectionHandle<S>)
 //! where
-//!     S: SharedConnection<Composition: ConnectionAccess>,
+//!     S: SharedState + ConnectionState<Composition: ConnectionAccess>,
 //!     <S::Composition as ConnectionComposition>::Driver: Lend<
 //!             RootOf<<S::Composition as ConnectionComposition>::Driver>,
 //!             Mut<YukariState<()>>,

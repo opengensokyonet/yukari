@@ -20,8 +20,8 @@ pub(super) const CLIENT_ADDR_3: SocketAddr = v4(Ipv4Addr::new(192, 0, 2, 3), 500
 
 type DialConfig = ClientConfig<ClientChoices, BaseEndpointParts, ClientTokens, ContinueOnRetry>;
 type EntityConfig = ServerConnectionConfig<PendingServerChoices, PendingEndpointParts>;
-type ClientState = Rc<RefCell<ConnectionDriver<BaseClientComposition>>>;
-type EntityState = Rc<RefCell<ConnectionDriver<PendingServerComposition>>>;
+type ClientState = Rc<RefCell<Connection<BaseClientComposition>>>;
+type EntityState = Rc<RefCell<Connection<PendingServerComposition>>>;
 pub(super) type ClientConnection = ConnectionHandle<ClientState>;
 pub(super) type EntityConnection = ConnectionHandle<EntityState>;
 type ClientBinding = BindingHandle<MemoryBinding<TokioClock>, InMemory>;
@@ -337,9 +337,11 @@ impl Probing {
         tasks.push(client.task);
 
         let client_state = start_client(&client.handle, client.config, &mut tasks).await;
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         let server_state = accept(&mut server.incoming, server.config, &mut tasks).await;
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         negotiated(&client_conn, &server_conn).await;
 
         let table = shared_address_table::<NoAddressLink>();

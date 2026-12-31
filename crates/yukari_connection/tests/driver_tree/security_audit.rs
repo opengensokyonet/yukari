@@ -151,7 +151,8 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
                 .unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let input = within("incoming v6", incoming.recv()).await.unwrap();
@@ -162,7 +163,8 @@ fn entity_filter_rejects_nat64_embedded_internal_and_special_ipv6_while_allowing
             input.start::<Server>(server_cfg).unwrap(),
             crate::host::server_handshake(),
         );
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         within("client hs", client_conn.handshake_completed())

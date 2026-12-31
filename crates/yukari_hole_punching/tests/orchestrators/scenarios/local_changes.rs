@@ -65,7 +65,7 @@ impl Selection {
 
     pub(super) async fn verify_quota(
         &self,
-        client: &ConnectionHandle<Rc<RefCell<ConnectionDriver<BaseClientComposition>>>>,
+        client: &ConnectionHandle<Rc<RefCell<Connection<BaseClientComposition>>>>,
     ) {
         let quota = || {
             client.lend_connection::<Cap<YukariClientCap<BaseClientChoices, BaseParts>>, (), _>(

@@ -11,7 +11,7 @@ use sakuya_connection::{
     error::ConnectionErrorsOf,
     kind,
     share::LogicalPathKeys,
-    shared::SharedConnection,
+    shared::ConnectionState,
     start::PartStarts,
     v1::{Choices, ClientSide, CloseCauseOf, close::CloseReasonRecord},
 };
@@ -33,11 +33,11 @@ use yukari_connection::{
 use yukari_wire::{frame::pair_path::PairAddresses, reachability::Reachability};
 
 pub(super) type ChoicesOf<S> =
-    <<S as SharedConnection>::Composition as ConnectionComposition>::Choices;
+    <<S as ConnectionState>::Composition as ConnectionComposition>::Choices;
 pub(super) type ProtocolOf<S> =
-    <<S as SharedConnection>::Composition as ConnectionComposition>::Protocol;
+    <<S as ConnectionState>::Composition as ConnectionComposition>::Protocol;
 pub(super) type DriverOf<S> =
-    <<S as SharedConnection>::Composition as ConnectionComposition>::Driver;
+    <<S as ConnectionState>::Composition as ConnectionComposition>::Driver;
 
 /// Monotonic clock type of shared connection `S`.
 pub type ClockOf<S> = <ChoicesOf<S> as ConnectionChoices>::Clock;

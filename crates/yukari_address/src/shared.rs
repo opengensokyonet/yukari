@@ -117,6 +117,7 @@ where
 }
 
 /// Paired write and read handles of a shared address table.
+#[must_use = "keep the table or its writer to publish address updates"]
 pub struct SharedAddressTable<L: Link> {
     /// Write handle for updating network epochs, sources, and published sets.
     pub writer: SharedAddressWriter<L>,
@@ -331,6 +332,7 @@ impl<L: Link> PublishedCandidateAddresses<L> for SharedAddressReader<L> {
 /// Cloning shares write access to the same table. When all writers and all
 /// [`SourceRegistration`]s created from them are dropped, the table closes and
 /// wakes every pending waiter.
+#[must_use = "dropping the last writer ends local network updates"]
 pub struct SharedAddressWriter<L: Link> {
     shared: Arc<SharedAddressInner<L>>,
 }
@@ -424,6 +426,7 @@ impl<L: Link> SharedAddressWriter<L> {
 ///
 /// Dropping the registration automatically clears all observations reported
 /// through it and wakes affected waiters.
+#[must_use = "dropping the registration removes this source and its addresses"]
 pub struct SourceRegistration<L: Link> {
     shared: Arc<SharedAddressInner<L>>,
     id: SourceId,
@@ -475,6 +478,7 @@ impl<L: Link> Drop for SourceRegistration<L> {
 
 /// Future returned by
 /// [`SharedAddressReader::wait_network_change`](LocalNetworkChanges::wait_network_change).
+#[must_use = "await this future to observe local network changes"]
 pub struct NetworkChangeWait<'a, L: Link> {
     shared: &'a SharedAddressInner<L>,
     seen: u64,
@@ -510,6 +514,7 @@ impl<L: Link> Drop for NetworkChangeWait<'_, L> {
 
 /// Future returned by
 /// [`SharedAddressReader::wait_external_change`](ExternalAddressLookup::wait_external_change).
+#[must_use = "await this future to observe external address changes"]
 pub struct ExternalChangeWait<'a, L: Link> {
     shared: &'a SharedAddressInner<L>,
     local: &'a L::Local,
@@ -544,6 +549,7 @@ impl<L: Link> Drop for ExternalChangeWait<'_, L> {
 
 /// Future returned by
 /// [`SharedAddressReader::wait_published_change`](PublishedCandidateAddresses::wait_published_change).
+#[must_use = "await this future to observe published candidate changes"]
 pub struct PublishedChangeWait<'a, L: Link> {
     shared: &'a SharedAddressInner<L>,
     seen: u64,

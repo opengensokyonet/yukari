@@ -3,7 +3,7 @@ use core::net::{IpAddr, Ipv4Addr};
 use std::{cell::RefCell, rc::Rc};
 
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     prelude::{CloseConnection as _, HandshakeCompleted as _},
 };
 use sakuya_endpoint_v1::{

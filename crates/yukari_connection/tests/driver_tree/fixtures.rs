@@ -4,7 +4,7 @@
 use core::{future::Future, time::Duration};
 use std::{cell::RefCell, rc::Rc};
 
-use sakuya_connection::connection_driver::ConnectionDriver;
+use sakuya_connection::connection_driver::Connection;
 use sakuya_connection::v1::application_handles::connection::ConnectionHandle;
 
 pub use yukari_test_support::composition::{
@@ -70,5 +70,5 @@ pub async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     .await;
 }
 
-pub type SharedDriver<C> = Rc<RefCell<ConnectionDriver<C>>>;
-pub type Handle<C> = ConnectionHandle<SharedDriver<C>>;
+pub type ConnectionStorage<C> = Rc<RefCell<Connection<C>>>;
+pub type Handle<C> = ConnectionHandle<ConnectionStorage<C>>;

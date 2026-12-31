@@ -441,6 +441,7 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     struct Check {
+        committed: Arc<AtomicUsize>,
         other: Request,
         path: PairedPath<TestInstant>,
     }
@@ -454,6 +455,7 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
                 self.path.snapshot().end,
                 Some(PairedPathEnd::ConnectionClosed { .. })
             ));
+            self.committed.fetch_add(1, Ordering::Relaxed);
             panic!("closed probe");
         }
     }
@@ -468,7 +470,9 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
         entity.pending_probes.push_back(next);
         entity.probe_paths.insert(path.path_id(), path.clone());
         let mut first_wait = wait(&first);
+        let committed = Arc::new(AtomicUsize::new(0));
         let waker = Waker::from(Arc::new(Check {
+            committed: committed.clone(),
             other: other.clone(),
             path: path.clone(),
         }));
@@ -489,14 +493,21 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
         });
 
         let at = explicit.then_some(TestInstant(8));
-        let panic = catch_unwind(AssertUnwindSafe(move || {
+        let result = catch_unwind(AssertUnwindSafe(move || {
             if explicit {
                 state.close_observers(|| at);
             }
             drop(state);
-        }))
-        .unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"closed probe"));
+        }));
+        assert_eq!(committed.load(Ordering::Relaxed), 1);
+        if explicit {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"closed probe")
+            );
+        } else {
+            result.expect("teardown isolates observer panics");
+        }
         assert_eq!(
             path.snapshot().end,
             Some(PairedPathEnd::ConnectionClosed { at })

@@ -54,61 +54,82 @@ impl Future for ObserverChanged {
         // Waker callbacks (including clone and drop) can run host code.
         // Hold the slot lock only while transferring ownership.
         let next = cx.waker().clone();
-        let old = {
+        let (poll, release) = {
             let mut state = self
                 .slot
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match &mut *state {
-                State::Finished => return Poll::Ready(()),
-                State::Waiting(task) => task.replace(next),
+                State::Finished => (Poll::Ready(()), Some(next)),
+                State::Waiting(task) => (Poll::Pending, task.replace(next)),
             }
         };
-        if let Some(task) = old {
+        if let Some(task) = release {
             self.slot.delivery.release(task);
         }
-        Poll::Pending
+        poll
     }
 }
 
 impl Drop for ObserverChanged {
     fn drop(&mut self) {
         // A notifier might already hold a temporary strong reference.
-        if let Some(task) = self.slot.finish() {
-            self.slot.delivery.release(task);
+        if let Some(task) = self.slot.finish()
+            && let Err(payload) =
+                catch_unwind(AssertUnwindSafe(|| self.slot.delivery.release(task)))
+        {
+            discard(payload);
         }
     }
 }
 
-// Finish all slots before the first callback. A probe decision and the
-// connection change it causes can contribute to the same batch.
+// Each transition belongs to one connection. Its probes, paths and root
+// finish their slots before the first notification is submitted, even in a
+// detached tree where DeferredWakes can deliver synchronously.
 #[derive(Default)]
-pub(crate) struct ObserverWakes(Vec<Notification>);
+pub(crate) struct ObserverWakes {
+    delivery: Option<DeferredWakes>,
+    tasks: Vec<Waker>,
+    teardown: bool,
+}
 
-struct Notification {
-    delivery: DeferredWakes,
-    task: Waker,
+impl ObserverWakes {
+    pub(super) fn teardown() -> Self {
+        Self {
+            teardown: true,
+            delivery: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, delivery: &DeferredWakes, task: Waker) {
+        self.delivery.get_or_insert_with(|| delivery.clone());
+        self.tasks.push(task);
+    }
+}
+
+// Secondary panic payloads can themselves panic on drop.
+fn discard(payload: Box<dyn core::any::Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        mem::forget(nested);
+    }
 }
 
 impl Drop for ObserverWakes {
     fn drop(&mut self) {
-        // A task may panic. Still deliver the other committed notifications
-        // and preserve the original panic if the caller is already unwinding.
-        let unwinding = std::thread::panicking();
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        let propagate = !self.teardown && !std::thread::panicking();
         let mut first = None;
-        for Notification { delivery, task } in self.0.drain(..) {
-            // The driver holds this queue across the outer connection borrow.
-            // Outside a loan (e.g. detached tree teardown) delivery is immediate.
-            let Err(payload) = catch_unwind(AssertUnwindSafe(|| delivery.wake(task))) else {
-                continue;
-            };
-            if !unwinding && first.is_none() {
-                first = Some(payload);
-            } else if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-                // This destructor failed. Even its own payload could have
-                // another panicking destructor, so don't recurse into it.
-                mem::forget(nested);
+        for task in self.tasks.drain(..) {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| delivery.wake(task))) {
+                if propagate && first.is_none() {
+                    first = Some(payload);
+                } else {
+                    discard(payload);
+                }
             }
         }
         if let Some(payload) = first {
@@ -136,10 +157,7 @@ impl Observations {
             if let Some(slot) = weak.upgrade()
                 && let Some(task) = slot.finish()
             {
-                wakes.0.push(Notification {
-                    delivery: slot.delivery.clone(),
-                    task,
-                });
+                wakes.push(&slot.delivery, task);
             }
         }
     }
@@ -276,6 +294,23 @@ mod tests {
         assert_eq!(state.observations.0.len(), 1);
         state.wake_observers();
         assert!(state.observations.0.is_empty());
+    }
+
+    #[test]
+    fn cancellation_defers_the_last_task_release_until_the_outer_loan_ends() {
+        let mut state = state();
+        let delivery = state.delivery().clone();
+        let mut wait = state.observer_changed();
+        let task = Arc::new(Task::default());
+        let weak = Arc::downgrade(&task);
+        assert!(poll(&mut wait, &Waker::from(task)).is_pending());
+
+        delivery.with_loan(|| {
+            delivery.with_loan(|| drop(wait));
+            state.wake_observers();
+            assert_eq!(weak.upgrade().unwrap().0.load(Ordering::Relaxed), 0);
+        });
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

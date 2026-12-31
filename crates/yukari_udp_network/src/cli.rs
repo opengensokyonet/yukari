@@ -321,8 +321,12 @@ fn execute(
             UdpBindingRequest::address(local.ip(), local.port())
         };
         let driver = UdpLinkDriver::new(TokioClock).context(InterfacesSnafu)?;
+        let config = match trial.as_ref().map(|trial| &trial.side) {
+            Some(Side::Client) => UdpBindingConfig::client(),
+            Some(Side::Entity { .. }) | None => UdpBindingConfig::server(),
+        };
         let binding = driver
-            .bind(&request, UdpBindingConfig::default())
+            .bind(&request, config)
             .context(BindSnafu { local })?;
         record.borrow_mut().bound(binding.local_address());
         field::output::line(

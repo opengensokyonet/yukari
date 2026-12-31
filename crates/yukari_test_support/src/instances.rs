@@ -80,7 +80,7 @@ pub fn connect(
             host::client_handshake(host::client_tickets()),
         );
         host::spawn(driver);
-        let client = ConnectionHandle::new(connection);
+        let client = ConnectionHandle::new(connection).expect("shared driver already claimed");
 
         let config = ServerConnectionConfig::new(
             ServerCryptoReceiveCapacities {
@@ -99,7 +99,7 @@ pub fn connect(
         let started = input.start::<Server>(config).unwrap();
         let SharedStart { connection, driver } = host::share(started, host::server_handshake());
         host::spawn(driver);
-        let server = ConnectionHandle::new(connection);
+        let server = ConnectionHandle::new(connection).expect("shared driver already claimed");
 
         client.handshake_completed().await.unwrap();
         server.handshake_completed().await.unwrap();

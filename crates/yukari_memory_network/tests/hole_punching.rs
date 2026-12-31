@@ -18,7 +18,8 @@ mod hole_punching {
             let sakuya_test_support::driving::SharedStart { connection, driver } =
                 crate::host::share($started, $handshake);
             $tasks.push(crate::host::spawn(driver));
-            let observer = ConnectionHandle::new(connection.clone());
+            let observer =
+                ConnectionHandle::new(connection.clone()).expect("shared driver already claimed");
             (connection, observer)
         }};
     }

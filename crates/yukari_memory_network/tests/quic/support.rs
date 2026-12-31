@@ -561,7 +561,8 @@ impl Endpoints {
             outgoing.start().unwrap(),
             crate::host::client_handshake(self.tickets.clone()),
         );
-        let client_handle = ConnectionHandle::new(client.clone());
+        let client_handle =
+            ConnectionHandle::new(client.clone()).expect("shared driver already claimed");
         let client_driver = crate::host::spawn(client_work);
 
         let Some(input) = within("an incoming connection", self.incoming.recv()).await else {
@@ -572,7 +573,8 @@ impl Endpoints {
             connection: server,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_handle = ConnectionHandle::new(server.clone());
+        let server_handle =
+            ConnectionHandle::new(server.clone()).expect("shared driver already claimed");
         let server_driver = crate::host::spawn(server_work);
 
         within(

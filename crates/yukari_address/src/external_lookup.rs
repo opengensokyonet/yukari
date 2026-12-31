@@ -9,7 +9,7 @@ use sakuya_link::Link;
 /// Identity of an external address snapshot. Compare versions only for the
 /// same local end and lookup. Empty snapshots all have the same identity.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0369
 /// use yukari_address::external_lookup::ObservationVersion;
 /// let _ = ObservationVersion::EMPTY < ObservationVersion::EMPTY;
 /// ```

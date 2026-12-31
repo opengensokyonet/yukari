@@ -315,7 +315,9 @@ where
         + FindPartRetained<Part, T, P>
         + 'static,
 {
-    fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as AuthorizedNeed>::Proof {
         list![list![(), YUKARI_AUTH, ()], (), (), (), YUKARI_AUTH]
     }
 }

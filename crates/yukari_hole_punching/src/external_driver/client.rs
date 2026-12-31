@@ -13,7 +13,7 @@ use yukari_connection::capabilities::YukariConnectionExt as _;
 use nitori_driver::need::{Cap, Clock};
 use nitori_hetero::sum::Sum;
 use sakuya_connection::{
-    shared::SharedConnection,
+    shared::{ConnectionState, SharedState},
     v1::application_handles::{connection::ConnectionHandle, entry::ConnectionLoan},
 };
 use sakuya_connection_multipath::application::AbandonPaths;
@@ -99,7 +99,7 @@ fn with_client_clock<S>(
     ),
 ) -> bool
 where
-    S: SharedConnection<Composition: YukariClientAccess>,
+    S: SharedState + ConnectionState<Composition: YukariClientAccess>,
 {
     handle.lend_connection::<Clock<ClockOf<S>>, (), _>(|loan| match loan {
         ConnectionLoan::Live(clock) => {
@@ -123,7 +123,7 @@ fn lend_client_open<S, R>(
     ) -> R,
 ) -> Option<R>
 where
-    S: SharedConnection<Composition: YukariClientAccess>,
+    S: SharedState + ConnectionState<Composition: YukariClientAccess>,
 {
     handle.lend_yukari::<ClientCheckNeeds<ChoicesOf<S>, ProtocolOf<S>>, _>(|loan| match loan {
         ConnectionLoan::Ended(_) => None,
@@ -146,7 +146,7 @@ pub async fn drive_client_beside<S, AL, N, E>(
     network_changes: N,
     external_lookup: E,
 ) where
-    S: SharedConnection<Composition: YukariClientAccess>,
+    S: SharedState + Clone + ConnectionState<Composition: YukariClientAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,
@@ -190,7 +190,7 @@ pub async fn drive_client_orchestrator<S, AL, N, E, Lc, Fut, Err>(
     external_lookup: E,
     connect: Lc,
 ) where
-    S: SharedConnection<Composition: YukariClientAccess>,
+    S: SharedState + Clone + ConnectionState<Composition: YukariClientAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,
@@ -246,7 +246,7 @@ pub async fn drive_client_with_locals<S, AL, N, E, Lc, Fut, Err, Changed>(
     mut local_addresses: impl FnMut(&mut Vec<SocketAddr>) -> Changed,
     mut connect: Lc,
 ) where
-    S: SharedConnection<Composition: YukariClientAccess>,
+    S: SharedState + Clone + ConnectionState<Composition: YukariClientAccess>,
     AL: Link<Local = SocketAddr, Peer = SocketAddr>,
     N: LocalNetworkChanges,
     E: ExternalAddressLookup<AL>,

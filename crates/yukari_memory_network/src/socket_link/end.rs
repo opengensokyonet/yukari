@@ -39,6 +39,7 @@ pub enum BindingEndedError {
 /// end of the binding, which is the only way a link ends. It holds the
 /// binding's shared state and keeps the socket listening only while the
 /// binding is live.
+#[must_use = "await this future to learn why the binding ended"]
 pub struct SocketLinkEnded<C: MonotonicClock + 'static> {
     watch: Watch<C>,
     binding: Arc<BindingShared<C>>,

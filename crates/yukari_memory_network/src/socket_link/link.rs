@@ -30,7 +30,8 @@ use crate::{
 /// A link of a [`SocketLinkBinding`](super::SocketLinkBinding): the
 /// datagrams between its socket and one peer address. A clone is another
 /// handle to the same link; dropping every clone ends the link for the
-/// binding, which then gives a new one to a datagram from the peer.
+/// binding. A later datagram from the peer creates a new link only while
+/// a binding handle still accepts new peers.
 ///
 /// It ends only when its binding ends, because the host's address of the
 /// socket was removed or its holder ended it
@@ -41,6 +42,7 @@ use crate::{
 /// in the socket are discarded. It reports a limit of
 /// [`SOCKET_LINK_MAX_DATAGRAM_SIZE`] bytes that does not change, marks and
 /// reads no ECN, and reports instants of the network's clock.
+#[must_use = "dropping the last link handle releases its queued datagrams"]
 pub struct SocketLink<C: MonotonicClock + 'static> {
     binding: Arc<BindingShared<C>>,
     shared: Arc<LinkShared>,
@@ -131,13 +133,12 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
         SocketLinkEnded::new(Arc::clone(&self.binding))
     }
 
-    /// The link from this link's socket to `peer`, ready at once: the live
-    /// one when there is one, made when there is none, with the datagrams of
-    /// `peer` that came before taken first, as
-    /// [`connect`](sakuya_link::ConnectingLinkBinding::connect) of the
-    /// binding gives it. None once the binding has ended, and for a peer of
-    /// another IP version than the socket's realm, which this link cannot
-    /// reach: getting it never fails otherwise.
+    /// Reuse the live link to `peer` or open one from this socket. While
+    /// the binding accepts peers this also picks up a queued link, just as
+    /// [`connect`](sakuya_link::ConnectingLinkBinding::connect) does. After
+    /// the last binding handle is dropped, a new link receives only datagrams
+    /// arriving after it opens. Returns `None` if the binding ended or the
+    /// peer uses another IP version.
     fn connect_beside(&self, peer: SocketAddr) -> Option<Self::ConnectBeside> {
         let link = self.binding.connect(peer).ok()?;
         Some(core::future::ready(Ok(link)))
@@ -205,6 +206,7 @@ impl<C: MonotonicClock + 'static> Link for SocketLink<C> {
 /// The future of [`SocketLink::recv`](Link::recv): ready with the first
 /// datagram that came to the link, sleeping on the network's clock until the
 /// next hop of a datagram in the network, when one may come.
+#[must_use = "await this future to receive a datagram"]
 pub struct SocketLinkRecv<'a, C: MonotonicClock + 'static> {
     link: &'a SocketLink<C>,
     wait: Wait<C>,

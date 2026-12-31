@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use nitori_driver::{
     capability::Capability,
     driver::{AuthorizedCapability, AuthorizedNeed},
-    need::{Cap, Clock, Keyed, Mut, Pos, Ref, SequentialNeeds, Under, View},
+    need::{Cap, Clock, Keyed, Mut, Pos, Ref, SequentialNeeds, Under, View, WakerOf},
     nitori_hetero::{List, list, list_pat},
 };
 use sakuya_connection::{
@@ -48,6 +48,7 @@ use crate::{
     pairing::{ClientPairingCore, RequestPairingReceiver},
     policy::AddressFilterPolicy,
     quota::{ProbeQuotaConfig, QuotaExhaustedError},
+    retention_driver::YukariCloseActor,
 };
 
 /// Probe budget at a single reading of the connection clock. A snapshot
@@ -377,7 +378,9 @@ where
     T: Choices<Side: ClientSide, Clock: 'static>,
     P: LogicalPathKeys<Key = PathId> + PartStarts<T, P> + FindPartRetained<Part, T, P> + 'static,
 {
-    fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as AuthorizedNeed>::Proof {
         list![(), (), (), list![YUKARI_AUTH, (), ()]]
     }
 }
@@ -452,6 +455,7 @@ pub type YukariClientPairCapNeeds<T, P> = SequentialNeeds<
         List![
             Mut<YukariStateOf<T>>,
             Clock<<T as ConnectionChoices>::Clock>,
+            WakerOf<YukariCloseActor>,
             Cap<WakeNormalCap<T, P>>,
         ],
     ],
@@ -574,7 +578,7 @@ where
         });
         let path_id = claimed?;
 
-        next.next(|list_pat![state, clock, mut wake]| {
+        next.next(|list_pat![state, clock, actor, mut wake]| {
             let wakes = commit_client_pair_started_prechecked(
                 state,
                 path_id,
@@ -585,9 +589,8 @@ where
                 prechecked,
                 |at, by| clock.checked_add(at, by),
             );
-            if let Some(waker) = state.mark_control_pending() {
-                wake.wake::<Part>(YUKARI_AUTH, &waker);
-            }
+            state.mark_control_pending();
+            wake.wake::<Part>(YUKARI_AUTH, &actor);
             drop(wakes);
             Ok(result(state, path_id))
         })
@@ -621,7 +624,9 @@ where
         + FindPartRetained<Part, T, P>
         + 'static,
 {
-    fn proof() -> <Self::Needs as AuthorizedNeed>::Proof {
-        list![list![YUKARI_AUTH, ()], (), list![YUKARI_AUTH, (), ()]]
+    fn proof(
+        _: nitori_driver::driver::AuthorizeToken<Self>,
+    ) -> <Self::Needs as AuthorizedNeed>::Proof {
+        list![list![YUKARI_AUTH, ()], (), list![YUKARI_AUTH, (), (), ()]]
     }
 }

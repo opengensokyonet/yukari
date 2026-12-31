@@ -242,6 +242,7 @@ impl<C: MonotonicClock> Network<C> {
 /// A UDP socket of a host, in one of its realms. Its datagrams carry the
 /// source address that the gateways on their way give them; it is gone when
 /// it is dropped.
+#[must_use = "dropping the socket releases its bound port"]
 pub struct Socket<C: MonotonicClock> {
     shared: Arc<Shared<C>>,
     host: HostId,

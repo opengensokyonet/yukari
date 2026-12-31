@@ -5,7 +5,7 @@ use kasen_handshake::clock::SystemClock;
 use nitori_clock_tokio::TokioClock;
 use nitori_hetero::list::list;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection,
     prelude::*,
     v1::{application_handles::connection::ConnectionHandle, retry::ContinueOnRetry},
 };
@@ -57,11 +57,12 @@ async fn verify_auto_pair_keepalive_and_consent_abandon(
     server_addr_2: SocketAddr,
     blackhole: SocketAddr,
     server_table: &yukari_address::shared::SharedAddressTable<MemoryLink<TokioClock>>,
-    server_state: &Rc<RefCell<ConnectionDriver<BaseServerComposition>>>,
-    client_state: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    server_state: &Rc<RefCell<Connection<BaseServerComposition>>>,
+    client_state: &Rc<RefCell<Connection<BaseClientComposition>>>,
     label: &str,
 ) {
-    let client = ConnectionHandle::new(client_state.clone());
+    let client =
+        ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
     server_table
         .writer
         .set_local_punch_addresses([LocalPunchAddress {
@@ -280,7 +281,8 @@ fn drive_case(connector: Connector) {
             outgoing.start().unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
@@ -291,7 +293,8 @@ fn drive_case(connector: Connector) {
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         tasks.push(tokio::task::spawn_local(drive_entity_probes(
@@ -654,7 +657,8 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 outgoing.start().unwrap(),
                 crate::host::client_handshake(crate::host::client_tickets()),
             );
-            let client_conn = ConnectionHandle::new(client_state.clone());
+            let client_conn =
+                ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
             tasks.push(crate::host::spawn(client_work));
 
             let Some(input) = within("incoming connection", incoming.recv()).await else {
@@ -665,7 +669,8 @@ fn disabled_without_multipath_exits_without_subscribing_sources() {
                 connection: server_state,
                 driver: server_work,
             } = crate::host::share(started, crate::host::server_handshake());
-            let server_conn = ConnectionHandle::new(server_state.clone());
+            let server_conn =
+                ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
             tasks.push(crate::host::spawn(server_work));
 
             let probes = tokio::task::spawn_local(drive_entity_probes::<_, NoAddressLink, _>(

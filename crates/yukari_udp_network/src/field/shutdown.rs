@@ -233,7 +233,7 @@ pub(super) async fn serve_with(
                         }
                     };
                     let shared = host::share(started, host::server_handshake());
-                    let handle = ConnectionHandle::new(shared.connection);
+                    let handle = ConnectionHandle::new(shared.connection).expect("shared driver already claimed");
                     connections.drive(Role::Provider, handle.clone(), shared.driver, async move {
                         if matches!(timeout(SETUP, handle.handshake_completed()).await, Ok(Ok(_))) {
                             std::future::pending::<()>().await;

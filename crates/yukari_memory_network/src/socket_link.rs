@@ -54,11 +54,26 @@ pub(crate) struct BindingShared<C: MonotonicClock + 'static> {
 }
 
 struct BindingState {
+    accepting: bool,
     /// The live links, by their peers.
     links: HashMap<SocketAddr, Weak<LinkShared>>,
     /// The links that nobody has accepted yet, in the order their peers
     /// first came.
     unaccepted: VecDeque<Arc<LinkShared>>,
+}
+
+impl BindingState {
+    fn stop_accepting(&mut self) -> VecDeque<Arc<LinkShared>> {
+        self.accepting = false;
+        let backlog = core::mem::take(&mut self.unaccepted);
+        // A concurrent pump or connect_beside must not recover a queued
+        // link via its weak entry before the detached backlog is dropped.
+        // Explicit connections always remove their link from the backlog.
+        for link in &backlog {
+            self.links.remove(&endpoint_key(link.id.peer));
+        }
+        backlog
+    }
 }
 
 /// What the clones of a link share.
@@ -101,7 +116,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     /// Ends the binding as its holder asks, unless it has ended, and wakes
     /// what waits on it.
     fn end_by_holder(&self) {
-        self.socket.network().with(|network| {
+        let backlog = self.socket.network().with(|network| {
             if self.socket.release(network) {
                 self.end.get_or_init(|| BindingEndedError::Requested);
                 network.notify_watchers();
@@ -109,12 +124,14 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
                 self.address_removed();
             }
             let mut binding = lock(&self.state);
-            binding.unaccepted.clear();
+            let backlog = binding.stop_accepting();
             for link in binding.links.values().filter_map(Weak::upgrade) {
                 lock(&link.queue).clear();
             }
             binding.links.clear();
+            backlog
         });
+        drop(backlog);
     }
 
     /// Give every datagram due to its peer's link and return the time of
@@ -161,7 +178,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
     }
 
     /// The link a datagram from `peer` goes to: the live one, or a new one
-    /// that waits to be accepted; none when too many wait.
+    /// that waits to be accepted; none after acceptance stops or when too many wait.
     fn link_for_datagram(
         &self,
         state: &mut BindingState,
@@ -170,7 +187,7 @@ impl<C: MonotonicClock + 'static> BindingShared<C> {
         if let Some(link) = state.links.get(&endpoint_key(peer)).and_then(Weak::upgrade) {
             return Some(link);
         }
-        if state.unaccepted.len() >= SOCKET_LINK_ACCEPT_BACKLOG {
+        if !state.accepting || state.unaccepted.len() >= SOCKET_LINK_ACCEPT_BACKLOG {
             return None;
         }
         let link = self.new_link(state, peer);

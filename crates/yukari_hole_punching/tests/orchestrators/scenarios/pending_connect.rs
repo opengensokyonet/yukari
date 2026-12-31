@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::orchestrators::fixtures::{BaseClientComposition, BaseServerComposition};
-use sakuya_connection::connection_driver::ConnectionDriver;
+use sakuya_connection::connection_driver::Connection;
 use sakuya_connection_multipath::application::PathValidated;
 use std::cell::Cell;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -134,7 +134,7 @@ impl Case {
         table: &SharedAddressTable<MemoryLink<TokioClock>>,
         local: SocketAddr,
         source: &Observation,
-        client: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+        client: &Rc<RefCell<Connection<BaseClientComposition>>>,
     ) {
         let old = addr("192.0.2.90:50100");
         let new = replacement();
@@ -211,8 +211,8 @@ impl Case {
         direct: SocketAddr,
         blackhole: SocketAddr,
         table: &SharedAddressTable<MemoryLink<TokioClock>>,
-        server: &Rc<RefCell<ConnectionDriver<BaseServerComposition>>>,
-        client: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+        server: &Rc<RefCell<Connection<BaseServerComposition>>>,
+        client: &Rc<RefCell<Connection<BaseClientComposition>>>,
     ) {
         let candidate = |address| LocalPunchAddress::<MemoryLink<TokioClock>> {
             address,
@@ -229,7 +229,8 @@ impl Case {
                 && path_state(server, path) == Some(PathState::Open)
         })
         .await;
-        let handle = ConnectionHandle::new(Rc::clone(client));
+        let handle =
+            ConnectionHandle::new(Rc::clone(client)).expect("shared driver already claimed");
         assert!(
             within(
                 "client validates the direct path",
@@ -239,7 +240,8 @@ impl Case {
             .is_ok()
         );
 
-        let other = ConnectionHandle::new(Rc::clone(server));
+        let other =
+            ConnectionHandle::new(Rc::clone(server)).expect("shared driver already claimed");
         assert!(
             within(
                 "server validates the direct path",

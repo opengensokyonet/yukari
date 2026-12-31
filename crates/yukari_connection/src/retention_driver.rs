@@ -9,7 +9,7 @@ use nitori_driver::{
     id::Numbered,
     need::{
         At, Cap, Clock, Defer, Members, Mut, OwnKey, Pos, Ref, Requests, SequentialNeeds, Under,
-        View, WakerOf,
+        View,
     },
     nitori_hetero::{List, list::List0, list_pat},
     react::{NodeEnding, NodeStarted, Reaction},
@@ -462,8 +462,9 @@ where
     }
 }
 
-/// Connection-node actor processing deferred outbound-control wakes and
-/// `PAIRING_REQUIRED` closes requested from outside the tree.
+/// Connection-node actor processing deferred outbound-control wakes,
+/// startup local-configuration failures, and `PAIRING_REQUIRED` closes
+/// requested from outside the tree.
 #[derive(Default, nitori_driver::id::Numbered)]
 pub struct YukariCloseActor;
 
@@ -509,43 +510,52 @@ where
     >;
 
     fn wake<I: Pos>(steps: View<'_, Self::Needs, I>) {
-        let (should_close, next) = steps.next(|list_pat![state, pending]| {
+        let (close_action, next) = steps.next(|list_pat![state, pending]| {
             if state.take_control_pending() {
                 pending.defer();
             }
-            state.take_pairing_required_close()
+            if state.take_local_config_failed() {
+                Some((
+                    ConnectionError::Negotiation {
+                        source: crate::negotiation::NegotiationError::UnexpectedLocalParameter,
+                    },
+                    true,
+                ))
+            } else if state.take_pairing_required_close() {
+                Some((ConnectionError::PairingRequired, false))
+            } else {
+                None
+            }
         });
-        if should_close {
+        if let Some((connection_error, end_immediately)) = close_action {
             next.next(|mut closing| {
-                let error = PartsError(P::ConnectionErrors::inject(
-                    ConnectionError::PairingRequired,
-                ));
+                let error = PartsError(P::ConnectionErrors::inject(connection_error));
                 let cause = LocalCloseCause::Connection(error);
                 if closing.write_reason(CloseReason::Local(Arc::new(cause))) {
                     closing.notify_close();
-                    closing.begin_closing();
+                    if end_immediately {
+                        closing.end_connection();
+                    } else {
+                        closing.begin_closing();
+                    }
                 }
             });
         }
     }
 }
 
-/// Bind the actor and the connection's deferred notification queue at startup.
-pub struct KeepYukariActorWaker<T, P>(PhantomData<fn() -> (T, P)>);
+/// Use the connection's deferred notification queue for every Yukari observation.
+pub struct AttachObserverDelivery<T, P>(PhantomData<fn() -> (T, P)>);
 
 #[nitori_driver::export_needs(export)]
-impl<T, P> Reaction<NodeStarted<kind::Connection<T, P>>> for KeepYukariActorWaker<T, P>
+impl<T, P> Reaction<NodeStarted<kind::Connection<T, P>>> for AttachObserverDelivery<T, P>
 where
     T: Choices,
     P: LogicalPathKeys + PartStarts<T, P> + ConnectionErrorsOf + 'static,
 {
-    type Needs = List![
-        Mut<YukariStateOf<T>>,
-        WakerOf<YukariCloseActor>,
-        Ref<ConnectionHandleStateOf<T, P>>
-    ];
+    type Needs = List![Mut<YukariStateOf<T>>, Ref<ConnectionHandleStateOf<T, P>>];
 
-    fn run<I: Pos>(list_pat![state, waker, handle]: View<'_, Self::Needs, I>, (): ()) {
-        state.start(waker, handle.deferred_wakes());
+    fn run<I: Pos>(list_pat![state, handle]: View<'_, Self::Needs, I>, (): ()) {
+        state.attach_delivery(handle.deferred_wakes());
     }
 }

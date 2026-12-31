@@ -10,7 +10,7 @@ use std::{
 
 use nitori_clock_tokio::TokioClock;
 use nitori_driver::driver::ViewField;
-use sakuya_connection::{connection_driver::ConnectionDriver, kind::Open};
+use sakuya_connection::{connection_driver::Connection, kind::Open};
 use sakuya_connection_multipath::{
     MultipathChoices, paths::State as PathState, preparation::PathTableOf,
 };
@@ -188,7 +188,7 @@ pub async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     .await;
 }
 
-pub fn path_state<C>(state: &Rc<RefCell<ConnectionDriver<C>>>, path: PathId) -> Option<PathState>
+pub fn path_state<C>(state: &Rc<RefCell<Connection<C>>>, path: PathId) -> Option<PathState>
 where
     C: sakuya_connection::connection_driver::ConnectionComposition<
             Choices: sakuya_connection::v1::Choices<Host: MultipathChoices>,
@@ -216,7 +216,7 @@ pub(super) fn auxiliary_peer() -> SocketAddr {
 // Register this binding on the existing connection without consuming either
 // prepared path or sending to the server through the gated client address.
 pub(super) async fn attach_client_source(
-    state: &Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+    state: &Rc<RefCell<Connection<BaseClientComposition>>>,
     handle: &BindingHandle<MemoryBinding<TokioClock>, InMemory>,
 ) {
     use nitori_driver::{
@@ -257,7 +257,7 @@ pub(super) async fn attach_client_source(
     assert_ne!(original.binding, link.id().binding);
     state
         .borrow_mut()
-        .lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
+        .test_lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionRequest::AddLinkPath {
@@ -283,7 +283,7 @@ pub(super) async fn attach_client_source(
 
 pub(super) fn assert_live_source(
     client: &sakuya_connection::v1::application_handles::connection::ConnectionHandle<
-        Rc<RefCell<ConnectionDriver<BaseClientComposition>>>,
+        Rc<RefCell<Connection<BaseClientComposition>>>,
     >,
     local: SocketAddr,
 ) {

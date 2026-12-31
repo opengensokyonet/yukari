@@ -42,8 +42,8 @@ use yukari_connection::capabilities::{
 };
 
 use super::fixtures::{
-    AppClose, Client, ClientChoices, ClientComposition, ClientTokens, Handle, InMemory, Parts,
-    Server, ServerChoices, ServerComposition, SharedDriver, addr, aead_tokens, endpoint_config,
+    AppClose, Client, ClientChoices, ClientComposition, ClientTokens, ConnectionStorage, Handle,
+    InMemory, Parts, Server, ServerChoices, ServerComposition, addr, aead_tokens, endpoint_config,
     multipath_args, spawn_binding_driver, standard_client_yukari, standard_entity_yukari, target,
     thresholds, wait_until, within,
 };
@@ -57,8 +57,8 @@ pub struct Harness {
     pub client_binding: MemoryBinding<TokioClock>,
     pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
     pub incoming: crate::host::Incoming<InMemory>,
-    pub server_state: SharedDriver<ServerComposition>,
-    pub client_state: SharedDriver<ClientComposition>,
+    pub server_state: ConnectionStorage<ServerComposition>,
+    pub client_state: ConnectionStorage<ClientComposition>,
     pub server_conn: Handle<ServerComposition>,
     pub client_conn: Handle<ClientComposition>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -157,7 +157,8 @@ impl Harness {
             outgoing.start().unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         let client_driver = crate::host::spawn(client_work);
         tasks.push(client_driver);
 
@@ -169,7 +170,8 @@ impl Harness {
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         let server_driver = crate::host::spawn(server_work);
         tasks.push(server_driver);
 
@@ -343,7 +345,7 @@ impl Harness {
     pub fn ping_client_path_zero(&self) {
         self.client_state
             .borrow_mut()
-            .lend::<RootOf<ClientComposition>, nitori_driver::need::Requests<
+            .test_lend::<RootOf<ClientComposition>, nitori_driver::need::Requests<
                 nitori_driver::request::NodeRequest<
                     sakuya_connection::kind::Connection<ClientChoices, Parts>,
                     sakuya_connection::kind::Connection<ClientChoices, Parts>,
@@ -411,7 +413,7 @@ fn auxiliary_peer() -> SocketAddr {
 /// Give another client binding a real connection entry without consuming
 /// the prepared path or validating the peer used by the pairing under test.
 pub async fn attach_client_source(
-    state: &SharedDriver<ClientComposition>,
+    state: &ConnectionStorage<ClientComposition>,
     handle: &BindingHandle<MemoryBinding<TokioClock>, InMemory>,
 ) {
     use nitori_driver::{need::Requests, request::NodeRequest, structure::KeyAddress};
@@ -448,7 +450,7 @@ pub async fn attach_client_source(
     assert_ne!(original.binding, link.id().binding);
     state
         .borrow_mut()
-        .lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
+        .test_lend::<Root, Requests<NodeRequest<Root, Root>>, _>(&KeyAddress::here(), |requests| {
             requests.push(NodeRequest::new(
                 KeyAddress::here(),
                 ConnectionRequest::AddLinkPath {
@@ -497,8 +499,8 @@ pub struct CustomEndpoints {
     pub server_endpoint: Endpoint<InMemory>,
     pub client_endpoint: Endpoint<InMemory>,
     pub client_handle: BindingHandle<MemoryBinding<TokioClock>, InMemory>,
-    pub server_state: SharedDriver<ServerComposition>,
-    pub client_state: SharedDriver<ClientComposition>,
+    pub server_state: ConnectionStorage<ServerComposition>,
+    pub client_state: ConnectionStorage<ClientComposition>,
     pub server_conn: Handle<ServerComposition>,
     pub client_conn: Handle<ClientComposition>,
     pub incoming: crate::host::Incoming<InMemory>,
@@ -612,7 +614,8 @@ impl CustomEndpoints {
             outgoing.start().unwrap(),
             crate::host::client_handshake(crate::host::client_tickets()),
         );
-        let client_conn = ConnectionHandle::new(client_state.clone());
+        let client_conn =
+            ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(client_work));
 
         let Some(input) = within("incoming connection", incoming.recv()).await else {
@@ -623,7 +626,8 @@ impl CustomEndpoints {
             connection: server_state,
             driver: server_work,
         } = crate::host::share(started, crate::host::server_handshake());
-        let server_conn = ConnectionHandle::new(server_state.clone());
+        let server_conn =
+            ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
         tasks.push(crate::host::spawn(server_work));
 
         Self {

@@ -402,7 +402,8 @@ pub async fn connect_rogue_server_with_param(
         outgoing.start().unwrap(),
         crate::host::client_handshake(crate::host::client_tickets()),
     );
-    let client_conn = ConnectionHandle::new(client_state.clone());
+    let client_conn =
+        ConnectionHandle::new(client_state.clone()).expect("shared driver already claimed");
     let client_driver = crate::host::spawn(client_work);
     tasks.push(client_driver);
 
@@ -414,7 +415,8 @@ pub async fn connect_rogue_server_with_param(
         connection: server_state,
         driver: server_work,
     } = crate::host::share(started, crate::host::server_handshake());
-    let server_conn = ConnectionHandle::new(server_state.clone());
+    let server_conn =
+        ConnectionHandle::new(server_state.clone()).expect("shared driver already claimed");
     let server_driver = crate::host::spawn(server_work);
     tasks.push(server_driver);
 

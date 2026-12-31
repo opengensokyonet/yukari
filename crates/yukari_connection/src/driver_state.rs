@@ -7,7 +7,7 @@ use nitori_driver::{
     component::{ArgsOf, Build, Component, Part as DriverPart, PartList},
     driver::ExternalAuthority,
     id::Numbered,
-    need::{ComponentWaker, Pos, View},
+    need::{Pos, View},
 };
 use nitori_hetero::list::List0;
 use sakuya_connection::{
@@ -118,12 +118,13 @@ pub(crate) enum MechanismPhase<I> {
 
 /// Connection-node component holding the live Yukari protocol state,
 /// signaling queues, and internal wakeups.
+#[must_use = "dropping the state completes outstanding observations"]
 pub struct YukariState<I> {
     pub(crate) phase: MechanismPhase<I>,
-    actor_waker: Option<ComponentWaker>,
     delivery: Option<DeferredWakes>,
-    pub(crate) control_pending: bool,
-    pub(crate) pairing_required_close: bool,
+    control_pending: bool,
+    local_config_failed: bool,
+    pairing_required_close: bool,
     observations: observation::Observations,
     pub(crate) observer_epoch: u64,
 }
@@ -157,7 +158,7 @@ impl<I> ExternalAuthority for YukariState<I> {
 
 impl<I> Drop for YukariState<I> {
     fn drop(&mut self) {
-        self.close_observers(|| None);
+        self.collect_close(|| None, &mut ObserverWakes::teardown());
     }
 }
 
@@ -173,9 +174,9 @@ impl<I> YukariState<I> {
     fn unstarted(args: YukariArgs) -> Self {
         Self {
             phase: MechanismPhase::Negotiating { args },
-            actor_waker: None,
             delivery: None,
             control_pending: false,
+            local_config_failed: false,
             pairing_required_close: false,
             observations: observation::Observations::default(),
             observer_epoch: 0,
@@ -293,8 +294,7 @@ impl<I> YukariState<I> {
         }
     }
 
-    pub(crate) fn start(&mut self, waker: ComponentWaker, delivery: DeferredWakes) {
-        self.actor_waker = Some(waker);
+    pub(crate) fn attach_delivery(&mut self, delivery: DeferredWakes) {
         self.delivery = Some(delivery);
     }
 
@@ -306,7 +306,12 @@ impl<I> YukariState<I> {
 
     pub(crate) fn fail_local_configuration(&mut self) {
         self.phase = MechanismPhase::Disabled;
+        self.local_config_failed = true;
         self.wake_observers();
+    }
+
+    pub(crate) fn take_local_config_failed(&mut self) -> bool {
+        core::mem::replace(&mut self.local_config_failed, false)
     }
 
     pub(crate) const fn observer_epoch(&self) -> u64 {
@@ -320,13 +325,16 @@ impl<I> YukariState<I> {
     // The timestamp is absent on driver drop, including for clocks whose
     // instant need not be Copy when the state is destroyed.
     pub(crate) fn close_observers(&mut self, at: impl Fn() -> Option<I>) {
-        let mut wakes = ObserverWakes::default();
+        self.collect_close(at, &mut ObserverWakes::default());
+    }
+
+    fn collect_close(&mut self, at: impl Fn() -> Option<I>, wakes: &mut ObserverWakes) {
         match &mut self.phase {
-            MechanismPhase::Client(client) => client.close_paths(at, &mut wakes),
-            MechanismPhase::Entity(entity) => entity.close_probes(at, &mut wakes),
+            MechanismPhase::Client(client) => client.close_paths(at, wakes),
+            MechanismPhase::Entity(entity) => entity.close_probes(at, wakes),
             MechanismPhase::Negotiating { .. } | MechanismPhase::Disabled => {}
         }
-        self.collect_observers(&mut wakes);
+        self.collect_observers(wakes);
     }
 
     pub(crate) fn collect_observers(&mut self, wakes: &mut ObserverWakes) {
@@ -389,18 +397,16 @@ impl<I> YukariState<I> {
         wakes
     }
 
-    pub(crate) fn mark_control_pending(&mut self) -> Option<ComponentWaker> {
+    pub(crate) fn mark_control_pending(&mut self) {
         self.control_pending = true;
-        self.actor_waker
     }
 
     pub(crate) fn take_control_pending(&mut self) -> bool {
         core::mem::take(&mut self.control_pending)
     }
 
-    pub(crate) fn request_pairing_required_close(&mut self) -> Option<ComponentWaker> {
+    pub(crate) fn request_pairing_required_close(&mut self) {
         self.pairing_required_close = true;
-        self.actor_waker
     }
 
     pub(crate) fn take_pairing_required_close(&mut self) -> bool {

@@ -32,14 +32,17 @@ use snafu::{ResultExt, Snafu};
 /// to be accepted when `connect` gives it counts as accepted: `accept` does
 /// not give it after that, and, as for any link, dropping every clone ends
 /// it. A link that nobody accepts or connects to stays, with what it
-/// received, until the binding ends or its last owner goes away. A peer is
+/// received, until the binding ends or its last handle is dropped. A peer is
 /// its address as the socket receives it, so behind gateways it is the
 /// address the gateways give.
 ///
 /// The binding ends when the host's address of its socket is removed, and
 /// when its holder calls [`end`](LinkBinding::end); its
 /// [`EndReason`](LinkBinding::EndReason) is a [`BindingEndedError`] that says
-/// which came first. Dropping the binding does not end it. When it ends,
+/// which came first. Dropping the last binding handle stops acceptance and
+/// releases all unaccepted links. Delivered links keep sending and receiving,
+/// and can still connect beside themselves. Datagrams for peers without a
+/// live link are then discarded. When the binding ends,
 /// every link it gave ends with it, the ones that nobody accepted too, and
 /// from then on `accept` and `connect` give an error and
 /// [`connect_beside`](sakuya_link::Link::connect_beside) of its links gives
@@ -52,14 +55,28 @@ use snafu::{ResultExt, Snafu};
 /// the socket when a call of the binding or of a link looks at it, and gives
 /// each to the link of its peer. The datagrams of a binding are those that
 /// came by the network's clock, in the order they came.
+#[must_use = "keep a binding handle to continue accepting new peers"]
 pub struct SocketLinkBinding<C: MonotonicClock + 'static> {
+    listener: Arc<Listener<C>>,
+}
+
+// Links and address sources retain the socket, but only binding handles
+// keep acceptance alive.
+struct Listener<C: MonotonicClock + 'static> {
     shared: Arc<BindingShared<C>>,
+}
+
+impl<C: MonotonicClock + 'static> Drop for Listener<C> {
+    fn drop(&mut self) {
+        let backlog = lock(&self.shared.state).stop_accepting();
+        drop(backlog);
+    }
 }
 
 impl<C: MonotonicClock + 'static> Clone for SocketLinkBinding<C> {
     fn clone(&self) -> Self {
         Self {
-            shared: Arc::clone(&self.shared),
+            listener: Arc::clone(&self.listener),
         }
     }
 }
@@ -68,24 +85,26 @@ impl<C: MonotonicClock + 'static> Socket<C> {
     /// The socket as a link binding. The socket's address is the local end of
     /// the links it gives.
     pub fn into_link_binding(self) -> SocketLinkBinding<C> {
-        SocketLinkBinding {
-            shared: Arc::new(BindingShared {
-                id: BindingId::new(),
-                local: self.local_addr(),
-                socket: self,
-                end: std::sync::OnceLock::new(),
-                state: std::sync::Mutex::new(BindingState {
-                    links: std::collections::HashMap::new(),
-                    unaccepted: std::collections::VecDeque::new(),
-                }),
+        let shared = Arc::new(BindingShared {
+            id: BindingId::new(),
+            local: self.local_addr(),
+            socket: self,
+            end: std::sync::OnceLock::new(),
+            state: std::sync::Mutex::new(BindingState {
+                accepting: true,
+                links: std::collections::HashMap::new(),
+                unaccepted: std::collections::VecDeque::new(),
             }),
+        });
+        SocketLinkBinding {
+            listener: Arc::new(Listener { shared }),
         }
     }
 }
 
 impl<C: MonotonicClock + 'static> SocketLinkBinding<C> {
     pub(crate) fn shared(&self) -> Arc<BindingShared<C>> {
-        Arc::clone(&self.shared)
+        Arc::clone(&self.listener.shared)
     }
 }
 
@@ -95,18 +114,18 @@ impl<C: MonotonicClock + 'static> LinkBinding for SocketLinkBinding<C> {
     type Ended = SocketLinkEnded<C>;
 
     fn id(&self) -> &BindingId {
-        &self.shared.id
+        &self.listener.shared.id
     }
 
     fn ended(&self) -> SocketLinkEnded<C> {
-        SocketLinkEnded::new(Arc::clone(&self.shared))
+        SocketLinkEnded::new(Arc::clone(&self.listener.shared))
     }
 
     /// Ends the binding and all its links with
     /// [`BindingEndedError::Requested`], unless the socket's address was
     /// removed before: the first reason is kept.
     fn end(&self) {
-        self.shared.end_by_holder();
+        self.listener.shared.end_by_holder();
     }
 }
 
@@ -130,6 +149,7 @@ impl<C: MonotonicClock + 'static> AcceptingLinkBinding for SocketLinkBinding<C> 
 /// ready with the first new link, once a datagram has come from a peer with
 /// no live link, sleeping on the network's clock until the next hop of a
 /// datagram in the network, when one may come.
+#[must_use = "await this future to accept the next link"]
 pub struct SocketLinkAccept<'a, C: MonotonicClock + 'static> {
     binding: &'a SocketLinkBinding<C>,
     wait: Wait<C>,
@@ -140,7 +160,7 @@ impl<C: MonotonicClock + 'static> Future for SocketLinkAccept<'_, C> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let shared = &this.binding.shared;
+        let shared = &this.binding.listener.shared;
         this.wait.poll(shared.socket.network(), cx, |network| {
             let mut state = lock(&shared.state);
             let due = shared.pump(network, &mut state)?;
@@ -204,6 +224,6 @@ impl<C: MonotonicClock + 'static> ConnectingLinkBinding for SocketLinkBinding<C>
     /// by [`accept`](AcceptingLinkBinding::accept) any more. It gives an
     /// error once the binding has ended.
     fn connect(&self, remote: SocketAddr) -> Self::Connect<'_> {
-        core::future::ready(self.shared.connect(remote))
+        core::future::ready(self.listener.shared.connect(remote))
     }
 }

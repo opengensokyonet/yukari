@@ -174,14 +174,14 @@ impl<I> Drop for PendingProbe<I> {
     fn drop(&mut self) {
         self.cancel(
             EntityProbeOutcome::ConnectionClosed,
-            &mut ObserverWakes::default(),
+            &mut ObserverWakes::teardown(),
         );
     }
 }
 
 impl<I> Drop for EntityMechanismState<I> {
     fn drop(&mut self) {
-        self.close_probes(|| None, &mut ObserverWakes::default());
+        self.close_probes(|| None, &mut ObserverWakes::teardown());
     }
 }
 

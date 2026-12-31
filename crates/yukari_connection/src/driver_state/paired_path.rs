@@ -203,7 +203,7 @@ impl<I> PairedPath<I> {
 
 impl<I> Drop for ClientMechanismState<I> {
     fn drop(&mut self) {
-        self.close_paths(|| None, &mut ObserverWakes::default());
+        self.close_paths(|| None, &mut ObserverWakes::teardown());
     }
 }
 
@@ -465,13 +465,17 @@ mod tests {
     #[test]
     fn all_paths_close_before_the_first_panicking_task_runs() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
-        struct Check(PairedPath<TestInstant>);
+        struct Check {
+            path: PairedPath<TestInstant>,
+            committed: Arc<AtomicUsize>,
+        }
         impl Wake for Check {
             fn wake(self: Arc<Self>) {
                 assert!(matches!(
-                    self.0.snapshot().end,
+                    self.path.snapshot().end,
                     Some(PairedPathEnd::ConnectionClosed { .. })
                 ));
+                self.committed.fetch_add(1, Ordering::Relaxed);
                 panic!("first path");
             }
         }
@@ -484,7 +488,11 @@ mod tests {
             let mut first = a.observe().changed.unwrap();
             let mut second = b.observe().changed.unwrap();
             let mut connection = state.observer_changed();
-            let task = Waker::from(Arc::new(Check(b.clone())));
+            let committed = Arc::new(AtomicUsize::new(0));
+            let task = Waker::from(Arc::new(Check {
+                path: b.clone(),
+                committed: committed.clone(),
+            }));
             assert!(
                 Pin::new(&mut first)
                     .poll(&mut Context::from_waker(&task))
@@ -495,14 +503,21 @@ mod tests {
             assert!(poll(&mut second, &paths).is_pending());
             assert!(poll(&mut connection, &changes).is_pending());
             let at = explicit.then_some(TestInstant(7));
-            let panic = catch_unwind(AssertUnwindSafe(move || {
+            let result = catch_unwind(AssertUnwindSafe(move || {
                 if explicit {
                     state.close_observers(|| at);
                 }
                 drop(state);
-            }))
-            .unwrap_err();
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"first path"));
+            }));
+            assert_eq!(committed.load(Ordering::Relaxed), 1);
+            if explicit {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"first path")
+                );
+            } else {
+                result.expect("teardown isolates observer panics");
+            }
             for path in [a, b] {
                 assert_eq!(
                     path.snapshot().end,

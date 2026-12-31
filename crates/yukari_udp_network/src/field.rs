@@ -15,7 +15,7 @@ mod tests;
 
 use nitori_hetero::sum::Sum1;
 use sakuya_connection::{
-    connection_driver::ConnectionDriver, prelude::*,
+    connection_driver::Connection, prelude::*,
     v1::application_handles::connection::ConnectionHandle,
 };
 use sakuya_connection_keep_alive::{KeepAliveInterval, keep_alive};
@@ -46,7 +46,7 @@ pub(super) use shutdown::serve;
 use shutdown::{Connections, stop_service};
 use snafu::{OptionExt, ResultExt};
 pub(super) type Result<T> = std::result::Result<T, TrialError>;
-type Handle<C> = ConnectionHandle<Rc<RefCell<ConnectionDriver<C>>>>;
+type Handle<C> = ConnectionHandle<Rc<RefCell<Connection<C>>>>;
 type Bound = BindingHandle<Binding, Network>;
 type Reader = SharedAddressReader<SocketLink>;
 const SETUP: Duration = Duration::from_secs(30);
@@ -269,7 +269,8 @@ impl Trial {
             outgoing.start().context(StartDiscoverySnafu)?,
             host::client_handshake(host::client_tickets()),
         );
-        let handle = ConnectionHandle::new(shared.connection);
+        let handle =
+            ConnectionHandle::new(shared.connection).expect("shared driver already claimed");
         connections.drive(
             shutdown::Role::Discovery,
             handle.clone(),
@@ -342,7 +343,8 @@ impl Trial {
                     outgoing.start().context(StartClientSnafu)?,
                     host::client_handshake(host::client_tickets()),
                 );
-                let handle = ConnectionHandle::new(shared.connection);
+                let handle = ConnectionHandle::new(shared.connection)
+                    .expect("shared driver already claimed");
                 connections.drive(
                     shutdown::Role::Client,
                     handle.clone(),
@@ -404,7 +406,8 @@ impl Trial {
                     .context(StartEntitySnafu)?;
                 drop(incoming);
                 let shared = host::share(started, host::server_handshake());
-                let handle = ConnectionHandle::new(shared.connection);
+                let handle = ConnectionHandle::new(shared.connection)
+                    .expect("shared driver already claimed");
                 connections.drive(
                     shutdown::Role::Entity,
                     handle.clone(),

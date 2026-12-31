@@ -56,7 +56,7 @@ use crate::{
         YukariNegotiationCheck,
     },
     retention_driver::{
-        KeepYukariActorWaker, ObserveDestinationIdsChanged, ObserveLinkEntryEnding,
+        AttachObserverDelivery, ObserveDestinationIdsChanged, ObserveLinkEntryEnding,
         ObserveLinkEntryStarted, ObserveLinkPathEnding, ObserveLinkPathStarted,
         ObserveLocalAbandon, ObserveLogicalPathEnding, ObserveLogicalPathStarted,
         ObservePathEntryEnding, ObserveRetentionAbandon, ObserveValidationFailed,
@@ -118,7 +118,7 @@ nitori_driver::part! {
         ];
         reactions [
             kind::Connection<T, P>: [
-                NodeStarted<kind::Connection<T, P>> => KeepYukariActorWaker<T, P>,
+                NodeStarted<kind::Connection<T, P>> => AttachObserverDelivery<T, P>,
                 LocalTransportParametersSent => ScheduleYukariNegotiation<LocalTransportParametersSent>,
                 PeerTransportParametersKnown => ScheduleYukariNegotiation<PeerTransportParametersKnown>,
                 HandshakeConfirmed => ScheduleYukariNegotiation<HandshakeConfirmed>,

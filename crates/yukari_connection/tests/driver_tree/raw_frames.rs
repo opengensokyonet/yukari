@@ -13,7 +13,7 @@ use nitori_crypto_aws_lc::AwsLcBackend;
 use nitori_driver::driver::ViewField;
 use sakuya_connection::{
     clock::{ConnectionChoices, InstantOf},
-    connection_driver::ConnectionDriver,
+    connection_driver::Connection as ConnectionState,
     feedback::{FeedbackSummaryOf, InjectSummary as _},
     kind::{Connection, LogicalPath, Open, SendSide},
     protocol::{OneRttKeyOf, VersionOf},
@@ -42,8 +42,8 @@ use sakuya_wire_v1::{
 use super::fixtures::{ClientChoices, ClientComposition, Parts, ServerChoices, ServerComposition};
 
 pub fn seal_and_send_client_on_path_zero(
-    client_state: &RefCell<ConnectionDriver<ClientComposition>>,
-    server_state: &RefCell<ConnectionDriver<ServerComposition>>,
+    client_state: &RefCell<ConnectionState<ClientComposition>>,
+    server_state: &RefCell<ConnectionState<ServerComposition>>,
     link_0: &<ClientChoices as ConnectionChoices>::Link,
     write_payload: impl FnOnce(&mut BytesMut),
 ) -> (PacketNumber, usize) {
@@ -150,8 +150,8 @@ pub fn seal_and_send_server_on_path_zero(
     net: &MemoryNetwork<TokioClock>,
     server_addr: SocketAddr,
     client_addr: SocketAddr,
-    server_state: &RefCell<ConnectionDriver<ServerComposition>>,
-    client_state: &RefCell<ConnectionDriver<ClientComposition>>,
+    server_state: &RefCell<ConnectionState<ServerComposition>>,
+    client_state: &RefCell<ConnectionState<ClientComposition>>,
     write_payload: impl FnOnce(&mut BytesMut),
 ) -> PacketNumber {
     type ServerKeys = OneRttKeys<
@@ -262,7 +262,7 @@ pub fn seal_and_send_server_on_path_zero(
 }
 
 pub fn server_target(
-    state: &RefCell<ConnectionDriver<ServerComposition>>,
+    state: &RefCell<ConnectionState<ServerComposition>>,
     path: PathId,
 ) -> Option<PathIdStatus> {
     state
