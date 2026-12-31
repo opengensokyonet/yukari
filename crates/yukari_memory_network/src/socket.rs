@@ -407,6 +407,8 @@ impl<C: MonotonicClock> Socket<C> {
 
 impl<C: MonotonicClock> Drop for Socket<C> {
     fn drop(&mut self) {
-        self.shared.with(|state| self.release(state));
+        self.shared.with_on_drop(|state| {
+            self.release(state);
+        });
     }
 }

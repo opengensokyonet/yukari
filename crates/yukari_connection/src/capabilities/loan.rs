@@ -13,16 +13,15 @@ use sakuya_connection::{
     },
 };
 
-use crate::driver_state::ObserverWakes;
-
 type Driver<C> = <C as ConnectionComposition>::Driver;
 
 /// Application access to Yukari capabilities on a shared connection.
 pub trait YukariConnectionExt<C: ConnectionAccess> {
-    /// Like [`ConnectionHandle::lend_connection`] with no retained record,
-    /// but holds Yukari observer wakes until the outermost `lend_yukari`
-    /// on this thread releases the connection, including on unwind.
-    /// Use this entry for mutations, including pairing and probe submission.
+    /// Like [`ConnectionHandle::lend_connection`] with no retained record.
+    /// Both entries hold observer wakes until this connection is released,
+    /// including on unwind. Each connection has an independent queue.
+    /// If a callback can also borrow another connection, release that
+    /// connection before entering this one.
     /// The state change itself is visible immediately within the loan.
     fn lend_yukari<N, R>(
         &self,
@@ -45,6 +44,6 @@ where
         N: PublicNeed,
         Driver<S::Composition>: Lend<RootOf<Driver<S::Composition>>, N>,
     {
-        ObserverWakes::after_loan(|| self.lend_connection::<N, (), _>(op))
+        self.lend_connection::<N, (), _>(op)
     }
 }

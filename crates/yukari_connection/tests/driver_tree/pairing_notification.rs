@@ -92,7 +92,7 @@ impl Probe {
 }
 
 #[test]
-fn entity_observers_reenter_after_the_outermost_application_loan() {
+fn entity_observers_reenter_after_their_connection_loan() {
     use yukari_connection::publish_table::PublishedCandidate;
     use yukari_wire::reachability::Reachability;
 
@@ -110,9 +110,11 @@ fn entity_observers_reenter_after_the_outermost_application_loan() {
                     address: h.server_addr,
                     reachability: Reachability::Punch,
                 }])
-            })
-            .unwrap();
-            assert_eq!(publication.task.0.load(Ordering::Relaxed), 0);
+                .unwrap();
+                assert_eq!(publication.task.0.load(Ordering::Relaxed), 0);
+            });
+            // The unrelated client loan does not own the entity's queue.
+            assert_eq!(publication.task.0.load(Ordering::Relaxed), 1);
         });
         publication.assert_woken();
 
@@ -122,6 +124,41 @@ fn entity_observers_reenter_after_the_outermost_application_loan() {
         let refill = Probe::client(&h);
         h.lend_client(|g| g.refill_quota_on_network_change());
         refill.assert_woken();
+        h.shut_down().await;
+    });
+}
+
+#[test]
+fn close_reaction_releases_the_driver_before_observer_reentry() {
+    use sakuya_connection::prelude::CloseConnection;
+
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let probe = Probe::entity(&h.server_conn, h.lend_entity(|g| g.observer_changed()));
+        // Only the actor is scheduled here. CloseReasonWritten is fired by
+        // the next driver poll, outside any application loan.
+        h.lend_entity(|g| g.close_pairing_required());
+        assert_eq!(probe.task.0.load(Ordering::Relaxed), 0);
+        let _ = within("driver processes pairing close", h.server_conn.closed()).await;
+        probe.assert_woken();
+        h.shut_down().await;
+    });
+}
+
+#[test]
+fn direct_connection_loan_releases_before_observer_reentry() {
+    run(async {
+        let h = Harness::connect_enabled().await;
+        let probe = Probe::client(&h);
+        h.client_conn
+            .lend_connection::<Cap<YukariClientCap<ClientChoices, Parts>>, (), _>(|loan| {
+                let ConnectionLoan::Live(mut client) = loan else {
+                    panic!("client already ended");
+                };
+                client.refill_quota_on_network_change();
+                assert_eq!(probe.task.0.load(Ordering::Relaxed), 0);
+            });
+        probe.assert_woken();
         h.shut_down().await;
     });
 }

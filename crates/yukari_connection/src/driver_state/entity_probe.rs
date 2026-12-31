@@ -10,8 +10,9 @@ use yukari_wire::{
 };
 
 use super::{
-    EntityMechanismState, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS, ObserverChanged,
-    ObserverWakes, PairedPath, PairedPathEnd, YukariState, observation::Observations,
+    DeferredWakes, EntityMechanismState, MAX_PENDING_PROBES, MAX_PENDING_READY_PAIRS,
+    ObserverChanged, ObserverWakes, PairedPath, PairedPathEnd, YukariState,
+    observation::Observations,
 };
 use crate::{
     pairing::{EntityPairAction, EntityPathStatus, PairPathProtocolError},
@@ -86,6 +87,7 @@ pub struct EntityProbe<I> {
     path_id: PathId,
     addresses: PairAddresses,
     decision: Arc<Mutex<Decision<I>>>,
+    delivery: DeferredWakes,
 }
 
 impl<I> core::fmt::Debug for EntityProbe<I> {
@@ -120,9 +122,15 @@ impl<I> EntityProbe<I> {
     {
         let mut decision = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *decision {
-            Decision::Waiting(observers) => EntityProbeObservation::Waiting(observers.subscribe()),
+            Decision::Waiting(observers) => {
+                EntityProbeObservation::Waiting(observers.subscribe(&self.delivery))
+            }
             Decision::Decided(result) => EntityProbeObservation::Decided(result.clone()),
         }
+    }
+
+    pub(crate) fn paired_path(&self) -> PairedPath<I> {
+        PairedPath::new(self.path_id, self.addresses.entity(), &self.delivery)
     }
 
     fn finish(&self, result: EntityProbeOutcome<I>, wakes: &mut ObserverWakes) {
@@ -146,11 +154,12 @@ pub(crate) struct PendingProbe<I> {
 }
 
 impl<I> PendingProbe<I> {
-    pub(crate) fn new(path_id: PathId, addresses: PairAddresses) -> Self {
+    pub(crate) fn new(path_id: PathId, addresses: PairAddresses, delivery: &DeferredWakes) -> Self {
         Self {
             request: EntityProbe {
                 path_id,
                 addresses,
+                delivery: delivery.clone(),
                 decision: Arc::new(Mutex::new(Decision::Waiting(Observations::default()))),
             },
         }
@@ -269,7 +278,7 @@ impl<I> EntityMechanismState<I> {
         let action = self.receive_pair(frame, status, now, checked_add)?;
         if let EntityPairAction::ActiveProbe { path_id, addresses } = action {
             self.pending_probes
-                .push_back(PendingProbe::new(path_id, addresses));
+                .push_back(PendingProbe::new(path_id, addresses, &self.delivery));
         }
         Ok(action)
     }

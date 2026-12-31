@@ -1,7 +1,6 @@
 //! One independent task registration per observation.
 
 use core::{
-    cell::RefCell,
     mem,
     pin::Pin,
     task::{Context, Poll, Waker},
@@ -11,18 +10,21 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use super::YukariState;
+use super::{DeferredWakes, YukariState};
 
 enum State {
     Waiting(Option<Waker>),
     Finished,
 }
 
-struct Slot(Mutex<State>);
+struct Slot {
+    state: Mutex<State>,
+    delivery: DeferredWakes,
+}
 
 impl Slot {
     fn finish(&self) -> Option<Waker> {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match mem::replace(&mut *state, State::Finished) {
             State::Waiting(task) => task,
             State::Finished => None,
@@ -38,10 +40,8 @@ impl Slot {
 /// the previous registration. Dropping this future releases its task unless
 /// a concurrent notification has already taken the task to wake it.
 ///
-/// [`lend_yukari`](crate::capabilities::YukariConnectionExt::lend_yukari)
-/// delivers wakes after the application loan. Driver reactions and direct
-/// `lend_connection` calls can wake under the connection borrow. Their
-/// wakers must schedule work without synchronously reentering the connection.
+/// Poll outside the connection loan. Driver reactions and application
+/// operations deliver notifications after this connection is released.
 #[must_use = "dropping the future cancels this observation"]
 pub struct ObserverChanged {
     slot: Arc<Slot>,
@@ -55,13 +55,19 @@ impl Future for ObserverChanged {
         // Hold the slot lock only while transferring ownership.
         let next = cx.waker().clone();
         let old = {
-            let mut state = self.slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             match &mut *state {
                 State::Finished => return Poll::Ready(()),
                 State::Waiting(task) => task.replace(next),
             }
         };
-        drop(old);
+        if let Some(task) = old {
+            self.slot.delivery.release(task);
+        }
         Poll::Pending
     }
 }
@@ -69,46 +75,20 @@ impl Future for ObserverChanged {
 impl Drop for ObserverChanged {
     fn drop(&mut self) {
         // A notifier might already hold a temporary strong reference.
-        drop(self.slot.finish());
+        if let Some(task) = self.slot.finish() {
+            self.slot.delivery.release(task);
+        }
     }
 }
 
 // Finish all slots before the first callback. A probe decision and the
 // connection change it causes can contribute to the same batch.
 #[derive(Default)]
-pub(crate) struct ObserverWakes(Vec<Waker>);
+pub(crate) struct ObserverWakes(Vec<Notification>);
 
-// Guards can be assembled deep inside a composite capability. The loan is
-// synchronous, so all batches selected during it share this thread's scope.
-thread_local! {
-    static PENDING: RefCell<Option<ObserverWakes>> = const { RefCell::new(None) };
-}
-
-impl ObserverWakes {
-    pub(crate) fn after_loan<R>(loan: impl FnOnce() -> R) -> R {
-        struct Outermost;
-        impl Drop for Outermost {
-            fn drop(&mut self) {
-                // Detach before calling out so reentry starts a fresh batch,
-                // and drop outside `try_with` / `RefCell` borrows.
-                let wakes = PENDING.try_with(|slot| slot.take()).ok().flatten();
-                drop(wakes);
-            }
-        }
-
-        let _outermost = PENDING
-            .try_with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if slot.is_some() {
-                    return None;
-                }
-                *slot = Some(Self::default());
-                Some(Outermost)
-            })
-            .ok()
-            .flatten();
-        loan()
-    }
+struct Notification {
+    delivery: DeferredWakes,
+    task: Waker,
 }
 
 impl Drop for ObserverWakes {
@@ -117,8 +97,10 @@ impl Drop for ObserverWakes {
         // and preserve the original panic if the caller is already unwinding.
         let unwinding = std::thread::panicking();
         let mut first = None;
-        for task in self.0.drain(..) {
-            let Err(payload) = catch_unwind(|| task.wake()) else {
+        for Notification { delivery, task } in self.0.drain(..) {
+            // The driver holds this queue across the outer connection borrow.
+            // Outside a loan (e.g. detached tree teardown) delivery is immediate.
+            let Err(payload) = catch_unwind(AssertUnwindSafe(|| delivery.wake(task))) else {
                 continue;
             };
             if !unwinding && first.is_none() {
@@ -139,42 +121,34 @@ impl Drop for ObserverWakes {
 pub(super) struct Observations(Vec<Weak<Slot>>);
 
 impl Observations {
-    pub(super) fn subscribe(&mut self) -> ObserverChanged {
+    pub(super) fn subscribe(&mut self, delivery: &DeferredWakes) -> ObserverChanged {
         self.0.retain(|slot| slot.strong_count() != 0);
-        let slot = Arc::new(Slot(Mutex::new(State::Waiting(None))));
+        let slot = Arc::new(Slot {
+            state: Mutex::new(State::Waiting(None)),
+            delivery: delivery.clone(),
+        });
         self.0.push(Arc::downgrade(&slot));
         ObserverChanged { slot }
     }
 
     pub(super) fn finish_into(&mut self, wakes: &mut ObserverWakes) {
-        if self.0.is_empty() {
-            return;
-        }
-        let mut drain_into = |target: &mut ObserverWakes| {
-            for weak in self.0.drain(..) {
-                if let Some(slot) = weak.upgrade()
-                    && let Some(task) = slot.finish()
-                {
-                    target.0.push(task);
-                }
+        for weak in self.0.drain(..) {
+            if let Some(slot) = weak.upgrade()
+                && let Some(task) = slot.finish()
+            {
+                wakes.0.push(Notification {
+                    delivery: slot.delivery.clone(),
+                    task,
+                });
             }
-        };
-        if PENDING
-            .try_with(|pending| {
-                let mut pending = pending.borrow_mut();
-                let target = pending.as_mut().unwrap_or(wakes);
-                drain_into(target);
-            })
-            .is_err()
-        {
-            drain_into(wakes);
         }
     }
 }
 
 impl<I> YukariState<I> {
     pub(crate) fn observer_changed(&mut self) -> ObserverChanged {
-        self.observations.subscribe()
+        let delivery = self.delivery.as_ref().expect("connection node started");
+        self.observations.subscribe(delivery)
     }
 }
 
@@ -210,6 +184,41 @@ mod tests {
     }
 
     #[test]
+    fn observer_reenters_only_after_the_state_lock_is_released() {
+        struct Reenter {
+            state: Mutex<YukariState<TestInstant>>,
+            calls: AtomicUsize,
+        }
+
+        impl Wake for Reenter {
+            fn wake(self: Arc<Self>) {
+                let mut state = self
+                    .state
+                    .try_lock()
+                    .expect("observer reentered under lock");
+                let _next = state.observer_changed();
+                self.calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut state = state();
+        let mut wait = state.observer_changed();
+        let delivery = state.delivery().clone();
+        let task = Arc::new(Reenter {
+            state: Mutex::new(state),
+            calls: AtomicUsize::new(0),
+        });
+        assert!(poll(&mut wait, &Waker::from(task.clone())).is_pending());
+        delivery.with_loan(|| {
+            let mut state = task.state.lock().unwrap();
+            state.wake_observers();
+            assert_eq!(task.calls.load(Ordering::Relaxed), 0);
+        });
+        assert_eq!(task.calls.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut wait, Waker::noop()).is_ready());
+    }
+
+    #[test]
     fn unwinding_a_loan_releases_committed_wakes_and_clears_the_scope() {
         let mut state = state();
         let task = Arc::new(Task::default());
@@ -217,8 +226,9 @@ mod tests {
         let mut wait = state.observer_changed();
         assert!(poll(&mut wait, &waker).is_pending());
 
+        let delivery = state.delivery().clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            ObserverWakes::after_loan(|| {
+            delivery.with_loan(|| {
                 state.wake_observers();
                 assert_eq!(task.0.load(Ordering::Relaxed), 0);
                 panic!("loan");
@@ -309,7 +319,7 @@ mod tests {
 
         impl Check {
             fn record(&self) {
-                if self.slot.upgrade().unwrap().0.try_lock().is_ok() {
+                if self.slot.upgrade().unwrap().state.try_lock().is_ok() {
                     self.unlocked.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -437,14 +447,11 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
 
         let worker = std::thread::spawn(move || {
-            // Initialize HELD_STATE before PENDING so thread exit destroys
-            // PENDING first, then drops YukariState while PENDING is gone.
             let mut held = state();
             let observed = held.observer_changed();
             HELD_STATE.with(|slot| {
                 *slot.borrow_mut() = Some(held);
             });
-            ObserverWakes::after_loan(|| {});
             tx.send(observed).unwrap();
             done_rx.recv().unwrap();
         });
@@ -454,7 +461,7 @@ mod tests {
         done_tx.send(()).unwrap();
         worker
             .join()
-            .expect("thread exit must not panic when PENDING is already destroyed");
+            .expect("thread exit must deliver the pending notification");
         assert_eq!(task.0.load(Ordering::Relaxed), 1);
         assert!(poll(&mut observed, Waker::noop()).is_ready());
     }

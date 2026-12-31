@@ -8,7 +8,8 @@ use sakuya_wire_multipath::path_id::PathId;
 use sakuya_wire_v1::transport_error::TransportErrorCode;
 
 use super::{
-    ClientMechanismState, ObserverChanged, ObserverWakes, YukariState, observation::Observations,
+    ClientMechanismState, DeferredWakes, ObserverChanged, ObserverWakes, YukariState,
+    observation::Observations,
 };
 
 /// Why and when a paired logical path was first abandoned.
@@ -89,6 +90,7 @@ pub struct PairedPath<I> {
     path_id: PathId,
     entity: SocketAddr,
     record: Arc<Mutex<Record<I>>>,
+    delivery: DeferredWakes,
 }
 
 impl<I> core::fmt::Debug for PairedPath<I> {
@@ -101,10 +103,11 @@ impl<I> core::fmt::Debug for PairedPath<I> {
 }
 
 impl<I> PairedPath<I> {
-    pub(crate) fn new(path_id: PathId, entity: SocketAddr) -> Self {
+    pub(crate) fn new(path_id: PathId, entity: SocketAddr, delivery: &DeferredWakes) -> Self {
         Self {
             path_id,
             entity,
+            delivery: delivery.clone(),
             record: Arc::new(Mutex::new(Record {
                 snapshot: PairedPathSnapshot {
                     validated_at: None,
@@ -147,7 +150,10 @@ impl<I> PairedPath<I> {
         let snapshot = record.snapshot;
         PairedPathObservation {
             snapshot,
-            changed: snapshot.end.is_none().then(|| record.observers.subscribe()),
+            changed: snapshot
+                .end
+                .is_none()
+                .then(|| record.observers.subscribe(&self.delivery)),
         }
     }
 
@@ -217,11 +223,12 @@ impl<I> YukariState<I> {
         entity: SocketAddr,
     ) -> ObserverWakes {
         let mut wakes = ObserverWakes::default();
+        let delivery = self.delivery().clone();
         if path_id != PathId::ZERO
             && let Some(client) = self.client_mut()
             && let std::collections::btree_map::Entry::Vacant(entry) = client.paths.entry(path_id)
         {
-            entry.insert(PairedPath::new(path_id, entity));
+            entry.insert(PairedPath::new(path_id, entity, &delivery));
             client.tracked_paths.insert(path_id);
             self.collect_observers(&mut wakes);
         }

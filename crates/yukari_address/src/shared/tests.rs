@@ -862,3 +862,5 @@ fn published_visit_keeps_its_version_across_reentrant_changes_and_panic() {
         BTreeMap::from([(a, (Some(b), CandidateKind::Open))])
     );
 }
+
+mod wake_panics;

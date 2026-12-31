@@ -101,7 +101,7 @@ impl<C: MonotonicClock> Forwarder<C> {
 
 impl<C: MonotonicClock> Drop for Forwarder<C> {
     fn drop(&mut self) {
-        self.shared.with(|state| {
+        self.shared.with_on_drop(|state| {
             let key = (self.realm, self.local);
             if state.ports.get(&key).is_some_and(|e| e.id == self.id) {
                 state.ports.remove(&key);

@@ -269,9 +269,11 @@ impl<I> YukariState<I> {
                 .prepayments
                 .can_queue_probe(addresses, req, now, checked_add)
         {
-            entity
-                .pending_probes
-                .push_back(PendingProbe::new(path_id, addresses));
+            entity.pending_probes.push_back(PendingProbe::new(
+                path_id,
+                addresses,
+                &entity.delivery,
+            ));
             self.wake_observers();
         }
         None

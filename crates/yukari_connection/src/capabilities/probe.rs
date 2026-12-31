@@ -258,7 +258,7 @@ where
             }
             return Err(StartEntityProbeError::ClaimAndAdd { source });
         }
-        let path = PairedPath::new(id, probe.addresses().entity());
+        let path = probe.paired_path();
         next.next(|state| {
             // No other charge can intervene during this connection loan.
             let entity = state.entity_mut().expect("claimed entity probe");

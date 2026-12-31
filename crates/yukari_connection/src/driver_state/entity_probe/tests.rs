@@ -377,7 +377,7 @@ fn probe_cancellation_panic_cannot_interrupt_pruning_or_connection_notification(
         let mut state = queued();
         let first = read(&state);
         let second_id = PathId::new(2);
-        let second = PendingProbe::new(second_id, first.addresses());
+        let second = PendingProbe::new(second_id, first.addresses(), state.delivery());
         let other = second.request.clone();
         state.entity_mut().unwrap().pending_probes.push_back(second);
         let mut cancelled = wait(&first);
@@ -461,9 +461,9 @@ fn closing_commits_all_decisions_and_paths_before_notifying_a_probe() {
     for explicit in [false, true] {
         let mut state = queued();
         let first = read(&state);
-        let next = PendingProbe::new(PathId::new(2), first.addresses());
+        let next = PendingProbe::new(PathId::new(2), first.addresses(), state.delivery());
         let other = next.request.clone();
-        let path = PairedPath::new(PathId::new(3), first.addresses().entity());
+        let path = PairedPath::new(PathId::new(3), first.addresses().entity(), state.delivery());
         let entity = state.entity_mut().unwrap();
         entity.pending_probes.push_back(next);
         entity.probe_paths.insert(path.path_id(), path.clone());

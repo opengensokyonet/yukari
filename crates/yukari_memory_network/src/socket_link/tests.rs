@@ -282,3 +282,66 @@ async fn cancelling_the_last_wait_releases_a_task_that_holds_the_network() {
     drop(ended);
     assert!(network.upgrade().is_none(), "the network retained the task");
 }
+
+struct Panics(&'static str);
+
+impl Wake for Panics {
+    fn wake(self: Arc<Self>) {
+        std::panic::panic_any(self.0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_wakes_remaining_watchers_before_resuming_the_first_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let lab = Lab::new().await;
+    let mut first = pin!(lab.link.ended());
+    let mut second = pin!(lab.binding.ended());
+    let mut recv = pin!(lab.link.recv());
+    let (last, events, _) = lab.probe();
+    assert!(poll(first.as_mut(), &Waker::from(Arc::new(Panics("first")))).is_pending());
+    assert!(poll(second.as_mut(), &Waker::from(Arc::new(Panics("second")))).is_pending());
+    assert!(poll(recv.as_mut(), &last).is_pending());
+
+    let panic = catch_unwind(AssertUnwindSafe(|| lab.send())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"first"));
+    events.check(1);
+    assert!(matches!(
+        poll(recv.as_mut(), Waker::noop()),
+        Poll::Ready(Ok(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_socket_with_a_due_hop_isolates_wakes_even_during_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for unwind in [false, true] {
+        let lab = Lab::new().await;
+        let delay = Duration::from_secs(1);
+        lab.delay_send(delay);
+        let (last, events, _) = lab.probe();
+        let mut first = pin!(lab.binding.ended());
+        let mut second = pin!(lab.link.ended());
+        assert!(poll(first.as_mut(), &Waker::from(Arc::new(Panics("wake")))).is_pending());
+        assert!(poll(second.as_mut(), &last).is_pending());
+        tokio::time::advance(delay).await;
+        events.check(0);
+
+        let peer = lab.peer;
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _socket = peer;
+            if unwind {
+                panic!("caller");
+            }
+        }));
+        if unwind {
+            assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"caller"));
+        } else {
+            result.unwrap();
+        }
+        events.check(1);
+        assert_eq!(lab.net.fates().len(), 1);
+    }
+}

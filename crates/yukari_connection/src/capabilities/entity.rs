@@ -163,10 +163,8 @@ where
     /// Check that the connection is still open, inspect the state and
     /// subscribe in the same loan. Poll the returned future outside the loan.
     /// Dropping it cancels only this subscription.
-    /// Driver reactions and direct `lend_connection` calls may wake during
-    /// a loan. The waker must not synchronously reenter this connection.
-    /// Use [`lend_yukari`](super::YukariConnectionExt::lend_yukari) to defer
-    /// application wakes until the outermost loan ends.
+    /// Driver reactions and application loans defer wakes until this
+    /// connection's outer borrow ends.
     pub fn observer_changed(&mut self) -> super::ObserverChanged {
         self.state.observer_changed()
     }

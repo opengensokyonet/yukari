@@ -24,6 +24,7 @@ use sakuya_connection::{
     start::{ConnectionStartOf, PartStarts},
     v1::{
         Choices, CloseCauseOf,
+        application_handles::connection::ConnectionHandleStateOf,
         close::{
             CloseReasonRecord, LocalCloseCause,
             roles_driver::{CloseDisposition, CloseFromAnyNode},
@@ -529,19 +530,22 @@ where
     }
 }
 
-/// Captures [`WakerOf<YukariCloseActor>`] inside [`YukariState`](crate::driver_state::YukariState)
-/// when the connection node starts.
+/// Bind the actor and the connection's deferred notification queue at startup.
 pub struct KeepYukariActorWaker<T, P>(PhantomData<fn() -> (T, P)>);
 
 #[nitori_driver::export_needs(export)]
 impl<T, P> Reaction<NodeStarted<kind::Connection<T, P>>> for KeepYukariActorWaker<T, P>
 where
     T: Choices,
-    P: LogicalPathKeys + PartStarts<T, P> + 'static,
+    P: LogicalPathKeys + PartStarts<T, P> + ConnectionErrorsOf + 'static,
 {
-    type Needs = List![Mut<YukariStateOf<T>>, WakerOf<YukariCloseActor>];
+    type Needs = List![
+        Mut<YukariStateOf<T>>,
+        WakerOf<YukariCloseActor>,
+        Ref<ConnectionHandleStateOf<T, P>>
+    ];
 
-    fn run<I: Pos>(list_pat![state, waker]: View<'_, Self::Needs, I>, (): ()) {
-        state.set_actor_waker(waker);
+    fn run<I: Pos>(list_pat![state, waker, handle]: View<'_, Self::Needs, I>, (): ()) {
+        state.start(waker, handle.deferred_wakes());
     }
 }

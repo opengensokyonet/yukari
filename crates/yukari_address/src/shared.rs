@@ -1,6 +1,9 @@
 //! A shared address table separating read and write capabilities, isolating
 //! multiple observation sources, and providing cancel-safe wait futures.
 
+mod wake_batch;
+
+use self::wake_batch::WakeBatch;
 use core::{
     fmt,
     future::Future,
@@ -345,7 +348,7 @@ impl<L: Link> Clone for SharedAddressWriter<L> {
 
 impl<L: Link> Drop for SharedAddressWriter<L> {
     fn drop(&mut self) {
-        self.shared.update(|state, wakers| {
+        self.shared.update_on_drop(|state, wakers| {
             state.writer_count -= 1;
             if state.writer_count == 0 {
                 state.network_waiters.drain_into(wakers);
@@ -462,7 +465,7 @@ impl<L: Link> SourceRegistration<L> {
 
 impl<L: Link> Drop for SourceRegistration<L> {
     fn drop(&mut self) {
-        self.shared.update(|state, wakers| {
+        self.shared.update_on_drop(|state, wakers| {
             state.clear_source_locked(self.id, true, wakers);
             state.source_count -= 1;
             state.maybe_close_locked(wakers);
@@ -597,12 +600,16 @@ impl<L: Link> SharedAddressInner<L> {
         &self,
         change: impl FnOnce(&mut SharedAddressState<L>, &mut Vec<Waker>) -> R,
     ) -> R {
-        let mut wakers = Vec::new();
-        let result = change(&mut self.lock_state(), &mut wakers);
-        for waker in wakers {
-            waker.wake();
-        }
+        let mut batch = WakeBatch::default();
+        let result = change(&mut self.lock_state(), &mut batch.0);
+        batch.wake();
         result
+    }
+
+    fn update_on_drop(&self, change: impl FnOnce(&mut SharedAddressState<L>, &mut Vec<Waker>)) {
+        let mut batch = WakeBatch::default();
+        change(&mut self.lock_state(), &mut batch.0);
+        // Dropping the batch delivers every wake without propagating panics.
     }
 
     fn replace_addresses(&self, replace: impl FnOnce(&mut SharedAddressState<L>)) {

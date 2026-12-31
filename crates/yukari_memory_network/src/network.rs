@@ -5,6 +5,9 @@ mod route;
 mod topology;
 mod watch;
 
+mod wake_batch;
+
+use self::wake_batch::WakeBatch;
 use core::{net::SocketAddr, time::Duration};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -84,16 +87,23 @@ impl<C: MonotonicClock> Shared<C> {
     /// locks are acquired inside the operation, in that order. All three
     /// locks are released before calling any waker.
     pub(crate) fn with<T>(&self, operation: impl FnOnce(&mut State) -> T) -> T {
-        let (result, notifications) = {
-            let mut state = lock(&self.state);
-            let now = self.now().max(state.now);
-            state.advance(now);
-            let result = operation(&mut state);
-            (result, state.watchers.take_notifications())
-        };
-        for waker in notifications {
-            waker.wake();
-        }
+        let mut batch = WakeBatch::default();
+        let result = self.collect(operation, &mut batch);
+        batch.wake();
+        result
+    }
+
+    pub(crate) fn with_on_drop(&self, operation: impl FnOnce(&mut State)) {
+        let mut batch = WakeBatch::default();
+        self.collect(operation, &mut batch);
+    }
+
+    fn collect<T>(&self, operation: impl FnOnce(&mut State) -> T, batch: &mut WakeBatch) -> T {
+        let mut state = lock(&self.state);
+        let now = self.now().max(state.now);
+        state.advance(now);
+        let result = operation(&mut state);
+        batch.0 = state.watchers.take_notifications();
         result
     }
 }

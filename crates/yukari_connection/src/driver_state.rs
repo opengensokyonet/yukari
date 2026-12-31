@@ -14,6 +14,7 @@ use sakuya_connection::{
     clock::InstantOf,
     kind,
     share::LogicalPathKeys,
+    shared::DeferredWakes,
     start::{ConnectionStartOf, PartStarts},
     v1::Choices,
 };
@@ -78,6 +79,7 @@ pub(crate) struct ClientMechanismState<I> {
 /// Entity-side protocol state active once Yukari is negotiated on a server.
 #[derive(Debug)]
 pub(crate) struct EntityMechanismState<I> {
+    delivery: DeferredWakes,
     pub(crate) max_candidate_addresses: MaxCandidateAddresses,
     pub(crate) publish_table: PublishTable,
     pub(crate) pairing: EntityPairingCore,
@@ -118,7 +120,8 @@ pub(crate) enum MechanismPhase<I> {
 /// signaling queues, and internal wakeups.
 pub struct YukariState<I> {
     pub(crate) phase: MechanismPhase<I>,
-    pub(crate) actor_waker: Option<ComponentWaker>,
+    actor_waker: Option<ComponentWaker>,
+    delivery: Option<DeferredWakes>,
     pub(crate) control_pending: bool,
     pub(crate) pairing_required_close: bool,
     observations: observation::Observations,
@@ -159,10 +162,19 @@ impl<I> Drop for YukariState<I> {
 }
 
 impl<I> YukariState<I> {
+    #[cfg(test)]
     pub(crate) fn new(args: YukariArgs) -> Self {
+        use sakuya_connection::v1::application_handles::connection::ConnectionHandleState;
+        let mut state = Self::unstarted(args);
+        state.delivery = Some(ConnectionHandleState::<(), (), (), ()>::new().deferred_wakes());
+        state
+    }
+
+    fn unstarted(args: YukariArgs) -> Self {
         Self {
             phase: MechanismPhase::Negotiating { args },
             actor_waker: None,
+            delivery: None,
             control_pending: false,
             pairing_required_close: false,
             observations: observation::Observations::default(),
@@ -259,6 +271,7 @@ impl<I> YukariState<I> {
                     }
                     Role::Server => {
                         self.phase = MechanismPhase::Entity(EntityMechanismState {
+                            delivery: self.delivery().clone(),
                             max_candidate_addresses,
                             publish_table: PublishTable::new(max_candidate_addresses),
                             pairing: EntityPairingCore::new(),
@@ -280,8 +293,15 @@ impl<I> YukariState<I> {
         }
     }
 
-    pub(crate) fn set_actor_waker(&mut self, waker: ComponentWaker) {
+    pub(crate) fn start(&mut self, waker: ComponentWaker, delivery: DeferredWakes) {
         self.actor_waker = Some(waker);
+        self.delivery = Some(delivery);
+    }
+
+    fn delivery(&self) -> &DeferredWakes {
+        // Root constructors cannot borrow siblings. NodeStarted binds the
+        // handle queue before negotiation or any application subscription.
+        self.delivery.as_ref().expect("connection node started")
     }
 
     pub(crate) fn fail_local_configuration(&mut self) {
@@ -493,7 +513,7 @@ where
         _: &ArgsOf<L>,
         _: View<'_, List0, I>,
     ) -> Self {
-        Self::new(own.clone())
+        Self::unstarted(own.clone())
     }
 }
 

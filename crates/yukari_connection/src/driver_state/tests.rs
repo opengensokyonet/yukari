@@ -400,7 +400,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
     );
     assert!(entity.entity().unwrap().started_paths.contains(&p1));
     let probe = entity.entity().unwrap().pending_probes[0].request.clone();
-    let path = super::PairedPath::new(p1, entity_addr);
+    let path = probe.paired_path();
     assert!(entity.finish_probe(
         &probe,
         super::EntityProbeOutcome::Started {
@@ -426,7 +426,7 @@ fn baton1_mechanism_state_transitions_and_pruning() {
         path.snapshot().abandoned,
         Some(PathAbandonment::CandidatesExhausted { .. })
     ));
-    let validated = super::PairedPath::new(p2, entity_addr);
+    let validated = super::PairedPath::new(p2, entity_addr, entity.delivery());
     entity
         .entity_mut()
         .unwrap()
