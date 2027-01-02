@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Yukari QUIC NAT traversal extension wire formats: candidate address frames, pair path frames, pairing requests, transport parameters, and error codes"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "QUIC frames, transport parameters and error codes for Yukari NAT traversal"
 
 [dependencies]
 bytes.workspace = true

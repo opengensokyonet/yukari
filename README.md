@@ -4,7 +4,20 @@ The traversal implementation for Open Gensokyo Network, administratively support
 
 Source: [opengensokyonet/yukari](https://github.com/opengensokyonet/yukari).
 
-This repository contains the Yukari NAT traversal packages (`yukari_wire`, `yukari_address`, `yukari_address_discovery`, `yukari_connection`, `yukari_hole_punching`), and three packages for tests only: an in-memory NAT and firewall network simulator (`yukari_memory_network`), programs for testing on real UDP (`yukari_udp_network`) and what the integration tests share (`yukari_test_support`). The APIs are experimental and can change.
+**Early preview `0.1.0-alpha.1`** · Use Rust `nightly-2026-12-22`. The APIs may change.
+
+The crates.io release includes five NAT traversal libraries. Add the ones you need to your `Cargo.toml`.
+
+```toml
+[dependencies]
+yukari_wire = "0.1.0-alpha.1"
+yukari_address = "0.1.0-alpha.1"
+yukari_address_discovery = "0.1.0-alpha.1"
+yukari_connection = "0.1.0-alpha.1"
+yukari_hole_punching = "0.1.0-alpha.1"
+```
+
+Three test packages stay unpublished. `yukari_memory_network` simulates NATs and firewalls, `yukari_udp_network` runs field tests over UDP, and `yukari_test_support` provides shared integration test fixtures.
 
 ## Layout
 
@@ -68,9 +81,9 @@ The in-memory test runs both peers behind independent NATs. To also run the real
 
 ## Development
 
-Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-12-22` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. The checks need Python 3.11 or later. Packages remain unpublished (`publish = false`). `nitori_crypto_aws_lc` also needs a C compiler and CMake.
+Install [rustup](https://rustup.rs/). The repository pins `nightly-2026-12-22` with rustfmt and Clippy in `rust-toolchain.toml`. Run commands from the repository root so rustup selects this toolchain. The checks need Python 3.11 or later. `nitori_crypto_aws_lc` also needs a C compiler and CMake.
 
-SNAFU is pinned to commit `e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520` in the public [Open Gensokyo Network fork](https://github.com/opengensokyonet/snafu), pending [upstream PR #565](https://github.com/shepmaster/snafu/pull/565). The kasen, nitori and sakuya packages are Git dependencies pinned to a commit. Cargo fetches them automatically; no sibling checkout is needed.
+Cargo fetches the kasen, nitori and sakuya libraries from crates.io, including `nitori_snafu` under the name `snafu`. Only three test dependencies come from a pinned [sakuya](https://github.com/opengensokyonet/sakuya) Git revision. Cargo fetches `sakuya_test_support`, `sakuya_v1_test_client` and `sakuya_v1_test_server` automatically.
 
 From the repository root:
 

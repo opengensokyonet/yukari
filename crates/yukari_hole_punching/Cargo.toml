@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+exclude = ["/tests/"]
 description = "Client and entity hole punching over multipath QUIC"
 
 [dependencies]

@@ -53,9 +53,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -114,9 +114,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "futures-core"
@@ -205,8 +205,9 @@ dependencies = [
 
 [[package]]
 name = "kasen_handshake"
-version = "0.1.0-alpha.1"
-source = "git+https://github.com/opengensokyonet/kasen?rev=3b02efe5aba596fe7be5ccb5a34f9bb693a74703#3b02efe5aba596fe7be5ccb5a34f9bb693a74703"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a04f17f693f1775f1f85e738ea0972463c9288a1341b1e141488b494d6c7e54"
 dependencies = [
  "bytes",
  "hashbrown",
@@ -296,8 +297,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_buffer"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efcfc8c39ba22ac7e1933a1f075affc57f03a7da4dfd8d45bfae40345fb532e0"
 dependencies = [
  "bytes",
  "nitori_bytes",
@@ -306,8 +308,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_bytes"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98e37c8d39f467c597015953664ab095837f11ada1c5836c20b7356d66b35340"
 dependencies = [
  "bytes",
  "nitori_snafu",
@@ -315,8 +318,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71c1d87bd0c7ea61d02010105dfe6f36f6882bc1d409a4426d9825263feea390"
 dependencies = [
  "bytes",
  "futures-core",
@@ -327,8 +331,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_call_macros"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29b40d1b15bb1fdcd12c8f7283ac55af3036bec5bffe0b2de0dcbdbacf16f553"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -337,13 +342,15 @@ dependencies = [
 
 [[package]]
 name = "nitori_clock"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98a40f92758541d08e69d2859dbc60334e5e53e30345639953075e3c8083b642"
 
 [[package]]
 name = "nitori_clock_tokio"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0a73070204d51c191063a7ccf1e44abbd7606611915bcfeb5c601e4630a6655"
 dependencies = [
  "nitori_clock",
  "tokio",
@@ -351,8 +358,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_codec"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5cf4fa159d9333d4aedc096dde2cfff5d6b08a34ad00156e8d8e00e504eaae9"
 dependencies = [
  "bytes",
  "nitori_call",
@@ -364,8 +372,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_crypto"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90cdb497581631131cada8e230b0d9dc560e8e2979e27a09528746ce63ccebff"
 dependencies = [
  "nitori_snafu",
  "smallvec",
@@ -374,8 +383,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_crypto_aws_lc"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7e50c7faea6cb4fd28c720ce07c9bb22798f7e56c8464c1e09c99847aa1a66"
 dependencies = [
  "aws-lc-rs",
  "nitori_crypto",
@@ -385,8 +395,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_driver"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30bbecb4a926040e3ce969abacb2a69592ec5184fde7e03650f1e91503a8aa05"
 dependencies = [
  "futures-util",
  "nitori_call",
@@ -399,8 +410,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_driver_macros"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "882575473b0b3617ec5a309f4bbace161ce886ddd040e6c6b24d68f62dce97e6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -409,8 +421,9 @@ dependencies = [
 
 [[package]]
 name = "nitori_driver_timer"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e83f697f57b34b0f4aaa32239e688ae0b204e24be4d7e26e387c8c1accce086"
 dependencies = [
  "nitori_call",
  "nitori_clock",
@@ -419,18 +432,21 @@ dependencies = [
 
 [[package]]
 name = "nitori_hetero"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26ae607b24f02773e879d6233f5dccf9a523f07ef5a84edbc6e8ad7682aea810"
 
 [[package]]
 name = "nitori_id"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08b193017e2e33804f2dbbd33409840d13d13c1320f35fbf2be42168408a42f4"
 
 [[package]]
 name = "nitori_io"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25289acc58d9906a4c5f5b102751b40991cbe763df982baba2de62ba46476de9"
 dependencies = [
  "bytes",
  "futures-io",
@@ -462,13 +478,15 @@ dependencies = [
 
 [[package]]
 name = "nitori_sync"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a44a4671af7b680aa2d7d79043c10f2d62c6e841d40fdc69ff2a6356486ed59f"
 
 [[package]]
 name = "nitori_tlv"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/opengensokyonet/nitori?rev=7c26edf1c73f7e51e76099c9cf94ae4915961419#7c26edf1c73f7e51e76099c9cf94ae4915961419"
+version = "0.1.0-alpha.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0db9a73064031498ffdceb1b0f8d1d4bbc44de6275f8777b01e6b40e7c81e89c"
 dependencies = [
  "nitori_call",
  "nitori_codec",
@@ -619,8 +637,9 @@ dependencies = [
 
 [[package]]
 name = "sakuya_connection"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea811ff5d142cf13fb3e0fa5bcb323e2d3aea9da0a6e551ed959d80c456de1db"
 dependencies = [
  "bytes",
  "futures-util",
@@ -635,6 +654,7 @@ dependencies = [
  "nitori_driver_timer",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "sakuya_datagram_routing_v1",
  "sakuya_link",
@@ -648,18 +668,19 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_v1",
  "smallvec",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_connection_address_discovery"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43e75e559b40d5c9a7a168e1eee1ee5c80affecc0fbb0c67e711c9279f8deebd"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_driver",
  "nitori_hetero",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_link",
  "sakuya_recovery_v1",
@@ -668,43 +689,45 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_address_discovery",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_connection_handshake"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b42faa8656afafafc5fc1f58582849ff78b884d7bcd77d4ef458775b381bd9"
 dependencies = [
  "bytes",
  "kasen_handshake",
  "nitori_call",
  "nitori_crypto",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_link",
  "sakuya_packet_protection_v1",
  "sakuya_stream_v1",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_connection_keep_alive"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90e34b1c726c61dede8527143b0a1e930524a5c4a38e804e0e7586dddc75533a"
 dependencies = [
  "nitori_driver",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_stream_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_connection_multipath"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caef7a0116963d4bb52ea2ba41f02125e0d4b1c9b7542a32d8144518ccef0a64"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -713,6 +736,7 @@ dependencies = [
  "nitori_driver",
  "nitori_driver_timer",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_link",
  "sakuya_packet_protection_multipath",
@@ -723,19 +747,20 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_connection_version_negotiation"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "467678062805427400463e137460808a8f6a689c75201a8eb3fc483edc866d95"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_driver",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_packet_protection_v1",
  "sakuya_stream_sets",
@@ -744,29 +769,30 @@ dependencies = [
  "sakuya_wire_v1",
  "sakuya_wire_version_negotiation",
  "smallvec",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_datagram_routing_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7a687009b56f7f101ca3d5aa3f6c3855436fcf6e7e7f41809e4509cf72ff06d"
 dependencies = [
  "hashbrown",
  "loom",
  "nitori_id",
+ "nitori_snafu",
  "sakuya_link",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
  "smallvec",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_endpoint_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be814cc4be3a5af4fd7181f9e8830f4aa847a6f690197ba0bdb5adea5a9794a2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -777,6 +803,7 @@ dependencies = [
  "nitori_crypto",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "sakuya_connection",
  "sakuya_connection_handshake",
@@ -792,14 +819,14 @@ dependencies = [
  "sakuya_wire_v1",
  "sakuya_wire_version_negotiation",
  "smallvec",
- "snafu",
  "time",
 ]
 
 [[package]]
 name = "sakuya_link"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e84cd6eee157a02807f15e1a347f5dd6ead25875fa4ed6dfb7ff5e20ce525ff"
 dependencies = [
  "bytes",
  "nitori_bytes",
@@ -809,8 +836,9 @@ dependencies = [
 
 [[package]]
 name = "sakuya_packet_protection_multipath"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f665be27b7f3945a2698107e483a78a907002be27073bc3f99ca98a761454e"
 dependencies = [
  "kasen_handshake",
  "nitori_crypto",
@@ -821,20 +849,22 @@ dependencies = [
 
 [[package]]
 name = "sakuya_packet_protection_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9540106780e721d12300dbc8f85fdeb364dd7a858ec485407f892cb6cca51780"
 dependencies = [
  "kasen_handshake",
  "nitori_crypto",
+ "nitori_snafu",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_receive_buffer_paged"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e8f30fa058b718ec5d2d905d2cfda9bcc82a48e6b2febaa9f5274e7453fc82b"
 dependencies = [
  "bytes",
  "nitori_buffer",
@@ -844,19 +874,21 @@ dependencies = [
 
 [[package]]
 name = "sakuya_recovery_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02f2c20236ddde89518bb9d33612d857f2e5f43a83da07495a473848c6330bd4"
 dependencies = [
+ "nitori_snafu",
  "sakuya_link",
  "sakuya_wire_v1",
  "smallvec",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_stream_receive_buffer_fragmented"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5791539fb1f525b8b38f4a7702ab2dc559d72d4cedbd38afb11bb00d4ff127"
 dependencies = [
  "bytes",
  "sakuya_stream_v1",
@@ -867,41 +899,44 @@ dependencies = [
 
 [[package]]
 name = "sakuya_stream_sets"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e47ee090e52c3253495ed597e6263b22b077f6a837547e75634d0c836b48280"
 dependencies = [
  "bytes",
+ "nitori_snafu",
  "sakuya_stream_v1",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_stream_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02a74d757715ac09cbd6a15a97aa9670d7aa7a891608db2e11c4c816dc23148c"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_test_support"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=e2bdf3fbede69804872e257e98e38aabd508e051#e2bdf3fbede69804872e257e98e38aabd508e051"
 dependencies = [
  "bytes",
  "kasen_handshake",
  "nitori_clock",
  "nitori_crypto",
  "nitori_crypto_aws_lc",
+ "nitori_snafu",
  "nitori_sync",
  "rustls-pki-types",
  "sakuya_connection",
@@ -910,44 +945,46 @@ dependencies = [
  "sakuya_recovery_v1",
  "sakuya_stream_v1",
  "sakuya_wire_v1",
- "snafu",
  "time",
 ]
 
 [[package]]
 name = "sakuya_udp_macos"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea5f784c52c0fb4c3bd4fb0a0a4353720d217727e0ecb09492ae9d55d82b84f"
 dependencies = [
+ "nitori_snafu",
  "nix",
  "rustix",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_udp_tokio"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec60c4241c2f5ad8090fb2852c2fa894617103197b494319cc77489019a212ce"
 dependencies = [
  "futures-util",
  "nitori_buffer",
  "nitori_clock",
+ "nitori_snafu",
  "nix",
  "rustix",
  "sakuya_link",
  "sakuya_udp_macos",
  "sakuya_udp_windows",
- "snafu",
  "socket2",
  "tokio",
 ]
 
 [[package]]
 name = "sakuya_udp_windows"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8827c3c488100a2ee5f35978c13799882cd061bdda4291baecd901c4ff6f99e"
 dependencies = [
- "snafu",
+ "nitori_snafu",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -955,7 +992,7 @@ dependencies = [
 [[package]]
 name = "sakuya_v1_test_client"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=e2bdf3fbede69804872e257e98e38aabd508e051#e2bdf3fbede69804872e257e98e38aabd508e051"
 dependencies = [
  "bytes",
  "nitori_driver",
@@ -973,7 +1010,7 @@ dependencies = [
 [[package]]
 name = "sakuya_v1_test_compositions"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=e2bdf3fbede69804872e257e98e38aabd508e051#e2bdf3fbede69804872e257e98e38aabd508e051"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -994,7 +1031,7 @@ dependencies = [
 [[package]]
 name = "sakuya_v1_test_server"
 version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+source = "git+https://github.com/opengensokyonet/sakuya?rev=e2bdf3fbede69804872e257e98e38aabd508e051#e2bdf3fbede69804872e257e98e38aabd508e051"
 dependencies = [
  "bytes",
  "nitori_driver",
@@ -1011,84 +1048,90 @@ dependencies = [
 
 [[package]]
 name = "sakuya_var_int"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f58299850e7025f3ee0d05f6aa350a409df794faf4f0151637f61b97389c69b"
 dependencies = [
  "bytes",
  "nitori_call",
  "nitori_codec",
  "nitori_io",
+ "nitori_snafu",
  "nitori_tlv",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_wire"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc56dcbcccacf976375810b16ac91a837edcebc3f02a7382374e196ac756517a"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_hetero",
  "nitori_io",
- "snafu",
+ "nitori_snafu",
 ]
 
 [[package]]
 name = "sakuya_wire_address_discovery"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0fed29cf46b09ee46b706798b04089441410229620226d3b51c5f4005d2ebab"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_wire_multipath"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "695b38487df42e20da77b8e6cac7c9b9d517bb9a15be8b1de0078777028f8c37"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
 name = "sakuya_wire_v1"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c27758b6183d9772c06309f543a93ce1ac82c62f3d8e3182d5619764bb27be27"
 dependencies = [
  "bytes",
  "either",
  "nitori_bytes",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
- "snafu",
  "subtle",
 ]
 
 [[package]]
 name = "sakuya_wire_version_negotiation"
-version = "0.0.0"
-source = "git+https://github.com/opengensokyonet/sakuya?rev=67e54f6c37c7209e080f8b132264ba3026b8d2bb#67e54f6c37c7209e080f8b132264ba3026b8d2bb"
+version = "0.1.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5dfdbb6de9eb3eeabb7de8915f98b66f14ad8279077b4453db22a5b8ccbb103e"
 dependencies = [
  "bytes",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
@@ -1114,7 +1157,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1155,25 +1198,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
-name = "snafu"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "snafu-derive",
-]
-
-[[package]]
-name = "snafu-derive"
-version = "0.9.2"
-source = "git+https://github.com/opengensokyonet/snafu?rev=e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520#e3b2dea3866df6cb7e7f6df4d1fcfbfec01d2520"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1202,9 +1226,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.14"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1262,7 +1286,7 @@ checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1442,28 +1466,28 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "yukari_address"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "sakuya_link",
 ]
 
 [[package]]
 name = "yukari_address_discovery"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "nitori_hetero",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_connection_address_discovery",
  "sakuya_link",
  "sakuya_stream_v1",
- "snafu",
  "tokio",
  "yukari_address",
 ]
 
 [[package]]
 name = "yukari_connection"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -1476,6 +1500,7 @@ dependencies = [
  "nitori_driver_timer",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "sakuya_connection",
  "sakuya_connection_multipath",
@@ -1489,7 +1514,6 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
  "tokio",
  "yukari_address",
  "yukari_test_support",
@@ -1498,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "yukari_hole_punching"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "kasen_handshake",
@@ -1508,6 +1532,7 @@ dependencies = [
  "nitori_crypto_aws_lc",
  "nitori_driver",
  "nitori_hetero",
+ "nitori_snafu",
  "nitori_sync",
  "sakuya_connection",
  "sakuya_connection_multipath",
@@ -1520,7 +1545,6 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
  "tokio",
  "yukari_address",
  "yukari_connection",
@@ -1541,6 +1565,7 @@ dependencies = [
  "nitori_driver",
  "nitori_hetero",
  "nitori_io",
+ "nitori_snafu",
  "nitori_sync",
  "sakuya_connection",
  "sakuya_connection_handshake",
@@ -1557,7 +1582,6 @@ dependencies = [
  "sakuya_wire",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
  "tokio",
  "yukari_address",
  "yukari_connection",
@@ -1601,6 +1625,7 @@ dependencies = [
  "nitori_crypto_aws_lc",
  "nitori_driver",
  "nitori_hetero",
+ "nitori_snafu",
  "sakuya_connection",
  "sakuya_connection_address_discovery",
  "sakuya_connection_keep_alive",
@@ -1617,7 +1642,6 @@ dependencies = [
  "sakuya_wire_address_discovery",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
  "tokio",
  "yukari_address",
  "yukari_address_discovery",
@@ -1629,16 +1653,16 @@ dependencies = [
 
 [[package]]
 name = "yukari_wire"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "nitori_bytes",
  "nitori_io",
+ "nitori_snafu",
  "sakuya_var_int",
  "sakuya_wire",
  "sakuya_wire_multipath",
  "sakuya_wire_v1",
- "snafu",
 ]
 
 [[package]]
