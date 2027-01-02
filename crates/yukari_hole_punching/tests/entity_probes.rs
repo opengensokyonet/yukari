@@ -4,6 +4,7 @@
 #![feature(impl_trait_in_assoc_type)]
 #![recursion_limit = "1024"]
 
+/// Shared fixtures and cancellation tests for probes sent by the entity.
 pub mod orchestrators {
     #[macro_use]
     pub mod fixtures;

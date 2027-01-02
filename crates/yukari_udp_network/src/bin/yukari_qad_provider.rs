@@ -1,5 +1,6 @@
+//! Reports observed addresses over QUIC for UDP hole punching tests.
+
 #![recursion_limit = "1024"]
-#![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod stop;

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Runs a [`Forwarder`] on one UDP socket, for tests only.
 
 use std::{

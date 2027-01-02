@@ -1,5 +1,6 @@
+//! Runs the accepting side of a UDP hole punching test.
+
 #![recursion_limit = "1024"]
-#![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod stop;

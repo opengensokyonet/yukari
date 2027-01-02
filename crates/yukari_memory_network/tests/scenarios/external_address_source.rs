@@ -16,9 +16,9 @@ use nitori_clock_tokio::TokioClock;
 use tokio::time::Instant;
 use yukari_address::{ExternalAddressChange, ExternalAddressSource};
 use yukari_memory_network::{
-    AddressRemovedError, AddressVersionMismatchError, BindingEndedError, DatagramOutcome,
-    DropCause, ExternalAddressError, ExternalAddressWatchError, FilteringBehavior, GatewayBehavior,
-    IpVersion, MappingBehavior, PortAssignment, RealmAddress, SocketExternalAddressSource,
+    AddressRemovedError, BindingEndedError, DatagramOutcome, DropCause, ExternalAddressError,
+    ExternalAddressWatchError, FilteringBehavior, GatewayBehavior, IpVersion, MappingBehavior,
+    PortAssignment, RealmAddress, SocketExternalAddressSource,
 };
 
 use crate::{common::*, scenarios::steps::*};
@@ -416,15 +416,11 @@ async fn an_observer_of_another_ip_version_is_refused() {
         .external_address_source(observer)
         .err()
         .expect("another version");
-    assert_eq!(
-        refused,
-        ExternalAddressWatchError::ObserverVersionMismatch {
-            source: AddressVersionMismatchError {
-                address: observer.ip(),
-                realm_version: IpVersion::V4
-            }
-        }
-    );
+    let ExternalAddressWatchError::ObserverVersionMismatch { source } = refused else {
+        panic!("unexpected observer error: {refused:?}");
+    };
+    assert_eq!(source.address(), observer.ip());
+    assert_eq!(source.realm_version(), IpVersion::V4);
 }
 
 #[tokio::test(start_paused = true)]

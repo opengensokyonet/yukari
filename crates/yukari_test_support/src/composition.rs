@@ -47,8 +47,10 @@ use yukari_connection::{
 };
 use yukari_wire::transport_parameter::MaxCandidateAddresses;
 
+/// Endpoint choices with two in-memory link slots and a Tokio clock.
 pub struct InMemory;
 
+/// Single-threaded synchronization for the endpoint and its token store.
 pub type InMemorySynchronization =
     sakuya_endpoint_v1::synchronization::RefCellEndpointSynchronization<RandomState>;
 
@@ -69,8 +71,12 @@ impl EndpointChoices for InMemory {
     type Synchronization = InMemorySynchronization;
 }
 
+/// Generates eight-byte connection IDs from a counter shared by all clones.
 #[derive(Clone)]
-pub struct CountingConnectionIds(pub Arc<AtomicU64>);
+pub struct CountingConnectionIds(
+    /// The next ID to issue, encoded in network byte order on the wire.
+    pub Arc<AtomicU64>,
+);
 
 impl ConnectionIdGenerator for CountingConnectionIds {
     type Config = Self;
@@ -92,8 +98,12 @@ impl ConnectionIdGenerator for CountingConnectionIds {
     }
 }
 
+/// An application close sent by a test peer.
 #[derive(Debug, PartialEq, Eq)]
-pub struct AppClose(pub u32);
+pub struct AppClose(
+    /// The application error code.
+    pub u32,
+);
 
 impl fmt::Display for AppClose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -109,6 +119,7 @@ impl v1::close::ApplicationClose for AppClose {
     }
 }
 
+/// Handshake, application close and multipath choices shared by both peers.
 pub struct Host;
 sakuya_test_support::handshake_types!(Host, server crate::host::ServerHandshake, client crate::host::ClientHandshake);
 
@@ -118,30 +129,41 @@ impl<T: v1::state_choices::StateMakerChoices> v1::common_choices::CommonHostChoi
 impl<T: v1::state_choices::StateMakerChoices> v1::state_choices::StateHostChoices<T> for Host {}
 impl MultipathChoices for Host {}
 
+/// Server connection settings with an issuer for address validation tokens.
 pub type ServerChoices = ServerConnectionChoices<InMemory, Host, AeadNewTokenIssuer<AwsLcBackend>>;
+/// Client connection settings that let the handshake continue after Retry.
 pub type ClientChoices = ClientConnectionChoices<InMemory, Host, ClientTokens, ContinueOnRetry>;
+/// Connection parts in the order expected by the configuration lists.
 pub type Parts = List![v1::Part, mp::Part, YukariPart];
+/// Endpoint parts that pass the multipath and Yukari settings to each connection.
 pub type EndpointParts = List![
     v1::Part,
     PassThroughPart<mp::Part>,
     PassThroughPart<YukariPart>,
 ];
 
+/// Server implementation of the shared connection parts.
 pub struct ServerComposition;
+/// Client implementation of the shared connection parts.
 pub struct ClientComposition;
 
+/// Accepts test connections and validates address tokens.
 pub type Server =
     AcceptingServer<ServerComposition, EndpointParts, AeadAddressTokens<AwsLcBackend>>;
+/// Client address token store keyed by server target.
 pub type ClientTokens = BoundedAddressTokenStore<ServerTarget, InMemorySynchronization>;
+/// Opens test connections using the client's stored address tokens.
 pub type Client = ConnectingClient<ClientComposition, EndpointParts, ClientTokens, ContinueOnRetry>;
 
 sakuya_connection::composition!(impl for ServerComposition: server ServerChoices, [v1::Part, mp::Part, yukari_connection::Part]);
 sakuya_connection::composition!(impl for ClientComposition: client ClientChoices, [v1::Part, mp::Part, yukari_connection::Part]);
 
+/// Recommended loss detection thresholds for a one-millisecond timer granularity.
 pub fn thresholds() -> LossThresholds {
     LossThresholds::recommended(Duration::from_millis(1)).unwrap()
 }
 
+/// Configures one path at a time, with a path budget only when multipath is enabled.
 pub fn multipath_args(enabled: bool) -> MultipathConnectionArgs {
     MultipathConnectionArgs {
         budget: enabled.then(|| PathBudget::new(NonZeroU64::new(4).unwrap(), None).unwrap()),
@@ -149,10 +171,12 @@ pub fn multipath_args(enabled: bool) -> MultipathConnectionArgs {
     }
 }
 
+/// Encodes the candidate address limit as a transport parameter.
 pub fn max_candidates(limit: u32) -> MaxCandidateAddresses {
     MaxCandidateAddresses::new(VarInt::from_u32(limit)).unwrap()
 }
 
+/// Client settings with the given candidate limit and standard probe quota.
 pub fn standard_client_yukari(limit: u32) -> YukariArgs {
     YukariArgs::client(
         max_candidates(limit),
@@ -161,10 +185,12 @@ pub fn standard_client_yukari(limit: u32) -> YukariArgs {
     )
 }
 
+/// Entity settings with the standard probe quota and default address filter.
 pub fn standard_entity_yukari() -> YukariArgs {
     YukariArgs::entity(ProbeQuotaConfig::standard(), AddressFilterPolicy::default())
 }
 
+/// Configures an in-memory endpoint whose first connection ID is `counter_seed`.
 pub fn endpoint_config(counter_seed: u64) -> EndpointConfig<InMemory> {
     EndpointConfig {
         clock: TokioClock,
@@ -183,6 +209,7 @@ pub fn endpoint_config(counter_seed: u64) -> EndpointConfig<InMemory> {
     }
 }
 
+/// Creates an address token service with a fresh key for each call.
 pub fn aead_tokens() -> AeadAddressTokens<AwsLcBackend> {
     AeadAddressTokens::new(
         AwsLcBackend,
@@ -193,6 +220,7 @@ pub fn aead_tokens() -> AeadAddressTokens<AwsLcBackend> {
     .unwrap()
 }
 
+/// Runs a test on a local Tokio task set with time initially paused.
 pub fn run(test: impl Future<Output = ()>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -202,10 +230,12 @@ pub fn run(test: impl Future<Output = ()>) {
     tokio::task::LocalSet::new().block_on(&runtime, test);
 }
 
+/// Parses a socket address, failing the test if the literal is invalid.
 pub fn addr(s: &str) -> SocketAddr {
     s.parse().expect("valid socket address")
 }
 
+/// The server name covered by the test certificate for `example.com`.
 pub fn target() -> ServerTarget {
     ServerTarget::from_host_name("example.com").unwrap()
 }

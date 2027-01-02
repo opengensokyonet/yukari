@@ -18,9 +18,6 @@
 //! - [`capabilities`]: symmetric atomic capabilities for inspecting and driving Yukari state;
 //! - [`error`]: connection-level protocol errors for the Yukari extension.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 extern crate self as yukari_connection;
 
 pub mod candidate_table;

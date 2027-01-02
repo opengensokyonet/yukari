@@ -41,3 +41,6 @@ yukari_test_support.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
 yukari_memory_network.workspace = true
+
+[lints]
+workspace = true

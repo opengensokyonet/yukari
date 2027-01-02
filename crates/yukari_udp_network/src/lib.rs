@@ -26,8 +26,6 @@
 
 #![feature(impl_trait_in_assoc_type)]
 #![recursion_limit = "1024"]
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 pub mod forwarder;
 pub mod registration;

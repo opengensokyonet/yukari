@@ -7,8 +7,6 @@
 //! [the address driver](yukari_address::driver::drive_external_address_source).
 //! A mapping seen by this provider may differ for another destination.
 #![feature(impl_trait_in_assoc_type)]
-#![warn(missing_docs)]
-#![forbid(unsafe_code)]
 
 use nitori_hetero::sum::Sum;
 use sakuya_connection_address_discovery::{ReadObservedAddresses, WatchObservedAddresses};

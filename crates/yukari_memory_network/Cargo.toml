@@ -41,3 +41,6 @@ yukari_connection.workspace = true
 yukari_hole_punching.workspace = true
 yukari_test_support.workspace = true
 yukari_wire.workspace = true
+
+[lints]
+workspace = true

@@ -289,6 +289,7 @@ pub mod decls {
     pub use crate::driver_tree::rogue_part::RogueDriverPart;
 }
 
+/// Adds the test server's rogue driver part to a connection composition.
 #[macro_export]
 macro_rules! __rogue_part_entry {
     ([$($next:tt)+] [$($state:tt)*]) => {

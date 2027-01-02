@@ -17,3 +17,6 @@ yukari_address.workspace = true
 [dev-dependencies]
 sakuya_connection.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -36,3 +36,6 @@ sakuya_test_support = { workspace = true, features = ["driving"] }
 sakuya_wire.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 yukari_test_support.workspace = true
+
+[lints]
+workspace = true

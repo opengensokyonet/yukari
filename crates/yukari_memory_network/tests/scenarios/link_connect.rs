@@ -1,6 +1,6 @@
 //! How a binding sets up links on request, and how the two ways meet.
 
-use yukari_memory_network::{AddressVersionMismatchError, IpVersion, SocketLinkConnectError};
+use yukari_memory_network::{IpVersion, SocketLinkConnectError};
 
 use crate::{common::*, scenarios::steps::*};
 
@@ -104,15 +104,11 @@ async fn a_peer_of_another_ip_version_is_refused() {
     let client = link_binding(&lab, lab.internet, "198.51.100.1:1000");
     let peer = addr("[2001:db8::1]:1000");
     let refused = client.connect(peer).await.expect_err("another version");
-    assert_eq!(
-        refused,
-        SocketLinkConnectError::VersionMismatch {
-            source: AddressVersionMismatchError {
-                address: peer.ip(),
-                realm_version: IpVersion::V4
-            }
-        }
-    );
+    let SocketLinkConnectError::VersionMismatch { source } = refused else {
+        panic!("unexpected connect error: {refused:?}");
+    };
+    assert_eq!(source.address(), peer.ip());
+    assert_eq!(source.realm_version(), IpVersion::V4);
 }
 
 #[tokio::test(start_paused = true)]

@@ -14,8 +14,6 @@
 //!   `REQUEST_PAIRING` (`0x0a..=0x0b`); slot `0x07` is left unclaimed;
 //! - [`Part`][]: composes into `sakuya_wire_v1`'s frame sets and transport
 //!   parameter lists.
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 use core::ops::RangeInclusive;
 

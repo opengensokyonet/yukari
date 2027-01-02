@@ -17,9 +17,6 @@
 //! also use [`orchestrator::ClientOrchestrator`] for synchronous decisions
 //! and perform the resulting operations itself.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 pub mod external_driver;
 pub mod orchestrator;
 pub mod policy;

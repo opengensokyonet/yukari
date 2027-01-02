@@ -22,9 +22,6 @@
 //! - [`driver`]: a host-spawned driver future feeding an
 //!   [`ExternalAddressSource`] into a [`shared::SourceRegistration`].
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
-
 use core::{fmt, future::Future};
 
 use sakuya_link::Link;

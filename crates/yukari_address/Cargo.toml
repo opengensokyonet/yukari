@@ -8,3 +8,6 @@ description = "Where a link's local end is seen from outside: the source of exte
 
 [dependencies]
 sakuya_link.workspace = true
+
+[lints]
+workspace = true

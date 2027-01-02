@@ -58,17 +58,24 @@ use tokio::{
 };
 
 type Tokens = AeadAddressTokens<AwsLcBackend>;
+
+/// Admitted connections whose Initial packet has arrived.
 pub type Incoming<E> = mpsc::Receiver<ReadyInput<E, Tokens>>;
 
+/// A listening endpoint and the tasks and queue that serve new connections.
 pub struct Listening<E: EndpointChoices>
 where
     Tokens: AddressTokens<PeerOf<E>>,
 {
+    /// The endpoint to attach accepting bindings to.
     pub endpoint: Endpoint<E>,
+    /// Connections ready for the test to start.
     pub incoming: Incoming<E>,
+    /// The local task running admission, Retry and version negotiation.
     pub service: JoinHandle<()>,
 }
 
+/// Starts a server that waits up to `deadline` for each admitted connection's Initial.
 pub fn server<E>(
     config: EndpointConfig<E>,
     tokens: Tokens,
@@ -145,6 +152,7 @@ where
     }
 }
 
+/// Builds a client endpoint with the queue for unmatched packets paused.
 pub fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
     config: EndpointConfig<E>,
 ) -> Endpoint<E> {
@@ -153,6 +161,7 @@ pub fn client<E: EndpointChoices<Unmatched = QueuedReceiver<E>>>(
     Endpoint::<E>::new(config, RoutingConfig::default(), queues.receiver).unwrap()
 }
 
+/// Pairs a started connection with its handshake and shares it with the local driver.
 pub fn share<C: HandshakeConnection>(
     started: Started<C>,
     handshake: impl TestHandshake<C>,
@@ -162,6 +171,7 @@ pub fn share<C: HandshakeConnection>(
     })
 }
 
+/// Runs a driver on the local task set and discards its result.
 pub fn spawn(driver: impl Future + 'static) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         let _ = driver.await;

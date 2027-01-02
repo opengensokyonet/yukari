@@ -35,17 +35,42 @@ impl IpVersion {
     }
 }
 
-/// An IP address is of another IP version than the realm it is used in: the
-/// addresses of a realm, and the ones its sockets send to, look at or take
-/// as peers, are all of its version. The one rule is checked wherever an
-/// address meets a realm.
+/// The IP version of the rejected [address](Self::address) always differs
+/// from the [realm's version](Self::realm_version). This applies to addresses
+/// assigned to the realm and to peers, destinations and observers of its sockets.
+///
+/// Both values are read-only.
+///
+/// ```compile_fail,E0616
+/// fn change_address(error: &mut yukari_memory_network::AddressVersionMismatchError) {
+///     error.address = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn change_version(error: &mut yukari_memory_network::AddressVersionMismatchError) {
+///     error.realm_version = yukari_memory_network::IpVersion::V4;
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Snafu)]
 #[snafu(display("{address} is not {realm_version:?}"))]
 pub struct AddressVersionMismatchError {
-    /// The address given.
-    pub address: IpAddr,
-    /// The version of the realm.
-    pub realm_version: IpVersion,
+    address: IpAddr,
+    realm_version: IpVersion,
+}
+
+impl AddressVersionMismatchError {
+    /// The address rejected by the realm.
+    #[must_use]
+    pub const fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    /// The IP version required by the realm.
+    #[must_use]
+    pub const fn realm_version(&self) -> IpVersion {
+        self.realm_version
+    }
 }
 
 /// A realm of a network: one IP version, and addresses that reach one

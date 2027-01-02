@@ -34,33 +34,47 @@ pub use yukari_test_support::composition::{
     target, thresholds,
 };
 
+/// Time allowed for one asynchronous test step.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+/// Maximum idle time advertised by the test endpoints.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// An empty address source that counts reads and waits across all clones.
 #[derive(Clone, Default)]
 pub struct CountingAddressStub {
+    /// Reads of the local network epoch.
     pub network_epoch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Waits for a local network change.
     pub wait_network_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Reads of the external address observation version.
     pub observation_version_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Requests to visit observed external addresses.
     pub visit_external_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Waits for a change in external addresses.
     pub wait_external_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Reads of the published candidate version.
     pub published_version_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Requests to visit published candidates.
     pub visit_published_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Waits for a change in published candidates.
     pub wait_published_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CountingAddressStub {
+    /// Counts waits across all three change sources.
     pub fn total_wait_calls(&self) -> usize {
         self.wait_network_calls.load(Ordering::SeqCst)
             + self.wait_external_calls.load(Ordering::SeqCst)
             + self.wait_published_calls.load(Ordering::SeqCst)
     }
 
+    /// Counts visits to both observed addresses and published candidates.
     pub fn total_visit_calls(&self) -> usize {
         self.visit_external_calls.load(Ordering::SeqCst)
             + self.visit_published_calls.load(Ordering::SeqCst)
     }
 
+    /// Fails if any clone has been queried or asked to wait for a change.
     pub fn assert_untouched(&self) {
         assert_eq!(self.network_epoch_calls.load(Ordering::SeqCst), 0);
         assert_eq!(self.observation_version_calls.load(Ordering::SeqCst), 0);
@@ -173,12 +187,14 @@ macro_rules! v1_config {
     }};
 }
 
+/// Runs a step to completion or fails with its name when the deadline expires.
 pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(DEADLINE, future)
         .await
         .unwrap_or_else(|_| panic!("{what} within {DEADLINE:?}"))
 }
 
+/// Checks a condition every millisecond until it holds or the step times out.
 pub async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     within(what, async {
         while !cond() {
@@ -188,6 +204,7 @@ pub async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     .await;
 }
 
+/// Reads the state of a path if it is present in the open connection.
 pub fn path_state<C>(state: &Rc<RefCell<Connection<C>>>, path: PathId) -> Option<PathState>
 where
     C: sakuya_connection::connection_driver::ConnectionComposition<
